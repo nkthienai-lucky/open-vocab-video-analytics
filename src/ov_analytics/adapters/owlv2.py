@@ -27,6 +27,34 @@ _OWLV2_PROMPT_TEMPLATES: tuple[str, ...] = (
     "a photo of a {}",
     "a camera view of a {}",
 )
+_OWLV2_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
+_OWLV2_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
+
+
+def _preprocess_owlv2_bgr_to_nchw(
+    frame_bgr: np.ndarray,
+    size_hw: tuple[int, int] = (960, 960),
+) -> np.ndarray:
+    """Pad square with constant gray 128, resize, BGR->RGB & normalize to NCHW float32."""
+    h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    side = max(h, w)
+    if h != side or w != side:
+        padded = np.full((side, side, 3), 128, dtype=np.uint8)
+        padded[:h, :w] = frame_bgr
+    else:
+        padded = frame_bgr
+    th, tw = int(size_hw[0]), int(size_hw[1])
+    interp = cv2.INTER_AREA if side > max(th, tw) else cv2.INTER_LINEAR
+    resized = (
+        padded
+        if (side == th and side == tw)
+        else cv2.resize(padded, (tw, th), interpolation=interp)
+    )
+    rgb = resized[:, :, ::-1].astype(np.float32)
+    rgb *= np.float32(1.0 / 255.0)
+    rgb -= _OWLV2_MEAN
+    rgb /= _OWLV2_STD
+    return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None, ...], dtype=np.float32)
 
 
 @dataclass(slots=True)
@@ -341,6 +369,7 @@ class Owlv2Adapter:
         cross_class_area_ratio_max: float = 1.8,
         vision_runner: BaseMultiTensorRunner | None = None,
         enable_prompt_ensembling: bool = True,
+        use_fast_preprocess: bool = True,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -375,6 +404,7 @@ class Owlv2Adapter:
         self._governor = governor
         self._vision_runner = vision_runner
         self.enable_prompt_ensembling = bool(enable_prompt_ensembling)
+        self.use_fast_preprocess = bool(use_fast_preprocess)
         self._lock = threading.RLock()
         self._processor: Any = None
         self._model: Any = None
@@ -587,34 +617,233 @@ class Owlv2Adapter:
             raise ov_error("CV_GROUND_003", "Prompts sequence must contain at least one label")
         return cleaned
 
-    def ground(
+    def _extract_target_hw(self) -> tuple[int, int]:
+        img_proc = getattr(self._processor, "image_processor", None)
+        sz = getattr(img_proc, "size", None)
+        if isinstance(sz, dict):
+            h_v = sz.get("height")
+            w_v = sz.get("width")
+            if isinstance(h_v, int) and isinstance(w_v, int) and h_v > 0 and w_v > 0:
+                return h_v, w_v
+        return (960, 960)
+
+    def _infer_one_locked(
         self,
         frame_bgr: np.ndarray,
+        valid_prompts: list[str],
+        *,
+        score_threshold: float,
+        supports_decoupled: bool,
+        output_cls: Any,
+        post_fn: Any,
+        has_text_labels: bool,
+        torch_mod: Any,
+        pil_image_cls: Any,
+    ) -> list[OpenVocabDetection]:
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        detections: list[OpenVocabDetection] = []
+        target_sizes = torch_mod.tensor([[h, w]], device=self.device)
+        use_fast = (
+            supports_decoupled
+            and self.use_fast_preprocess
+            and hasattr(self._processor, "image_processor")
+        )
+        pil_img: Any = None
+        image_feats: Any = None
+        pred_boxes: Any = None
+
+        if supports_decoupled:
+            pv_np: np.ndarray | None = None
+            pv_tensor: Any = None
+            if use_fast:
+                pv_np = _preprocess_owlv2_bgr_to_nchw(frame_bgr, self._extract_target_hw())
+            else:
+                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                pil_img = pil_image_cls.fromarray(rgb)
+                img_inputs = self._processor(images=pil_img, return_tensors="pt")
+                pv_tensor = img_inputs["pixel_values"]
+
+            if self._vision_runner is not None:
+                out_dtype = (
+                    self._model_dtype if self._model_dtype is not None else torch_mod.float32
+                )
+                if hasattr(self._vision_runner, "infer_gpu_tensors"):
+                    pv_src = torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor
+                    pv_gpu = pv_src.to(device=self.device, dtype=torch_mod.float32)
+                    runner_out = self._vision_runner.infer_gpu_tensors({"pixel_values": pv_gpu})
+                    if "image_feats" not in runner_out or "pred_boxes" not in runner_out:
+                        raise ov_error(
+                            "CV_MODEL_002",
+                            "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
+                        )
+                    image_feats = runner_out["image_feats"].to(device=self.device, dtype=out_dtype)
+                    pred_boxes = runner_out["pred_boxes"].to(device=self.device, dtype=out_dtype)
+                else:
+                    if pv_np is None:
+                        pv_np = np.ascontiguousarray(
+                            pv_tensor.detach().float().cpu().numpy(),
+                            dtype=np.float32,
+                        )
+                    try:
+                        runner_out = self._vision_runner.infer(
+                            {"pixel_values": pv_np},
+                            check_finite=False,
+                        )
+                    except TypeError:
+                        runner_out = self._vision_runner.infer({"pixel_values": pv_np})
+                    if "image_feats" not in runner_out or "pred_boxes" not in runner_out:
+                        raise ov_error(
+                            "CV_MODEL_002",
+                            "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
+                        )
+                    image_feats = torch_mod.from_numpy(
+                        np.ascontiguousarray(runner_out["image_feats"])
+                    ).to(device=self.device, dtype=out_dtype)
+                    pred_boxes = torch_mod.from_numpy(
+                        np.ascontiguousarray(runner_out["pred_boxes"])
+                    ).to(device=self.device, dtype=out_dtype)
+            else:
+                pv_src = torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor
+                pixel_values = pv_src.to(
+                    self.device,
+                    dtype=self._model_dtype if self._model_dtype is not None else pv_src.dtype,
+                )
+                expected_sz = getattr(
+                    getattr(getattr(self._model, "config", None), "vision_config", None),
+                    "image_size",
+                    None,
+                )
+                interp_pos = isinstance(expected_sz, int) and (
+                    pixel_values.shape[-2] != expected_sz or pixel_values.shape[-1] != expected_sz
+                )
+                img_out = (
+                    self._model.image_embedder(
+                        pixel_values=pixel_values,
+                        interpolate_pos_encoding=interp_pos,
+                    )
+                    if self._image_embedder_has_interp
+                    else self._model.image_embedder(pixel_values=pixel_values)
+                )
+                feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
+                batch_size, nh, nw, hidden_dim = feature_map.shape
+                image_feats = torch_mod.reshape(feature_map, (batch_size, nh * nw, hidden_dim))
+                pred_boxes = self._model.box_predictor(image_feats, feature_map, interp_pos)
+
+        for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
+            chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
+            if supports_decoupled and image_feats is not None and pred_boxes is not None:
+                query_embeds, query_mask = self._get_cached_text_features(chunk)
+                pred_logits, _ = self._model.class_predictor(image_feats, query_embeds, query_mask)
+                outputs: Any = output_cls(pred_boxes=pred_boxes, logits=pred_logits)
+            else:
+                if pil_img is None:
+                    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    pil_img = pil_image_cls.fromarray(rgb)
+                inputs = self._processor(text=[chunk], images=pil_img, return_tensors="pt")
+                moved = {
+                    k: (
+                        v.to(self.device, dtype=self._model_dtype)
+                        if self._model_dtype is not None and v.is_floating_point()
+                        else v.to(self.device)
+                    )
+                    for k, v in inputs.items()
+                }
+                outputs = self._model(**moved)
+
+            post_kwargs: dict[str, Any] = {
+                "threshold": float(score_threshold),
+                "target_sizes": target_sizes,
+            }
+            if has_text_labels:
+                post_kwargs["text_labels"] = [chunk]
+
+            results = post_fn(outputs=outputs, **post_kwargs)
+            if not results:
+                continue
+            res0 = results[0]
+            boxes = res0["boxes"].detach().float().cpu().numpy()
+            scores = res0["scores"].detach().float().cpu().numpy()
+            raw_labels = res0.get("text_labels", res0.get("labels", []))
+
+            for box, score_val, raw_lbl in zip(boxes, scores, raw_labels, strict=False):
+                score = float(score_val)
+                if score < score_threshold:
+                    continue
+                if isinstance(raw_lbl, int) or hasattr(raw_lbl, "item"):
+                    local_idx = int(raw_lbl.item() if hasattr(raw_lbl, "item") else raw_lbl)
+                    if not (0 <= local_idx < len(chunk)):
+                        continue
+                    canonical_label = chunk[local_idx]
+                else:
+                    label_str = str(raw_lbl).strip()
+                    if label_str not in chunk:
+                        continue
+                    local_idx = chunk.index(label_str)
+                    canonical_label = label_str
+
+                x1 = max(0.0, min(float(w), float(box[0])))
+                y1 = max(0.0, min(float(h), float(box[1])))
+                x2 = max(0.0, min(float(w), float(box[2])))
+                y2 = max(0.0, min(float(h), float(box[3])))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                detections.append(
+                    OpenVocabDetection(
+                        xyxy=(x1, y1, x2, y2),
+                        conf=min(1.0, max(0.0, score)),
+                        label=canonical_label,
+                        prompt_index=chunk_start + local_idx,
+                    )
+                )
+
+        return filter_and_nms_detections(
+            detections,
+            (w, h),
+            iou_nms=self.iou_nms,
+            class_agnostic_nms_iou=self.class_agnostic_nms_iou,
+            min_box_area_px=self.min_box_area_px,
+            max_box_area_ratio=self.max_box_area_ratio,
+            max_detections=self.max_detections,
+            same_class_nested_iomin=self.same_class_nested_iomin,
+            same_class_nested_area_ratio=self.same_class_nested_area_ratio,
+            cross_class_area_ratio_max=self.cross_class_area_ratio_max,
+        )
+
+    def ground_batch(
+        self,
+        frames_bgr: Sequence[np.ndarray],
         prompts: Sequence[str],
         *,
         score_threshold: float = 0.25,
-    ) -> list[OpenVocabDetection]:
-        """Run open-vocabulary detection across chunked prompt batches."""
+    ) -> list[list[OpenVocabDetection]]:
+        """Run open-vocabulary detection across multiple BGR frames under a single lease."""
         valid_prompts = self._validate_inputs(prompts, score_threshold)
-        if frame_bgr.ndim != 3 or frame_bgr.shape[0] <= 0 or frame_bgr.shape[1] <= 0:
-            raise ov_error("CV_GROUND_003", f"Invalid frame shape: {frame_bgr.shape}")
-
-        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
-        detections: list[OpenVocabDetection] = []
+        if not frames_bgr:
+            return []
+        for idx, frame in enumerate(frames_bgr):
+            if (
+                not isinstance(frame, np.ndarray)
+                or frame.ndim != 3
+                or frame.shape[0] <= 0
+                or frame.shape[1] <= 0
+            ):
+                raise ov_error(
+                    "CV_GROUND_003",
+                    f"Invalid frame[{idx}] shape: {getattr(frame, 'shape', None)}",
+                )
 
         lease_ctx = (
             self._governor.acquire_tier("hot", self.estimated_vram_mb)
             if self._governor is not None
             else nullcontext()
         )
+        all_results: list[list[OpenVocabDetection]] = []
         try:
             with lease_ctx, self._lock:
                 self.load()
                 import torch
                 from PIL import Image
 
-                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                pil_img = Image.fromarray(rgb)
                 use_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
                 if use_cuda:
                     torch.cuda.reset_peak_memory_stats(self.device)
@@ -643,191 +872,32 @@ class Owlv2Adapter:
                         and hasattr(self._model, "box_predictor")
                     )
                 )
+                output_cls: Any = None
+                if supports_decoupled:
+                    try:
+                        from transformers.models.owlv2.modeling_owlv2 import (
+                            Owlv2ObjectDetectionOutput,
+                        )
+
+                        output_cls = Owlv2ObjectDetectionOutput
+                    except ImportError:
+                        output_cls = _Owlv2DetectionOutputsFallback
 
                 with torch.inference_mode():
-                    target_sizes = torch.tensor([[h, w]], device=self.device)
-                    if supports_decoupled:
-                        try:
-                            from transformers.models.owlv2.modeling_owlv2 import (
-                                Owlv2ObjectDetectionOutput,
+                    for frame in frames_bgr:
+                        all_results.append(
+                            self._infer_one_locked(
+                                frame,
+                                valid_prompts,
+                                score_threshold=score_threshold,
+                                supports_decoupled=supports_decoupled,
+                                output_cls=output_cls,
+                                post_fn=post_fn,
+                                has_text_labels=has_text_labels,
+                                torch_mod=torch,
+                                pil_image_cls=Image,
                             )
-
-                            output_cls: Any = Owlv2ObjectDetectionOutput
-                        except ImportError:
-                            output_cls = _Owlv2DetectionOutputsFallback
-
-                        img_inputs = self._processor(images=pil_img, return_tensors="pt")
-                        if self._vision_runner is not None:
-                            out_dtype = (
-                                self._model_dtype
-                                if self._model_dtype is not None
-                                else torch.float32
-                            )
-                            if hasattr(self._vision_runner, "infer_gpu_tensors"):
-                                pv_gpu = img_inputs["pixel_values"].to(
-                                    device=self.device,
-                                    dtype=torch.float32,
-                                )
-                                runner_out = self._vision_runner.infer_gpu_tensors(
-                                    {"pixel_values": pv_gpu}
-                                )
-                                if (
-                                    "image_feats" not in runner_out
-                                    or "pred_boxes" not in runner_out
-                                ):
-                                    raise ov_error(
-                                        "CV_MODEL_002",
-                                        "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
-                                    )
-                                image_feats = runner_out["image_feats"].to(
-                                    device=self.device, dtype=out_dtype
-                                )
-                                pred_boxes = runner_out["pred_boxes"].to(
-                                    device=self.device, dtype=out_dtype
-                                )
-                            else:
-                                pv_np = np.ascontiguousarray(
-                                    img_inputs["pixel_values"].detach().float().cpu().numpy(),
-                                    dtype=np.float32,
-                                )
-                                try:
-                                    runner_out = self._vision_runner.infer(
-                                        {"pixel_values": pv_np},
-                                        check_finite=False,
-                                    )
-                                except TypeError:
-                                    runner_out = self._vision_runner.infer({"pixel_values": pv_np})
-                                if (
-                                    "image_feats" not in runner_out
-                                    or "pred_boxes" not in runner_out
-                                ):
-                                    raise ov_error(
-                                        "CV_MODEL_002",
-                                        "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
-                                    )
-                                image_feats = torch.from_numpy(
-                                    np.ascontiguousarray(runner_out["image_feats"])
-                                ).to(device=self.device, dtype=out_dtype)
-                                pred_boxes = torch.from_numpy(
-                                    np.ascontiguousarray(runner_out["pred_boxes"])
-                                ).to(device=self.device, dtype=out_dtype)
-                        else:
-                            pixel_values = img_inputs["pixel_values"].to(
-                                self.device,
-                                dtype=self._model_dtype
-                                if self._model_dtype is not None
-                                else img_inputs["pixel_values"].dtype,
-                            )
-                            expected_sz = getattr(
-                                getattr(
-                                    getattr(self._model, "config", None), "vision_config", None
-                                ),
-                                "image_size",
-                                None,
-                            )
-                            interp_pos = isinstance(expected_sz, int) and (
-                                pixel_values.shape[-2] != expected_sz
-                                or pixel_values.shape[-1] != expected_sz
-                            )
-                            img_out = (
-                                self._model.image_embedder(
-                                    pixel_values=pixel_values,
-                                    interpolate_pos_encoding=interp_pos,
-                                )
-                                if self._image_embedder_has_interp
-                                else self._model.image_embedder(pixel_values=pixel_values)
-                            )
-                            feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
-                            batch_size, nh, nw, hidden_dim = feature_map.shape
-                            image_feats = torch.reshape(
-                                feature_map, (batch_size, nh * nw, hidden_dim)
-                            )
-                            pred_boxes = self._model.box_predictor(
-                                image_feats, feature_map, interp_pos
-                            )
-                    else:
-                        image_feats = None
-                        pred_boxes = None
-                        output_cls = None
-
-                    for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
-                        chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
-                        if (
-                            supports_decoupled
-                            and image_feats is not None
-                            and pred_boxes is not None
-                        ):
-                            query_embeds, query_mask = self._get_cached_text_features(chunk)
-                            pred_logits, _ = self._model.class_predictor(
-                                image_feats, query_embeds, query_mask
-                            )
-                            outputs: Any = output_cls(
-                                pred_boxes=pred_boxes,
-                                logits=pred_logits,
-                            )
-                        else:
-                            inputs = self._processor(
-                                text=[chunk],
-                                images=pil_img,
-                                return_tensors="pt",
-                            )
-                            moved = {
-                                k: (
-                                    v.to(self.device, dtype=self._model_dtype)
-                                    if self._model_dtype is not None and v.is_floating_point()
-                                    else v.to(self.device)
-                                )
-                                for k, v in inputs.items()
-                            }
-                            outputs = self._model(**moved)
-
-                        post_kwargs: dict[str, Any] = {
-                            "threshold": float(score_threshold),
-                            "target_sizes": target_sizes,
-                        }
-                        if has_text_labels:
-                            post_kwargs["text_labels"] = [chunk]
-
-                        results = post_fn(outputs=outputs, **post_kwargs)
-                        if not results:
-                            continue
-                        res0 = results[0]
-                        boxes = res0["boxes"].detach().float().cpu().numpy()
-                        scores = res0["scores"].detach().float().cpu().numpy()
-                        raw_labels = res0.get("text_labels", res0.get("labels", []))
-
-                        for box, score_val, raw_lbl in zip(boxes, scores, raw_labels, strict=False):
-                            score = float(score_val)
-                            if score < score_threshold:
-                                continue
-                            if isinstance(raw_lbl, int) or hasattr(raw_lbl, "item"):
-                                local_idx = int(
-                                    raw_lbl.item() if hasattr(raw_lbl, "item") else raw_lbl
-                                )
-                                if not (0 <= local_idx < len(chunk)):
-                                    continue
-                                canonical_label = chunk[local_idx]
-                            else:
-                                label_str = str(raw_lbl).strip()
-                                if label_str not in chunk:
-                                    continue
-                                local_idx = chunk.index(label_str)
-                                canonical_label = label_str
-
-                            x1 = max(0.0, min(float(w), float(box[0])))
-                            y1 = max(0.0, min(float(h), float(box[1])))
-                            x2 = max(0.0, min(float(w), float(box[2])))
-                            y2 = max(0.0, min(float(h), float(box[3])))
-                            if x2 <= x1 or y2 <= y1:
-                                continue
-                            detections.append(
-                                OpenVocabDetection(
-                                    xyxy=(x1, y1, x2, y2),
-                                    conf=min(1.0, max(0.0, score)),
-                                    label=canonical_label,
-                                    prompt_index=chunk_start + local_idx,
-                                )
-                            )
+                        )
                 if use_cuda:
                     self._last_peak_vram_mb = float(
                         torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
@@ -845,19 +915,17 @@ class Owlv2Adapter:
                 self.unload()
                 raise ov_error("CV_VRAM_002", f"CUDA OOM in OWLv2: {exc}") from exc
             raise ov_error("CV_GROUND_002", f"OWLv2 inference failed: {exc}") from exc
+        return all_results
 
-        return filter_and_nms_detections(
-            detections,
-            (w, h),
-            iou_nms=self.iou_nms,
-            class_agnostic_nms_iou=self.class_agnostic_nms_iou,
-            min_box_area_px=self.min_box_area_px,
-            max_box_area_ratio=self.max_box_area_ratio,
-            max_detections=self.max_detections,
-            same_class_nested_iomin=self.same_class_nested_iomin,
-            same_class_nested_area_ratio=self.same_class_nested_area_ratio,
-            cross_class_area_ratio_max=self.cross_class_area_ratio_max,
-        )
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        """Run open-vocabulary detection across chunked prompt batches."""
+        return self.ground_batch([frame_bgr], prompts, score_threshold=score_threshold)[0]
 
 
 def export_owlv2_vision_onnx(

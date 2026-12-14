@@ -30,12 +30,12 @@ from cv_edge_sdk.runtime.vram_governor import (
 )
 
 from ov_analytics.errors import OV_ERROR_REGISTRY
+from ov_analytics.runtime.ingest_factory import create_video_source
 from ov_analytics.runtime.precision_gate import (
     EmbeddingParitySummary,
     assert_precision_gate_passed,
     evaluate_embedding_parity,
 )
-from ov_analytics.runtime.siglip2_edge import Siglip2EdgeVisionEncoder, preprocess_siglip2_crops
 
 MultiBackendName = Literal["onnx_cpu", "onnx_cuda", "trt_fp16", "trt_int8"]
 BaseMultiTensorRunner = MultiTensorRunner
@@ -86,6 +86,11 @@ def create_multi_tensor_runner(
     )
 
 
+from ov_analytics.runtime.siglip2_edge import (  # noqa: E402
+    Siglip2EdgeVisionEncoder,
+    preprocess_siglip2_crops,
+)
+
 __all__ = [
     "BaseMultiTensorRunner",
     "EmbeddingParitySummary",
@@ -106,6 +111,7 @@ __all__ = [
     "VramLease",
     "assert_precision_gate_passed",
     "create_multi_tensor_runner",
+    "create_video_source",
     "evaluate_embedding_parity",
     "preprocess_siglip2_crops",
     "verify_sidecar_sha256",

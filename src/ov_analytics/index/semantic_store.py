@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -114,6 +115,8 @@ class SemanticVideoIndex:
         siglip_logit_bias: float = -2.0,
         gallery_backend: Literal["auto", "rust", "python"] = "auto",
         retention_max_observations: int | None = None,
+        lexical_boost: float = 0.0,
+        wal_checkpoint_interval: int = 500,
     ) -> None:
         if isinstance(embedding_dim, bool) or embedding_dim <= 0:
             raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
@@ -134,11 +137,29 @@ class SemanticVideoIndex:
                 "retention_max_observations must be strict int >= 1 when set, got "
                 f"{retention_max_observations!r}"
             )
+        if (
+            isinstance(lexical_boost, bool)
+            or not isinstance(lexical_boost, (int, float))
+            or not math.isfinite(lexical_boost)
+            or not (0.0 <= float(lexical_boost) <= 0.25)
+        ):
+            raise ValueError(f"lexical_boost must be finite in [0.0, 0.25], got {lexical_boost!r}")
+        if (
+            isinstance(wal_checkpoint_interval, bool)
+            or not isinstance(wal_checkpoint_interval, int)
+            or wal_checkpoint_interval < 0
+        ):
+            raise ValueError(
+                f"wal_checkpoint_interval must be int >= 0, got {wal_checkpoint_interval!r}"
+            )
 
         self._dim = int(embedding_dim)
         self._logit_scale = float(siglip_logit_scale)
         self._logit_bias = float(siglip_logit_bias)
         self._retention_max_observations = retention_max_observations
+        self._lexical_boost = float(lexical_boost)
+        self._wal_checkpoint_interval = int(wal_checkpoint_interval)
+        self._batch_write_ops = 0
         self._lock = threading.RLock()
         self._gallery = VectorGallery(
             dim=self._dim,
@@ -392,6 +413,12 @@ class SemanticVideoIndex:
 
             self._obs_count = max(0, self._obs_count + obs_delta - len(evicted_uids))
             self._track_count = max(0, self._track_count + trk_delta - trk_deleted)
+            self._batch_write_ops += 1
+            if (
+                self._wal_checkpoint_interval > 0
+                and self._batch_write_ops % self._wal_checkpoint_interval == 0
+            ):
+                self._db.execute("PRAGMA wal_checkpoint(PASSIVE)")
 
             evicted_set = set(evicted_uids)
             if evicted_uids:
@@ -500,14 +527,21 @@ class SemanticVideoIndex:
         min_calibrated_score: float,
         logit_scale: float,
         logit_bias: float,
+        query_lower: str = "",
+        lexical_boost: float = 0.0,
     ) -> list[QueryMatch]:
         matches: list[QueryMatch] = []
+        boost_enabled = lexical_boost > 0.0 and bool(query_lower)
         for hit in hits:
             cal = calibrated_sigmoid_score(
                 hit.sim,
                 logit_scale=logit_scale,
                 logit_bias=logit_bias,
             )
+            if boost_enabled:
+                lbl = str(hit.class_label).strip().lower()
+                if lbl and re.search(rf"\b{re.escape(lbl)}\b", query_lower):
+                    cal = min(1.0, cal + lexical_boost)
             if cal < min_calibrated_score:
                 continue
             matches.append(
@@ -563,11 +597,14 @@ class SemanticVideoIndex:
                 min_sim=-1.0,
                 part_vis_q=(1.0, 1.0),
             )
+            query_lower = q.query_text.strip().lower()
             matches = self._build_sorted_matches(
                 hits,
                 min_calibrated_score=q.min_calibrated_score,
                 logit_scale=logit_scale,
                 logit_bias=logit_bias,
+                query_lower=query_lower,
+                lexical_boost=self._lexical_boost,
             )
             if not q.deduplicate_tracks:
                 return matches
@@ -588,6 +625,8 @@ class SemanticVideoIndex:
                     min_calibrated_score=q.min_calibrated_score,
                     logit_scale=logit_scale,
                     logit_bias=logit_bias,
+                    query_lower=query_lower,
+                    lexical_boost=self._lexical_boost,
                 )
                 deduped = self._deduplicate_by_track(full_matches, q.top_k)
             return deduped

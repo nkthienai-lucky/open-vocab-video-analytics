@@ -403,6 +403,7 @@ def main() -> None:
                 "mean_compute_ms": final_status["mean_compute_ms"],
                 "p95_compute_ms": final_status.get("p95_compute_ms", 0.0),
                 "p99_compute_ms": final_status.get("p99_compute_ms", 0.0),
+                "capture_dropped_frames": final_status.get("capture_dropped_frames", 0),
                 "reconnect_count": final_status["reconnect_count"],
                 "last_error": final_status["last_error"],
             },
@@ -422,6 +423,8 @@ def main() -> None:
                 "cv_vram_001_events": cv_vram_001,
                 "cv_vram_002_events": cv_vram_002,
                 "vlm_mean_latency_ms": vlm_worker.stats()["mean_latency_ms"],
+                "vlm_mean_infer_latency_ms": vlm_worker.stats()["mean_infer_latency_ms"],
+                "vlm_last_load_ms": vlm_worker.stats()["last_load_ms"],
             },
         }
         args.out.parent.mkdir(parents=True, exist_ok=True)

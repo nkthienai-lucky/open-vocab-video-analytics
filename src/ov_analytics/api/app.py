@@ -100,6 +100,7 @@ class StreamStatusResponse(_StrictApiModel):
     mean_compute_ms: float = 0.0
     p95_compute_ms: float = 0.0
     p99_compute_ms: float = 0.0
+    capture_dropped_frames: int = 0
 
 
 class ReadinessResponse(_StrictApiModel):
@@ -388,6 +389,11 @@ def create_app(state: ServiceState) -> FastAPI:
             mb.add_gauge(
                 "ov_stream_p99_compute_ms", float(st.get("p99_compute_ms", 0.0)), labels=labels
             )
+            mb.add_counter(
+                "ov_stream_capture_dropped_total",
+                int(st.get("capture_dropped_frames", 0)),
+                labels=labels,
+            )
 
         if state.vlm_worker is not None:
             vst = state.vlm_worker.stats()
@@ -400,6 +406,12 @@ def create_app(state: ServiceState) -> FastAPI:
             mb.add_gauge(
                 "ov_vlm_mean_latency_ms", float(vst.get("mean_latency_ms", 0.0)), labels=labels
             )
+            mb.add_gauge(
+                "ov_vlm_mean_infer_latency_ms",
+                float(vst.get("mean_infer_latency_ms", 0.0)),
+                labels=labels,
+            )
+            mb.add_gauge("ov_vlm_last_load_ms", float(vst.get("last_load_ms", 0.0)), labels=labels)
 
         if state.probe is not None:
             mb.add_gauge("ov_vram_used_mb", int(state.probe.used_vram_mb()), labels=labels)

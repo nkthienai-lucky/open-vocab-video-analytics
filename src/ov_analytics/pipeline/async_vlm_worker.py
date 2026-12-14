@@ -87,6 +87,8 @@ class AsyncVlmWorker:
         self._failed_count = 0
         self._dropped_count = 0
         self._total_latency_ms = 0.0
+        self._total_infer_latency_ms = 0.0
+        self._last_load_ms = 0.0
 
     def __enter__(self) -> AsyncVlmWorker:
         self.start()
@@ -141,6 +143,7 @@ class AsyncVlmWorker:
         with self._state_lock:
             finished = self._completed_count + self._failed_count
             mean_lat = self._total_latency_ms / float(finished) if finished > 0 else 0.0
+            mean_infer_lat = self._total_infer_latency_ms / float(finished) if finished > 0 else 0.0
             return {
                 "running": self._running and not self._stopping,
                 "pending": self._queue.qsize(),
@@ -149,6 +152,8 @@ class AsyncVlmWorker:
                 "failed": self._failed_count,
                 "dropped": self._dropped_count,
                 "mean_latency_ms": round(mean_lat, 3),
+                "mean_infer_latency_ms": round(mean_infer_lat, 3),
+                "last_load_ms": round(self._last_load_ms, 3),
                 "overflow_policy": self._overflow_policy,
             }
 
@@ -267,16 +272,42 @@ class AsyncVlmWorker:
                             raise ValueError(f"created_ts_fn returned invalid timestamp: {ts!r}")
                         self._index.record_vlm_verification(output=out, created_ts_ms=ts)
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    raw_infer = getattr(self._vlm, "last_infer_ms", None)
+                    infer_ms = (
+                        float(raw_infer)
+                        if isinstance(raw_infer, (int, float))
+                        and math.isfinite(float(raw_infer))
+                        and float(raw_infer) > 0.0
+                        else elapsed_ms
+                    )
+                    raw_load = getattr(self._vlm, "last_load_ms", 0.0)
+                    load_ms = (
+                        float(raw_load)
+                        if isinstance(raw_load, (int, float)) and math.isfinite(float(raw_load))
+                        else 0.0
+                    )
                     with self._state_lock:
                         self._completed_count += 1
                         self._total_latency_ms += elapsed_ms
+                        self._total_infer_latency_ms += infer_ms
+                        if load_ms > 0.0:
+                            self._last_load_ms = load_ms
                     if not task.future.done():
                         task.future.set_result(out)
                 except BaseException as exc:
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    raw_infer = getattr(self._vlm, "last_infer_ms", None)
+                    infer_ms = (
+                        float(raw_infer)
+                        if isinstance(raw_infer, (int, float))
+                        and math.isfinite(float(raw_infer))
+                        and float(raw_infer) > 0.0
+                        else elapsed_ms
+                    )
                     with self._state_lock:
                         self._failed_count += 1
                         self._total_latency_ms += elapsed_ms
+                        self._total_infer_latency_ms += infer_ms
                     if not task.future.done():
                         task.future.set_exception(exc)
                 finally:
