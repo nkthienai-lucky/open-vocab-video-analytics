@@ -5,10 +5,12 @@ from __future__ import annotations
 import gc
 from collections.abc import Sequence
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+from cv_edge_sdk.inference.runner import build_sidecar_meta, sha256_file, write_sidecar_meta
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
@@ -270,3 +272,92 @@ class Siglip2Encoder:
             raise ov_error("CV_REID_001", f"SigLIP 2 text encode failed: {exc}") from exc
 
         return _l2_normalize_rows(np.concatenate(chunks, axis=0))
+
+
+def export_siglip2_vision_onnx(
+    onnx_path: Path | str,
+    *,
+    model_id: str = DEFAULT_SIGLIP2_MODEL,
+    opset: int = 17,
+    device: str = "cpu",
+    imgsz_hw: tuple[int, int] = (224, 224),
+) -> Path:
+    """Export SigLIP 2 vision tower to single-file ONNX with sidecar SHA-256 metadata."""
+    import onnx
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from transformers import AutoModel
+
+    out_path = Path(onnx_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    target_device = device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu"
+
+    try:
+        model = AutoModel.from_pretrained(
+            model_id,
+            attn_implementation="eager",
+            local_files_only=True,
+        )
+    except OSError:
+        model = AutoModel.from_pretrained(model_id, attn_implementation="eager")
+
+    model = model.to(target_device).float().eval()
+
+    class _Siglip2VisionWrapper(nn.Module):  # type: ignore[misc]
+        def __init__(self, inner: Any) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, images: torch.Tensor) -> torch.Tensor:
+            out = self.inner.get_image_features(pixel_values=images)
+            pooled = out if isinstance(out, torch.Tensor) else out.pooler_output
+            if pooled is None:
+                raise RuntimeError("SigLIP 2 get_image_features returned pooler_output=None")
+            return F.normalize(pooled.float(), p=2, dim=-1)
+
+    wrapper = _Siglip2VisionWrapper(model).eval()
+    dummy = torch.randn(1, 3, imgsz_hw[0], imgsz_hw[1], device=target_device, dtype=torch.float32)
+
+    with torch.inference_mode():
+        torch.onnx.export(
+            wrapper,
+            (dummy,),
+            str(out_path),
+            input_names=["images"],
+            output_names=["embeddings"],
+            dynamic_axes={"images": {0: "batch"}, "embeddings": {0: "batch"}},
+            opset_version=int(opset),
+            do_constant_folding=True,
+            dynamo=False,
+        )
+
+    # Inline any external weight shards produced by torch.onnx.export (< 2 GiB protobuf limit).
+    loaded_model = onnx.load_model(str(out_path), load_external_data=True)
+    onnx.save_model(loaded_model, str(out_path), save_as_external_data=False)
+    for ext_file in out_path.parent.glob(f"{out_path.name}.data*"):
+        ext_file.unlink(missing_ok=True)
+    extra_data = out_path.with_suffix(out_path.suffix + ".data")
+    if extra_data.is_file():
+        extra_data.unlink()
+
+    vision_params = (
+        sum(p.numel() for p in model.vision_model.parameters())
+        if hasattr(model, "vision_model")
+        else sum(p.numel() for p in model.parameters())
+    )
+    meta = build_sidecar_meta(
+        precision="fp32",
+        onnx_sha256=sha256_file(out_path),
+        param_count=int(vision_params),
+        imgsz_hw=imgsz_hw,
+        input_name="images",
+        output_names=("embeddings",),
+        input_shapes={
+            "min": (1, 3, imgsz_hw[0], imgsz_hw[1]),
+            "opt": (8, 3, imgsz_hw[0], imgsz_hw[1]),
+            "max": (32, 3, imgsz_hw[0], imgsz_hw[1]),
+        },
+    )
+    write_sidecar_meta(out_path, meta)
+    return out_path
