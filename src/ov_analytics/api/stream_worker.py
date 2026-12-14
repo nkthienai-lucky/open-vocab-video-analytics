@@ -75,6 +75,7 @@ class RtspStreamManager:
         reconnect_initial_backoff_sec: float = 0.5,
         reconnect_max_backoff_sec: float = 30.0,
         logger: StructuredLogger | None = None,
+        async_capture: bool = False,
     ) -> None:
         if isinstance(max_buffered_frames, bool) or max_buffered_frames < 1:
             raise ValueError(f"max_buffered_frames must be >= 1, got {max_buffered_frames!r}")
@@ -136,6 +137,7 @@ class RtspStreamManager:
         self._max_reconnect_attempts = max_reconnect_attempts
         self._reconnect_initial_backoff_sec = float(reconnect_initial_backoff_sec)
         self._reconnect_max_backoff_sec = float(reconnect_max_backoff_sec)
+        self._async_capture = bool(async_capture)
         self._logger = (
             logger
             if logger is not None
@@ -163,6 +165,7 @@ class RtspStreamManager:
         self._stopped_monotonic: float | None = None
         self._total_compute_sec = 0.0
         self._compute_ms_window: deque[float] = deque(maxlen=512)
+        self._capture_dropped_frames = 0
 
     @property
     def pipeline(self) -> HotPathPipeline:
@@ -265,93 +268,48 @@ class RtspStreamManager:
 
                 fatal_stop = False
                 disconnect_reason: str | None = None
+                source_opened_here = False
+                session_flags: dict[str, bool] = {
+                    "did_open": False,
+                    "reset_attempt": False,
+                    "capture_hung": False,
+                }
                 try:
-                    self._source.open()
-                    if opened_once:
-                        self._pipeline.reset_tracking()
-                    opened_once = True
-
-                    while not self._stop_event.is_set():
-                        with self._lock:
-                            if (
-                                self._max_frames is not None
-                                and self._frames_processed >= self._max_frames
-                            ):
-                                fatal_stop = True
-                                break
-                            prompts = self._prompts
-                            threshold = self._score_threshold
-
-                        frame = self._source.read()
-                        if frame is None:
-                            disconnect_reason = "Source read returned None (EOF/disconnect)"
-                            break
-
-                        t0 = time.monotonic()
-                        try:
-                            res = self._pipeline.process_frame(
-                                frame,
-                                prompts,
-                                score_threshold=threshold,
-                            )
-                        except AppError as exc:
-                            safe_err = str(scrub_ov_secrets(str(exc)))
-                            is_retryable = exc.code_str in _RETRYABLE_LOOP_ERRORS
+                    if self._async_capture:
+                        fatal_stop, disconnect_reason = self._run_async_capture_session(
+                            reset_on_open=opened_once,
+                            session_flags=session_flags,
+                        )
+                    else:
+                        source_opened_here = True
+                        self._source.open()
+                        if opened_once:
+                            self._pipeline.reset_tracking()
+                        opened_once = True
+                        while not self._stop_event.is_set():
                             with self._lock:
-                                self._last_error = safe_err
-                                self._error_counts[exc.code_str] = (
-                                    self._error_counts.get(exc.code_str, 0) + 1
-                                )
-                                if is_retryable:
-                                    self._consecutive_errors += 1
-                                    exceeded = (
-                                        self._consecutive_errors
-                                        > self._max_consecutive_retryable_errors
-                                    )
-                                else:
-                                    exceeded = True
-                            self._logger.warning(
-                                f"Stream frame processing error ({exc.code_str}): {safe_err}",
-                                cam_id=self._pipeline.config.cam_id,
-                                frame_id=frame.frame_idx,
-                                error_code=exc.code_str,
-                            )
-                            if exceeded:
-                                fatal_stop = True
-                                break
-                            if self._stop_event.wait(self._retry_backoff_sec):
-                                fatal_stop = True
-                                break
-                            continue
-                        except Exception as exc:
-                            safe_err = str(scrub_ov_secrets(f"Unhandled stream failure: {exc}"))
-                            with self._lock:
-                                self._last_error = safe_err
-                            self._logger.error(
-                                safe_err,
-                                cam_id=self._pipeline.config.cam_id,
-                                frame_id=frame.frame_idx,
-                                error_code="CV_QUERY_002",
-                            )
-                            fatal_stop = True
-                            break
+                                if (
+                                    self._max_frames is not None
+                                    and self._frames_processed >= self._max_frames
+                                ):
+                                    fatal_stop = True
+                                    break
+                                prompts = self._prompts
+                                threshold = self._score_threshold
 
-                        dt = time.monotonic() - t0
-                        attempt = 0
-                        with self._lock:
-                            self._consecutive_errors = 0
-                            self._reconnecting = False
-                            self._total_compute_sec += dt
-                            self._compute_ms_window.append(dt * 1000.0)
-                            self._frames_processed += 1
-                            if res.ran_grounder:
-                                self._keyframe_ground_calls += 1
-                            if res.gate_reason == "static_skip":
-                                self._motion_skips += 1
-                            self._embeddings_indexed += res.indexed_count
-                            self._last_frame_idx = res.frame_idx
-                            self._last_ts_ms = res.ts_ms
-                            self._buffer.append(frame.frame_bgr.copy())
+                            frame = self._source.read()
+                            if frame is None:
+                                disconnect_reason = "Source read returned None (EOF/disconnect)"
+                                break
+
+                            should_stop, ok = self._process_captured_frame(
+                                frame, prompts, threshold
+                            )
+                            if ok:
+                                attempt = 0
+                            if should_stop:
+                                fatal_stop = True
+                                break
                 except AppError as exc:
                     safe_err = str(scrub_ov_secrets(str(exc)))
                     disconnect_reason = safe_err
@@ -378,8 +336,17 @@ class RtspStreamManager:
                         error_code="CV_INGEST_001",
                     )
                 finally:
-                    with suppress(Exception):
-                        self._source.close()
+                    if self._async_capture:
+                        if session_flags["did_open"]:
+                            opened_once = True
+                        if session_flags["reset_attempt"]:
+                            attempt = 0
+                        if session_flags["capture_hung"]:
+                            fatal_stop = True
+                    if source_opened_here:
+                        with suppress(Exception):
+                            self._source.close()
+                        source_opened_here = False
 
                 if fatal_stop or self._stop_event.is_set() or not self._auto_reconnect:
                     break
@@ -404,8 +371,9 @@ class RtspStreamManager:
                 if self._stop_event.wait(delay):
                     break
         finally:
-            with suppress(Exception):
-                self._source.close()
+            if not self._async_capture:
+                with suppress(Exception):
+                    self._source.close()
             with self._lock:
                 self._reconnecting = False
                 self._running = False
@@ -472,4 +440,177 @@ class RtspStreamManager:
                 "mean_compute_ms": mean_compute_ms,
                 "p95_compute_ms": p95_compute_ms,
                 "p99_compute_ms": p99_compute_ms,
+                "capture_dropped_frames": self._capture_dropped_frames,
             }
+
+    def _process_captured_frame(
+        self,
+        frame: Any,
+        prompts: tuple[str, ...],
+        threshold: float,
+    ) -> tuple[bool, bool]:
+        """Process one captured frame; returns (should_stop, succeeded)."""
+        t0 = time.monotonic()
+        try:
+            res = self._pipeline.process_frame(frame, prompts, score_threshold=threshold)
+        except AppError as exc:
+            safe_err = str(scrub_ov_secrets(str(exc)))
+            is_retryable = exc.code_str in _RETRYABLE_LOOP_ERRORS
+            with self._lock:
+                self._last_error = safe_err
+                self._error_counts[exc.code_str] = self._error_counts.get(exc.code_str, 0) + 1
+                if is_retryable:
+                    self._consecutive_errors += 1
+                    exceeded = self._consecutive_errors > self._max_consecutive_retryable_errors
+                else:
+                    exceeded = True
+            self._logger.warning(
+                f"Stream frame processing error ({exc.code_str}): {safe_err}",
+                cam_id=self._pipeline.config.cam_id,
+                frame_id=frame.frame_idx,
+                error_code=exc.code_str,
+            )
+            if exceeded:
+                return True, False
+            if self._stop_event.wait(self._retry_backoff_sec):
+                return True, False
+            return False, False
+        except Exception as exc:
+            safe_err = str(scrub_ov_secrets(f"Unhandled stream failure: {exc}"))
+            with self._lock:
+                self._last_error = safe_err
+            self._logger.error(
+                safe_err,
+                cam_id=self._pipeline.config.cam_id,
+                frame_id=frame.frame_idx,
+                error_code="CV_QUERY_002",
+            )
+            return True, False
+
+        dt = time.monotonic() - t0
+        with self._lock:
+            self._consecutive_errors = 0
+            self._reconnecting = False
+            self._total_compute_sec += dt
+            self._compute_ms_window.append(dt * 1000.0)
+            self._frames_processed += 1
+            if res.ran_grounder:
+                self._keyframe_ground_calls += 1
+            if res.gate_reason == "static_skip":
+                self._motion_skips += 1
+            self._embeddings_indexed += res.indexed_count
+            self._last_frame_idx = res.frame_idx
+            self._last_ts_ms = res.ts_ms
+            self._buffer.append(frame.frame_bgr.copy())
+        return False, True
+
+    def _run_async_capture_session(
+        self,
+        *,
+        reset_on_open: bool = False,
+        session_flags: dict[str, bool] | None = None,
+    ) -> tuple[bool, str | None]:
+        """Own source.open/read/close on a dedicated capture thread with 1-slot drop-oldest."""
+        flags = (
+            session_flags
+            if session_flags is not None
+            else {"did_open": False, "reset_attempt": False, "capture_hung": False}
+        )
+        slot_cond = threading.Condition()
+        slot: dict[str, Any] = {"frame": None, "eof": False, "error": None, "opened": False}
+        cap_stop = threading.Event()
+        source = self._source
+        parent = self
+        pending_reset = reset_on_open
+
+        def _cap_loop() -> None:
+            try:
+                source.open()
+                with slot_cond:
+                    slot["opened"] = True
+                    slot_cond.notify_all()
+                while not cap_stop.is_set() and not parent._stop_event.is_set():
+                    frame = source.read()
+                    if cap_stop.is_set() or parent._stop_event.is_set():
+                        return
+                    if frame is None:
+                        with slot_cond:
+                            slot["eof"] = True
+                            slot_cond.notify_all()
+                        return
+                    with slot_cond:
+                        if cap_stop.is_set() or parent._stop_event.is_set():
+                            return
+                        if slot["frame"] is not None:
+                            with parent._lock:
+                                parent._capture_dropped_frames += 1
+                        slot["frame"] = frame
+                        slot_cond.notify_all()
+            except BaseException as exc:
+                with slot_cond:
+                    slot["error"] = exc
+                    slot_cond.notify_all()
+            finally:
+                with suppress(Exception):
+                    source.close()
+
+        cap_thread = threading.Thread(
+            target=_cap_loop,
+            name=f"ov-cap-{self._pipeline.config.cam_id}",
+            daemon=True,
+        )
+        cap_thread.start()
+        try:
+            while not self._stop_event.is_set():
+                with self._lock:
+                    if self._max_frames is not None and self._frames_processed >= self._max_frames:
+                        return True, None
+                    prompts = self._prompts
+                    threshold = self._score_threshold
+
+                with slot_cond:
+                    while (
+                        slot["frame"] is None
+                        and not slot["eof"]
+                        and slot["error"] is None
+                        and not (pending_reset and bool(slot["opened"]))
+                        and not self._stop_event.is_set()
+                    ):
+                        slot_cond.wait(timeout=0.05)
+                    if bool(slot["opened"]):
+                        flags["did_open"] = True
+                    if self._stop_event.is_set():
+                        return True, None
+                    err = slot["error"]
+                    frame = slot["frame"]
+                    slot["frame"] = None
+                    eof = bool(slot["eof"])
+                if pending_reset and flags["did_open"]:
+                    self._pipeline.reset_tracking()
+                    pending_reset = False
+                if frame is not None:
+                    should_stop, ok = self._process_captured_frame(frame, prompts, threshold)
+                    if ok:
+                        flags["reset_attempt"] = True
+                    if should_stop:
+                        return True, None
+                if err is not None:
+                    raise err
+                if frame is None:
+                    if eof:
+                        return False, "Source read returned None (EOF/disconnect)"
+                    continue
+            return True, None
+        finally:
+            cap_stop.set()
+            with slot_cond:
+                slot_cond.notify_all()
+            cap_thread.join(timeout=5.5)
+            if cap_thread.is_alive():
+                flags["capture_hung"] = True
+                self._logger.warning(
+                    "Capture thread did not exit within 5.5s teardown budget; "
+                    "marking session terminal to avoid unsafe cross-thread close",
+                    cam_id=self._pipeline.config.cam_id,
+                    error_code="CV_INGEST_001",
+                )

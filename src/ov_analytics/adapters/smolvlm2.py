@@ -8,6 +8,7 @@ import json
 import math
 import re
 import threading
+import time
 from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
@@ -442,6 +443,8 @@ class SmolVLM2Adapter:
         self._uses_quantized_device_map: bool = False
         self._active_quantization: str = quantization
         self._last_peak_vram_mb: float | None = None
+        self._last_load_ms: float = 0.0
+        self._last_infer_ms: float = 0.0
 
         if self._governor is not None:
             self._governor.register_shed_handler(
@@ -463,6 +466,14 @@ class SmolVLM2Adapter:
     def active_quantization(self) -> str:
         return self._active_quantization
 
+    @property
+    def last_load_ms(self) -> float:
+        return self._last_load_ms
+
+    @property
+    def last_infer_ms(self) -> float:
+        return self._last_infer_ms
+
     def _assert_runtime_gates(self) -> None:
         if self.privacy_mode == "strict" and (
             self.use_remote_api or _is_remote_endpoint(self.model_id)
@@ -483,6 +494,7 @@ class SmolVLM2Adapter:
             self._assert_runtime_gates()
             if self._model is not None and self._processor is not None:
                 return
+            t_load0 = time.perf_counter()
             try:
                 import torch
                 from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -570,6 +582,7 @@ class SmolVLM2Adapter:
                     getattr(processor, "tokenizer", None)
                 )
                 self._uses_quantized_device_map = quant_cfg is not None
+                self._last_load_ms = (time.perf_counter() - t_load0) * 1000.0
             except AppError:
                 raise
             except Exception as exc:
@@ -592,6 +605,7 @@ class SmolVLM2Adapter:
             self._compute_dtype = None
             self._cached_yes_no_ids = None
             self._uses_quantized_device_map = False
+            self._last_infer_ms = 0.0
         gc.collect()
         try:
             import torch
@@ -608,6 +622,8 @@ class SmolVLM2Adapter:
         question: str,
     ) -> VlmVerificationOutput:
         """Verify an open-vocab video event clip and emit strict VlmVerificationOutput."""
+        with self._lock:
+            self._last_infer_ms = 0.0
         self._assert_runtime_gates()
         if not isinstance(event_id, str) or not event_id.strip():
             raise ov_error("CV_VLM_003", "event_id must be a non-blank string")
@@ -630,6 +646,7 @@ class SmolVLM2Adapter:
         try:
             with lease_ctx, self._lock:
                 self.load()
+                t_infer0 = time.perf_counter()
                 import torch
                 from PIL import Image
 
@@ -708,6 +725,7 @@ class SmolVLM2Adapter:
                     skip_special_tokens=True,
                     clean_up_tokenization_spaces=False,
                 )
+                self._last_infer_ms = (time.perf_counter() - t_infer0) * 1000.0
                 if use_cuda:
                     self._last_peak_vram_mb = float(
                         torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)

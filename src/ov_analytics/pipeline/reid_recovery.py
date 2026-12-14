@@ -90,6 +90,7 @@ class TrackAppearanceEntry:
     last_frame_idx: int
     class_id: int
     class_votes: dict[int, float] = field(default_factory=dict)
+    velocity_xy: tuple[float, float] = (0.0, 0.0)
 
 
 class AppearanceReIdLinker:
@@ -201,6 +202,11 @@ class AppearanceReIdLinker:
             return
         for entry in self._lost.values():
             entry.last_xyxy = _warp_xyxy(entry.last_xyxy, warp_arr)
+            vx, vy = entry.velocity_xy
+            entry.velocity_xy = (
+                float(warp_arr[0, 0] * vx + warp_arr[0, 1] * vy),
+                float(warp_arr[1, 0] * vx + warp_arr[1, 1] * vy),
+            )
 
     def resolve_and_update(
         self,
@@ -242,6 +248,11 @@ class AppearanceReIdLinker:
                 prev = self._lost.pop(mapped, None)
             if prev is None:
                 continue
+            cx_u, cy_u, _ = _box_center_and_area(trk.xyxy)
+            pcx, pcy, _ = _box_center_and_area(prev.last_xyxy)
+            dt_u = max(1, frame_idx - prev.last_frame_idx)
+            vx_u = 0.5 * prev.velocity_xy[0] + 0.5 * ((cx_u - pcx) / float(dt_u))
+            vy_u = 0.5 * prev.velocity_xy[1] + 0.5 * ((cy_u - pcy) / float(dt_u))
             new_active[mapped] = TrackAppearanceEntry(
                 canonical_id=mapped,
                 ema_embedding=prev.ema_embedding,
@@ -249,6 +260,7 @@ class AppearanceReIdLinker:
                 last_frame_idx=frame_idx,
                 class_id=prev.class_id,
                 class_votes=dict(prev.class_votes),
+                velocity_xy=(vx_u, vy_u),
             )
             seen_cids.add(mapped)
 
@@ -265,7 +277,7 @@ class AppearanceReIdLinker:
             prev = self._active.get(mapped)
             if prev is None:
                 prev = self._lost.pop(mapped, None)
-            _cx, _cy, trk_area = _box_center_and_area(trk.xyxy)
+            cx_k, cy_k, trk_area = _box_center_and_area(trk.xyxy)
             eff_alpha = _quality_weighted_alpha(self.ema_alpha, trk.conf, trk_area)
             if prev is not None and float(np.linalg.norm(norm_emb)) > 0.0:
                 blended = _l2_normalize(
@@ -277,6 +289,15 @@ class AppearanceReIdLinker:
                 blended = norm_emb
 
             dt_cls = frame_idx - prev.last_frame_idx if prev is not None else 1
+            if prev is not None:
+                pcx_k, pcy_k, _ = _box_center_and_area(prev.last_xyxy)
+                dt_vel = max(1, dt_cls)
+                vel_k = (
+                    0.5 * prev.velocity_xy[0] + 0.5 * ((cx_k - pcx_k) / float(dt_vel)),
+                    0.5 * prev.velocity_xy[1] + 0.5 * ((cy_k - pcy_k) / float(dt_vel)),
+                )
+            else:
+                vel_k = (0.0, 0.0)
             dom_cls, next_votes = _update_class_votes(
                 prev.class_votes if prev is not None else None,
                 trk.class_id,
@@ -290,6 +311,7 @@ class AppearanceReIdLinker:
                 last_frame_idx=frame_idx,
                 class_id=dom_cls,
                 class_votes=next_votes,
+                velocity_xy=vel_k,
             )
             seen_cids.add(mapped)
 
@@ -336,7 +358,11 @@ class AppearanceReIdLinker:
                         (0.10 + 0.05 * gap) * diag,
                     )
                     lx, ly, larea = _box_center_and_area(lost_entry.last_xyxy)
-                    if math.hypot(cx - lx, cy - ly) > max_dist_px:
+                    dt_proj = min(gap, 10)
+                    px = lx + lost_entry.velocity_xy[0] * float(dt_proj)
+                    py = ly + lost_entry.velocity_xy[1] * float(dt_proj)
+                    spatial_dist = min(math.hypot(cx - lx, cy - ly), math.hypot(cx - px, cy - py))
+                    if spatial_dist > max_dist_px:
                         continue
                     area_ratio = max(area, larea) / max(1.0, min(area, larea))
                     if area_ratio > self.max_area_ratio:
@@ -381,7 +407,7 @@ class AppearanceReIdLinker:
             trk = tracks[idx]
             raw_id = int(trk.track_id)
             norm_emb = norm_embs[idx]
-            _cx, _cy, trk_area = _box_center_and_area(trk.xyxy)
+            cx_n, cy_n, trk_area = _box_center_and_area(trk.xyxy)
             recovered_cid = matched_unknown.get(idx)
             if recovered_cid is not None:
                 prev = self._lost.pop(recovered_cid)
@@ -390,11 +416,17 @@ class AppearanceReIdLinker:
                 blended = _l2_normalize(
                     (1.0 - eff_alpha) * prev.ema_embedding + eff_alpha * norm_emb
                 )
+                dt_rec = max(1, frame_idx - prev.last_frame_idx)
+                pcx_r, pcy_r, _ = _box_center_and_area(prev.last_xyxy)
+                vel_n = (
+                    0.5 * prev.velocity_xy[0] + 0.5 * ((cx_n - pcx_r) / float(dt_rec)),
+                    0.5 * prev.velocity_xy[1] + 0.5 * ((cy_n - pcy_r) / float(dt_rec)),
+                )
                 dom_cls, next_votes = _update_class_votes(
                     prev.class_votes,
                     trk.class_id,
                     trk.conf,
-                    frame_idx - prev.last_frame_idx,
+                    dt_rec,
                 )
             else:
                 if raw_id in live_cids or raw_id in seen_cids or raw_id in self._lost:
@@ -405,6 +437,7 @@ class AppearanceReIdLinker:
                 else:
                     cid = raw_id
                 blended = norm_emb
+                vel_n = (0.0, 0.0)
                 dom_cls, next_votes = _update_class_votes(None, trk.class_id, trk.conf, 1)
             self._raw_to_canonical[raw_id] = cid
             seen_cids.add(cid)
@@ -415,6 +448,7 @@ class AppearanceReIdLinker:
                 last_frame_idx=frame_idx,
                 class_id=dom_cls,
                 class_votes=next_votes,
+                velocity_xy=vel_n,
             )
 
         if len(self._lost) > self.max_lost_entries:
