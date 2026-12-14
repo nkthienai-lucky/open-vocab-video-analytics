@@ -1,10 +1,12 @@
 """FastAPI Query/Stream/LiveFrameHub API package."""
 
 from ov_analytics.api.app import (
+    BatcherStatusResponse,
     EventVerifyQueuedResponse,
     EventVerifyRequest,
     HealthResponse,
     LiveSnapshotResponse,
+    MultiStreamStatusResponse,
     PromptUpdateRequest,
     QueryResponse,
     ReadinessResponse,
@@ -20,10 +22,12 @@ from ov_analytics.api.stream_worker import (
 )
 
 __all__ = [
+    "BatcherStatusResponse",
     "EventVerifyQueuedResponse",
     "EventVerifyRequest",
     "HealthResponse",
     "LiveSnapshotResponse",
+    "MultiStreamStatusResponse",
     "PromptUpdateRequest",
     "QueryResponse",
     "ReadinessResponse",

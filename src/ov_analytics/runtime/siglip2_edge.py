@@ -98,6 +98,25 @@ class Siglip2EdgeVisionEncoder:
             raise ValueError(f"dim must be >= 1, got {dim!r}")
         if isinstance(estimated_vram_mb, bool) or estimated_vram_mb < 0:
             raise ValueError(f"estimated_vram_mb must be >= 0, got {estimated_vram_mb!r}")
+        if (
+            not isinstance(imgsz_hw, tuple)
+            or len(imgsz_hw) != 2
+            or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in imgsz_hw)
+        ):
+            raise ValueError(f"imgsz_hw must be 2-tuple of strict ints > 0, got {imgsz_hw!r}")
+        if (
+            isinstance(logit_scale, bool)
+            or not isinstance(logit_scale, (int, float))
+            or not math.isfinite(float(logit_scale))
+            or float(logit_scale) <= 0.0
+        ):
+            raise ValueError(f"logit_scale must be finite > 0, got {logit_scale!r}")
+        if (
+            isinstance(logit_bias, bool)
+            or not isinstance(logit_bias, (int, float))
+            or not math.isfinite(float(logit_bias))
+        ):
+            raise ValueError(f"logit_bias must be finite numeric, got {logit_bias!r}")
 
         self.model_path = Path(model_path)
         self.backend = backend
@@ -249,9 +268,11 @@ class Siglip2EdgeVisionEncoder:
             else nullcontext()
         )
         chunks: list[np.ndarray] = []
+        graph_l2_norm = False
         try:
             with lease_ctx, self._lock:
                 self.load()
+                graph_l2_norm = self._graph_l2_normalized
                 assert self._runner is not None
                 for start in range(0, int(arr.shape[0]), self.batch_size):
                     batch = np.ascontiguousarray(
@@ -275,7 +296,7 @@ class Siglip2EdgeVisionEncoder:
             ) from exc
 
         merged = np.concatenate(chunks, axis=0)
-        return merged if self._graph_l2_normalized else l2_normalize_rows(merged)
+        return merged if graph_l2_norm else l2_normalize_rows(merged)
 
     def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
         if not crops_bgr:

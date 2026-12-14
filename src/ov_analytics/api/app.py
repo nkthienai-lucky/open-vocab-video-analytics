@@ -104,6 +104,15 @@ class StreamStatusResponse(_StrictApiModel):
     capture_dropped_frames: int = 0
 
 
+class BatcherStatusResponse(_StrictApiModel):
+    running: bool = False
+    total_requests: int = 0
+    batches_dispatched: int = 0
+    mean_batch_size: float = 0.0
+    max_batch_size: int = 1
+    max_batch_wait_ms: float = 0.0
+
+
 class MultiStreamStatusResponse(_StrictApiModel):
     total_streams: int = 0
     running_streams: int = 0
@@ -111,7 +120,7 @@ class MultiStreamStatusResponse(_StrictApiModel):
     aggregate_wall_fps: float = 0.0
     total_frames_processed: int = 0
     total_capture_dropped_frames: int = 0
-    batcher: dict[str, Any] | None = None
+    batcher: BatcherStatusResponse | None = None
     streams: dict[str, StreamStatusResponse] = Field(default_factory=dict)
 
 
@@ -248,10 +257,12 @@ def create_app(state: ServiceState) -> FastAPI:
             if state.manage_lifecycle:
                 try:
                     try:
-                        if state.stream_pool is not None:
-                            await run_in_threadpool(state.stream_pool.stop_all)
-                        if state.stream_manager is not None:
-                            await run_in_threadpool(state.stream_manager.stop)
+                        try:
+                            if state.stream_pool is not None:
+                                await run_in_threadpool(state.stream_pool.stop_all)
+                        finally:
+                            if state.stream_manager is not None:
+                                await run_in_threadpool(state.stream_manager.stop)
                     finally:
                         if state.vlm_worker is not None:
                             await run_in_threadpool(state.vlm_worker.stop)
@@ -297,6 +308,14 @@ def create_app(state: ServiceState) -> FastAPI:
     def healthz() -> HealthResponse:
         vram_used = state.probe.used_vram_mb() if state.probe is not None else None
         hard_ceiling = state.governor.config.hard_ceiling_mb if state.governor is not None else None
+        pool_running = (
+            bool(state.stream_pool.status().get("running_streams", 0) > 0)
+            if state.stream_pool is not None
+            else False
+        )
+        single_running = (
+            state.stream_manager.is_running if state.stream_manager is not None else False
+        )
         return HealthResponse(
             cam_id=state.cam_id,
             observations=state.index.observation_count(),
@@ -304,9 +323,7 @@ def create_app(state: ServiceState) -> FastAPI:
             vlm_verifications=state.index.vlm_verification_count(),
             vram_used_mb=vram_used,
             hard_ceiling_mb=hard_ceiling,
-            stream_running=(
-                state.stream_manager.is_running if state.stream_manager is not None else False
-            ),
+            stream_running=single_running or pool_running,
         )
 
     @app.get("/readyz", response_model=ReadinessResponse)
@@ -325,6 +342,23 @@ def create_app(state: ServiceState) -> FastAPI:
                 reasons.append("stream_reconnecting")
             if int(st.get("consecutive_errors", 0)) > 0:
                 reasons.append("stream_consecutive_errors")
+
+        if state.stream_pool is not None:
+            pst = state.stream_pool.status()
+            pool_running_count = int(pst.get("running_streams", 0))
+            if pool_running_count > 0:
+                stream_running = True
+            if int(pst.get("total_streams", 0)) == 0:
+                reasons.append("pool_empty")
+            elif pool_running_count == 0:
+                reasons.append("pool_streams_not_running")
+            for cid, sub_st in dict(pst.get("streams") or {}).items():
+                if not bool(sub_st.get("running", False)):
+                    reasons.append(f"stream_not_running:{cid}")
+                if bool(sub_st.get("reconnecting", False)):
+                    reasons.append(f"stream_reconnecting:{cid}")
+                if int(sub_st.get("consecutive_errors", 0)) > 0:
+                    reasons.append(f"stream_consecutive_errors:{cid}")
 
         vlm_running: bool | None = None
         vlm_queue_pending = 0
@@ -573,7 +607,11 @@ def create_app(state: ServiceState) -> FastAPI:
                 aggregate_wall_fps=float(pst["aggregate_wall_fps"]),
                 total_frames_processed=int(pst["total_frames_processed"]),
                 total_capture_dropped_frames=int(pst["total_capture_dropped_frames"]),
-                batcher=pst["batcher"],
+                batcher=(
+                    BatcherStatusResponse(**pst["batcher"])
+                    if isinstance(pst.get("batcher"), dict)
+                    else None
+                ),
                 streams={
                     cid: StreamStatusResponse(**sub_st) for cid, sub_st in pst["streams"].items()
                 },

@@ -356,3 +356,289 @@ def test_siglip2_edge_openvino_cpu_backend_wiring(
 
     assert seen_sha_keys == ["onnx_sha256", "xml_sha256"]
     assert seen_backends == ["openvino_cpu", "openvino_cpu"]
+
+
+def test_wave6_pr17_review_regressions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify PR #17 review fixes across batcher, edge encoder, pool, and FastAPI."""
+    frame = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    # 1. BatchedGrounderProxy restart, fallback isolation, and prompt/threshold checks.
+    class _SlowAndFallbackGrounder:
+        def ground(
+            self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+        ) -> list[OpenVocabDetection]:
+            _ = score_threshold
+            if int(frame_bgr[0, 0, 0]) == 7:
+                time.sleep(0.15)
+            if int(frame_bgr[0, 0, 0]) == 99:
+                raise RuntimeError("bad-single-frame")
+            return [
+                OpenVocabDetection(
+                    xyxy=(1.0, 1.0, 10.0, 10.0),
+                    conf=0.9,
+                    label=prompts[0],
+                    prompt_index=0,
+                )
+            ]
+
+    proxy = BatchedGrounderProxy(
+        _SlowAndFallbackGrounder(), max_batch_size=4, max_batch_wait_ms=10.0
+    )
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        proxy.ground(frame, [])
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        proxy.ground(frame, ["  "])
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        proxy.ground(frame, "car")  # type: ignore[arg-type]
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        proxy.ground(frame, ["car"], score_threshold=True)  # type: ignore[arg-type]
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        proxy.ground(frame, ["car"], score_threshold=float("nan"))
+
+    # Restart after stop(timeout_sec=0.03) while in-flight 0.15s call is still executing.
+    slow_frame = np.full((16, 16, 3), 7, dtype=np.uint8)
+    proxy.start()
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_slow = ex.submit(proxy.ground, slow_frame, ["car"])
+        time.sleep(0.03)
+        proxy.stop(timeout_sec=0.03)
+        proxy.start()
+        res_fast = proxy.ground(frame, ["car"])
+        assert len(res_fast) == 1 and res_fast[0].label == "car"
+        assert len(f_slow.result(timeout=2.0)) == 1
+        time.sleep(0.20)
+        res_after = proxy.ground(frame, ["truck"])
+        assert len(res_after) == 1 and res_after[0].label == "truck"
+    proxy.stop()
+
+    # Single-call fallback isolates per-item errors within the same group.
+    proxy_iso = BatchedGrounderProxy(
+        _SlowAndFallbackGrounder(), max_batch_size=4, max_batch_wait_ms=25.0
+    )
+    proxy_iso.start()
+    try:
+        bad_f = np.full((16, 16, 3), 99, dtype=np.uint8)
+        b2 = threading.Barrier(2)
+
+        def _call(img: np.ndarray) -> str:
+            b2.wait(timeout=2.0)
+            try:
+                dets = proxy_iso.ground(img, ["car"])
+                return dets[0].label
+            except RuntimeError as exc:
+                return str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            r_bad, r_ok = list(ex.map(_call, [bad_f, frame]))
+        assert r_bad == "bad-single-frame"
+        assert r_ok == "car"
+    finally:
+        proxy_iso.stop()
+
+    # ground_batch length mismatch & stop() reject queued items with CV_GROUND_002.
+    class _MismatchBatchGrounder:
+        def ground(
+            self, _frame_bgr: np.ndarray, _prompts: Sequence[str], *, score_threshold: float = 0.25
+        ) -> list[OpenVocabDetection]:
+            _ = score_threshold
+            return []
+
+        def ground_batch(
+            self,
+            _frames_bgr: Sequence[np.ndarray],
+            _prompts: Sequence[str],
+            *,
+            score_threshold: float = 0.25,
+        ) -> list[list[OpenVocabDetection]]:
+            _ = score_threshold
+            return []
+
+    p_bad = BatchedGrounderProxy(_MismatchBatchGrounder(), max_batch_size=4, max_batch_wait_ms=20.0)
+    p_bad.start()
+    try:
+        b_mm = threading.Barrier(2)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(lambda: (b_mm.wait(2.0), p_bad.ground(frame, ["a"]))[1])
+            f2 = ex.submit(lambda: (b_mm.wait(2.0), p_bad.ground(frame, ["a"]))[1])
+            with pytest.raises(AppError, match="CV_GROUND_002"):
+                f1.result(2.0)
+            with pytest.raises(AppError, match="CV_GROUND_002"):
+                f2.result(2.0)
+    finally:
+        p_bad.stop()
+
+    # 2. Siglip2EdgeVisionEncoder RLock thread-safety racing encode_crops() vs unload()/shed.
+    class _FakeRunner:
+        def infer(self, batch: np.ndarray) -> np.ndarray:
+            out = np.zeros((int(batch.shape[0]), 768), dtype=np.float32)
+            out[:, 0] = 1.0
+            return out
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "ov_analytics.runtime.siglip2_edge.verify_sidecar_sha256",
+        lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr("ov_analytics.runtime.siglip2_edge.read_sidecar_meta", lambda _p: {})
+    monkeypatch.setattr(
+        "ov_analytics.runtime.siglip2_edge.create_tensor_runner",
+        lambda *_a, **_k: _FakeRunner(),
+    )
+    gov_enc = VramBudgetGovernor(probe=NullGpuProbe())
+    enc_shared = Siglip2EdgeVisionEncoder(
+        tmp_path / "shared.onnx",
+        backend="openvino_cpu",
+        governor=gov_enc,
+        estimated_vram_mb=100,
+    )
+    crop = np.full((32, 32, 3), 120, dtype=np.uint8)
+
+    def _run_enc_and_shed(i: int) -> int:
+        if i == 0:
+            gov_enc.evict_tier("hot")
+            enc_shared.unload()
+            return 1
+        res = enc_shared.encode_crops([crop, crop])
+        assert res.shape == (2, 768)
+        return int(res.shape[0])
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        counts = list(ex.map(_run_enc_and_shed, range(10)))
+    assert len(counts) == 10
+    enc_shared.unload()
+
+    # 3. Pool cam_id normalization, mismatches, remove_stream, /readyz & /healthz & fallbacks.
+    class _HoldSource:
+        def __init__(self, cam_id: str) -> None:
+            self.cam_id = cam_id
+            self._stopped = threading.Event()
+            self._idx = 0
+
+        def open(self) -> None:
+            self._stopped.clear()
+
+        def read(self) -> VideoFrame | None:
+            if self._stopped.is_set():
+                return None
+            time.sleep(0.015)
+            i = self._idx
+            self._idx += 1
+            return VideoFrame(
+                frame_idx=i,
+                ts_ms=i * 15,
+                frame_bgr=np.full((32, 32, 3), 90, dtype=np.uint8),
+                cam_id=self.cam_id,
+            )
+
+        def close(self) -> None:
+            self._stopped.set()
+
+    class _ZeroG:
+        def ground(self, *_a: Any, **_k: Any) -> list[OpenVocabDetection]:
+            return []
+
+    class _ZeroE:
+        dim = 8
+
+        def encode_crops(self, crops: Sequence[np.ndarray]) -> np.ndarray:
+            return np.zeros((len(crops), 8), dtype=np.float32)
+
+        def encode_text(self, texts: Sequence[str]) -> np.ndarray:
+            return np.ones((len(texts), 8), dtype=np.float32)
+
+    idx_p = SemanticVideoIndex(tmp_path / "p.sqlite3", embedding_dim=8)
+    idx_other = SemanticVideoIndex(tmp_path / "other.sqlite3", embedding_dim=8)
+    hub_p = LiveFrameHub()
+    enc_z = _ZeroE()
+    pool_r = MultiStreamEdgePool(index=idx_p)
+    try:
+        p_ok = HotPathPipeline(
+            PipelineConfig(
+                cam_id="cam-x",
+                embedding_dim=8,
+                motion_gate=MotionGateConfig(enabled=False),
+            ),
+            grounder=_ZeroG(),
+            encoder=enc_z,
+            index=idx_p,
+            live_hub=hub_p,
+            tracker_backend="python",
+            publish_jpeg=False,
+        )
+        p_wrong_cam = HotPathPipeline(
+            PipelineConfig(cam_id="cam-other", embedding_dim=8),
+            grounder=_ZeroG(),
+            encoder=enc_z,
+            index=idx_p,
+        )
+        p_wrong_idx = HotPathPipeline(
+            PipelineConfig(cam_id="cam-y", embedding_dim=8),
+            grounder=_ZeroG(),
+            encoder=enc_z,
+            index=idx_other,
+        )
+        with pytest.raises(AppError, match="CV_INGEST_002"):
+            pool_r.add_stream("cam-x", RtspStreamManager(_HoldSource("cam-x"), p_wrong_cam))  # type: ignore[arg-type]
+        with pytest.raises(AppError, match="CV_QUERY_002"):
+            pool_r.add_stream("cam-y", RtspStreamManager(_HoldSource("cam-y"), p_wrong_idx))  # type: ignore[arg-type]
+
+        # Empty pool -> /readyz returns 503 ("pool_empty") and /streams/status returns 0 streams.
+        st_empty = ServiceState(
+            cam_id="pool-host",
+            index=idx_p,
+            text_encoder=enc_z,
+            live_hub=hub_p,
+            stream_pool=pool_r,
+            manage_lifecycle=False,
+        )
+        with TestClient(create_app(st_empty)) as client:
+            r_empty = client.get("/readyz")
+            assert r_empty.status_code == 503
+            assert "pool_empty" in r_empty.json()["reasons"]
+
+        # Unattached ServiceState -> /api/v1/streams/status fallback.
+        st_none = ServiceState(
+            cam_id="none-host",
+            index=idx_p,
+            text_encoder=enc_z,
+            live_hub=hub_p,
+            manage_lifecycle=False,
+        )
+        with TestClient(create_app(st_none)) as client:
+            assert client.get("/api/v1/streams/status").json()["total_streams"] == 0
+
+        # Pool index mismatch rejected by ServiceState.
+        pool_wrong = MultiStreamEdgePool(index=idx_other)
+        with pytest.raises(AppError, match="CV_QUERY_002"):
+            ServiceState(
+                cam_id="bad",
+                index=idx_p,
+                text_encoder=enc_z,
+                live_hub=hub_p,
+                stream_pool=pool_wrong,
+            )
+
+        # Normalize whitespace cam_id on get/remove and verify live /readyz 200.
+        mgr_x = RtspStreamManager(_HoldSource("cam-x"), p_ok, prompts=["car"])  # type: ignore[arg-type]
+        pool_r.add_stream(" cam-x ", mgr_x)
+        assert pool_r.get_stream(" cam-x ") is mgr_x
+        with TestClient(create_app(st_empty)) as client:
+            assert client.get("/readyz").status_code == 503
+            pool_r.start_all()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not mgr_x.is_running:
+                time.sleep(0.01)
+            assert client.get("/readyz").status_code == 200
+            assert client.get("/healthz").json()["stream_running"] is True
+            pool_r.stop_all()
+            assert client.get("/readyz").status_code == 503
+            assert pool_r.remove_stream(" cam-x ") is True
+            assert pool_r.remove_stream("cam-x") is False
+    finally:
+        idx_p.close()
+        idx_other.close()

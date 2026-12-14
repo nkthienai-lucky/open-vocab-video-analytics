@@ -31,6 +31,25 @@ class _GroundRequest:
     future: Future[list[OpenVocabDetection]]
 
 
+def _validate_batched_prompts(prompts: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(prompts, (str, bytes)) or not isinstance(prompts, Sequence):
+        raise ov_error(
+            "CV_GROUND_003",
+            f"prompts must be a non-empty sequence of strings, got {type(prompts).__name__}",
+        )
+    cleaned: list[str] = []
+    for item in prompts:
+        if not isinstance(item, str) or not item.strip():
+            raise ov_error(
+                "CV_GROUND_003",
+                f"Each prompt must be a non-blank string, got {item!r}",
+            )
+        cleaned.append(item.strip())
+    if not cleaned:
+        raise ov_error("CV_GROUND_003", "prompts sequence must contain at least one label")
+    return tuple(cleaned)
+
+
 class BatchedGrounderProxy:
     """Thread-safe proxy coalescing concurrent ground() calls across streams into batches."""
 
@@ -68,8 +87,8 @@ class BatchedGrounderProxy:
         self._cond = threading.Condition()
         self._queue: deque[_GroundRequest] = deque()
         self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
         self._running = False
-        self._stop_flag = False
         self._closed_explicitly = False
 
         self._total_requests = 0
@@ -77,13 +96,15 @@ class BatchedGrounderProxy:
         self._total_dispatched_items = 0
 
     def _start_locked(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
+        if self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set():
             self._running = True
             return
-        self._stop_flag = False
+        stop_evt = threading.Event()
+        self._stop_event = stop_evt
         self._running = True
         self._thread = threading.Thread(
             target=self._dispatch_loop,
+            args=(stop_evt,),
             name="ov-batched-grounder",
             daemon=True,
         )
@@ -106,7 +127,7 @@ class BatchedGrounderProxy:
             raise ValueError(f"timeout_sec must be finite > 0.0, got {timeout_sec!r}")
         with self._cond:
             self._closed_explicitly = True
-            self._stop_flag = True
+            self._stop_event.set()
             self._running = False
             pending = list(self._queue)
             self._queue.clear()
@@ -130,9 +151,9 @@ class BatchedGrounderProxy:
         threshold: float,
         group: list[_GroundRequest],
     ) -> None:
-        try:
-            batch_fn = getattr(self._grounder, "ground_batch", None)
-            if callable(batch_fn) and len(group) > 1:
+        batch_fn = getattr(self._grounder, "ground_batch", None)
+        if callable(batch_fn) and len(group) > 1:
+            try:
                 frames = [req.frame_bgr for req in group]
                 results = batch_fn(frames, prompts_tup, score_threshold=threshold)
                 if len(results) != len(group):
@@ -143,41 +164,51 @@ class BatchedGrounderProxy:
                 for req, dets in zip(group, results, strict=True):
                     if not req.future.done():
                         req.future.set_result(list(dets))
-            else:
+            except BaseException as exc:
                 for req in group:
-                    dets = self._grounder.ground(
-                        req.frame_bgr, prompts_tup, score_threshold=threshold
-                    )
                     if not req.future.done():
-                        req.future.set_result(list(dets))
-        except BaseException as exc:
-            for req in group:
+                        req.future.set_exception(exc)
+            finally:
+                with self._cond:
+                    self._batches_dispatched += 1
+                    self._total_dispatched_items += len(group)
+            return
+
+        for req in group:
+            try:
+                dets = self._grounder.ground(req.frame_bgr, prompts_tup, score_threshold=threshold)
+                if not req.future.done():
+                    req.future.set_result(list(dets))
+            except BaseException as exc:
                 if not req.future.done():
                     req.future.set_exception(exc)
-        finally:
-            with self._cond:
-                self._batches_dispatched += 1
-                self._total_dispatched_items += len(group)
+            finally:
+                with self._cond:
+                    self._batches_dispatched += 1
+                    self._total_dispatched_items += 1
 
-    def _dispatch_loop(self) -> None:
+    def _dispatch_loop(self, stop_evt: threading.Event) -> None:
+        current = threading.current_thread()
         try:
             while True:
                 with self._cond:
-                    while not self._queue and not self._stop_flag:
+                    while not self._queue and not stop_evt.is_set():
                         self._cond.wait(timeout=0.05)
-                    if not self._queue and self._stop_flag:
+                    if not self._queue and stop_evt.is_set():
                         break
                     if (
                         self._max_batch_wait_sec > 0.0
                         and len(self._queue) < self._max_batch_size
-                        and not self._stop_flag
+                        and not stop_evt.is_set()
                     ):
                         deadline = time.monotonic() + self._max_batch_wait_sec
-                        while len(self._queue) < self._max_batch_size and not self._stop_flag:
+                        while len(self._queue) < self._max_batch_size and not stop_evt.is_set():
                             rem = deadline - time.monotonic()
                             if rem <= 0.0:
                                 break
                             self._cond.wait(timeout=rem)
+                    if not self._queue and stop_evt.is_set():
+                        break
                     batch: list[_GroundRequest] = []
                     while self._queue and len(batch) < self._max_batch_size:
                         batch.append(self._queue.popleft())
@@ -190,10 +221,13 @@ class BatchedGrounderProxy:
                 for (prompts_tup, threshold), group in groups.items():
                     self._dispatch_group(prompts_tup, threshold, group)
         finally:
+            leftover: list[_GroundRequest] = []
             with self._cond:
-                self._running = False
-                leftover = list(self._queue)
-                self._queue.clear()
+                if self._thread is current:
+                    self._running = False
+                    self._thread = None
+                    leftover = list(self._queue)
+                    self._queue.clear()
             for req in leftover:
                 if not req.future.done():
                     req.future.set_exception(
@@ -208,6 +242,7 @@ class BatchedGrounderProxy:
         score_threshold: float = 0.25,
     ) -> list[OpenVocabDetection]:
         """Submit frame to cross-stream batcher and block until its detections return."""
+        cleaned_prompts = _validate_batched_prompts(prompts)
         if (
             isinstance(score_threshold, bool)
             or not isinstance(score_threshold, (int, float))
@@ -220,14 +255,19 @@ class BatchedGrounderProxy:
         fut: Future[list[OpenVocabDetection]] = Future()
         req = _GroundRequest(
             frame_bgr=frame_bgr,
-            prompts=tuple(prompts),
+            prompts=cleaned_prompts,
             score_threshold=float(score_threshold),
             future=fut,
         )
         with self._cond:
             if self._closed_explicitly:
                 raise ov_error("CV_GROUND_002", "BatchedGrounderProxy has been stopped")
-            if not self._running:
+            if (
+                not self._running
+                or self._thread is None
+                or not self._thread.is_alive()
+                or self._stop_event.is_set()
+            ):
                 self._start_locked()
             self._queue.append(req)
             self._total_requests += 1
@@ -268,11 +308,26 @@ class MultiStreamEdgePool:
         self._lock = threading.RLock()
         self._streams: dict[str, RtspStreamManager] = {}
 
-    def add_stream(self, cam_id: str, manager: RtspStreamManager) -> None:
-        """Register a named RtspStreamManager instance in the edge pool."""
+    @staticmethod
+    def _normalize_cam_id(cam_id: str) -> str:
         if not isinstance(cam_id, str) or not cam_id.strip():
             raise ov_error("CV_INGEST_002", f"cam_id must be a non-blank string, got {cam_id!r}")
-        clean_id = cam_id.strip()
+        return cam_id.strip()
+
+    def add_stream(self, cam_id: str, manager: RtspStreamManager) -> None:
+        """Register a named RtspStreamManager instance in the edge pool."""
+        clean_id = self._normalize_cam_id(cam_id)
+        if manager.pipeline.config.cam_id != clean_id:
+            raise ov_error(
+                "CV_INGEST_002",
+                f"Stream cam_id mismatch: pool key {clean_id!r} != pipeline.config.cam_id "
+                f"{manager.pipeline.config.cam_id!r}",
+            )
+        if self.index is not None and manager.pipeline.index is not self.index:
+            raise ov_error(
+                "CV_QUERY_002",
+                "Registered stream pipeline.index must match MultiStreamEdgePool.index",
+            )
         with self._lock:
             if clean_id in self._streams:
                 raise ov_error(
@@ -283,17 +338,19 @@ class MultiStreamEdgePool:
 
     def remove_stream(self, cam_id: str, *, stop_timeout_sec: float = 6.5) -> bool:
         """Stop (if running) and remove a registered stream by `cam_id`."""
+        clean_id = self._normalize_cam_id(cam_id)
         with self._lock:
-            mgr = self._streams.get(cam_id)
+            mgr = self._streams.get(clean_id)
         if mgr is None:
             return False
         mgr.stop(timeout_sec=stop_timeout_sec)
         with self._lock:
-            return self._streams.pop(cam_id, None) is not None
+            return self._streams.pop(clean_id, None) is not None
 
     def get_stream(self, cam_id: str) -> RtspStreamManager | None:
+        clean_id = self._normalize_cam_id(cam_id)
         with self._lock:
-            return self._streams.get(cam_id)
+            return self._streams.get(clean_id)
 
     def cam_ids(self) -> list[str]:
         with self._lock:

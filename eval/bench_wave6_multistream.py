@@ -97,6 +97,7 @@ def _bench_cpu_backend(crops: list[np.ndarray], backend: str) -> dict[str, Any]:
         embs = enc.encode_crops(crops)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert embs.shape == (len(crops), 768)
+        assert np.isfinite(embs).all()
         return {
             "backend": backend,
             "model_path": str(onnx_path),
@@ -205,6 +206,7 @@ def main() -> None:
                 grounder=batcher,
                 encoder=vision_encoder,
                 index=index,
+                governor=gov,
                 tracker_backend="rust",
                 publish_jpeg=False,
             )
