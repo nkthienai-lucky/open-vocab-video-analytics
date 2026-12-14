@@ -1,0 +1,257 @@
+"""SemanticVideoIndex wrapping VectorGallery(dim=768) and SQLiteWalConnection."""
+
+from __future__ import annotations
+
+import math
+import threading
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+from cv_edge_sdk.reid.gallery import VectorGallery
+from cv_edge_sdk.runtime.sqlite_wal import SQLiteWalConnection
+
+from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
+from ov_analytics.schemas import NaturalLanguageQuery, QueryMatch
+
+
+def calibrated_sigmoid_score(
+    cos_sim: float,
+    logit_scale: float = 10.0,
+    logit_bias: float = -2.0,
+) -> float:
+    """Compute numerically stable SigLIP-style calibrated score in [0.0, 1.0]."""
+    z = float(logit_scale) * float(cos_sim) + float(logit_bias)
+    if not math.isfinite(z):
+        raise ov_error(
+            "CV_QUERY_002",
+            f"Non-finite calibration logit computed from cos_sim={cos_sim!r}",
+        )
+    z = max(-60.0, min(60.0, z))
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+_DDL_SCRIPT = """
+CREATE TABLE IF NOT EXISTS tracks (
+    track_uid TEXT PRIMARY KEY,
+    track_id INTEGER NOT NULL,
+    cam_id TEXT NOT NULL,
+    class_label TEXT NOT NULL,
+    first_ts_ms INTEGER NOT NULL,
+    last_ts_ms INTEGER NOT NULL,
+    observation_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS observations (
+    uid TEXT PRIMARY KEY,
+    track_uid TEXT NOT NULL,
+    frame_idx INTEGER NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    x1 REAL NOT NULL,
+    y1 REAL NOT NULL,
+    x2 REAL NOT NULL,
+    y2 REAL NOT NULL,
+    conf REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mask_events (
+    event_id TEXT PRIMARY KEY,
+    track_uid TEXT NOT NULL,
+    frame_idx INTEGER NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    size_h INTEGER NOT NULL,
+    size_w INTEGER NOT NULL,
+    rle_json TEXT NOT NULL,
+    j_score REAL,
+    f_score REAL
+);
+CREATE TABLE IF NOT EXISTS vlm_verifications (
+    event_id TEXT PRIMARY KEY,
+    verified INTEGER NOT NULL,
+    confidence REAL NOT NULL,
+    reasoning TEXT NOT NULL,
+    attrs_json TEXT NOT NULL,
+    created_ts_ms INTEGER NOT NULL
+);
+"""
+
+
+class SemanticVideoIndex:
+    """Thread-safe semantic vector gallery + SQLite WAL metadata store."""
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        embedding_dim: int = 768,
+        max_entries: int | None = 10_000,
+        siglip_logit_scale: float = 10.0,
+        siglip_logit_bias: float = -2.0,
+        gallery_backend: Literal["auto", "rust", "python"] = "auto",
+    ) -> None:
+        if embedding_dim <= 0:
+            raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
+        if siglip_logit_scale <= 0.0:
+            raise ValueError(f"siglip_logit_scale must be > 0, got {siglip_logit_scale}")
+
+        self._dim = int(embedding_dim)
+        self._logit_scale = float(siglip_logit_scale)
+        self._logit_bias = float(siglip_logit_bias)
+        self._lock = threading.RLock()
+        self._gallery = VectorGallery(
+            dim=self._dim,
+            max_entries=max_entries,
+            part_layout="half_split",
+            backend=gallery_backend,
+            registry=OV_ERROR_REGISTRY,
+        )
+        self._db = SQLiteWalConnection(db_path, registry=OV_ERROR_REGISTRY)
+        with self._lock:
+            # sqlite3.executescript() implicitly issues COMMIT first, so call outside transaction().
+            self._db.executescript(_DDL_SCRIPT)
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def gallery_backend_name(self) -> str:
+        return self._gallery.backend_name
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._gallery)
+
+    def query_journal_mode(self) -> str:
+        with self._lock:
+            return self._db.query_journal_mode()
+
+    def track_count(self) -> int:
+        with self._lock:
+            row = self._db.fetchone("SELECT COUNT(*) FROM tracks")
+            return int(row[0]) if row else 0
+
+    def observation_count(self) -> int:
+        with self._lock:
+            row = self._db.fetchone("SELECT COUNT(*) FROM observations")
+            return int(row[0]) if row else 0
+
+    def _validate_embedding_shape(self, embedding: np.ndarray) -> np.ndarray:
+        arr = np.asarray(embedding)
+        if arr.dtype == np.bool_ or arr.ndim != 1 or arr.shape[0] != self._dim:
+            raise ov_error(
+                "CV_QUERY_002",
+                f"Embedding shape {arr.shape} does not match index dim=({self._dim},)",
+                details={"expected_dim": self._dim, "actual_shape": list(arr.shape)},
+            )
+        return arr
+
+    def upsert_observation(
+        self,
+        *,
+        track_id: int,
+        cam_id: str,
+        class_label: str,
+        frame_idx: int,
+        ts_ms: int,
+        bbox_xyxy: tuple[float, float, float, float],
+        conf: float,
+        embedding: np.ndarray,
+    ) -> str:
+        """Index a tracked observation into VectorGallery and SQLite WAL atomically."""
+        emb_arr = self._validate_embedding_shape(embedding)
+        track_uid = f"{cam_id}:{track_id}"
+        obs_uid = f"{cam_id}:{track_id}:{frame_idx}"
+        x1, y1, x2, y2 = bbox_xyxy
+
+        # Lock order invariant: always acquire self._lock before self._db.transaction().
+        with self._lock:
+            self._gallery.upsert(
+                uid=obs_uid,
+                global_id=str(track_id),
+                camera_id=cam_id,
+                class_label=class_label,
+                t_start_ms=int(ts_ms),
+                t_end_ms=int(ts_ms),
+                emb=emb_arr,
+                part_vis=(1.0, 1.0),
+            )
+            with self._db.transaction():
+                self._db.execute(
+                    """
+                    INSERT INTO tracks (
+                        track_uid, track_id, cam_id, class_label,
+                        first_ts_ms, last_ts_ms, observation_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(track_uid) DO UPDATE SET
+                        class_label = excluded.class_label,
+                        first_ts_ms = MIN(tracks.first_ts_ms, excluded.first_ts_ms),
+                        last_ts_ms = MAX(tracks.last_ts_ms, excluded.last_ts_ms),
+                        observation_count = tracks.observation_count + 1
+                    """,
+                    (track_uid, int(track_id), cam_id, class_label, int(ts_ms), int(ts_ms)),
+                )
+                self._db.execute(
+                    """
+                    INSERT OR REPLACE INTO observations (
+                        uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        obs_uid,
+                        track_uid,
+                        int(frame_idx),
+                        int(ts_ms),
+                        float(x1),
+                        float(y1),
+                        float(x2),
+                        float(y2),
+                        float(conf),
+                    ),
+                )
+        return obs_uid
+
+    def query(
+        self,
+        q: NaturalLanguageQuery,
+        query_embedding: np.ndarray,
+    ) -> list[QueryMatch]:
+        """Search VectorGallery using full L2 cosine and calibrate SigLIP scores."""
+        emb_arr = self._validate_embedding_shape(query_embedding)
+        allowed_cams = [q.cam_id] if q.cam_id is not None else None
+        with self._lock:
+            hits = self._gallery.search(
+                emb_arr,
+                top_k=q.top_k,
+                allowed_camera_ids=allowed_cams,
+                min_t_ms=q.min_t_ms,
+                max_t_ms=q.max_t_ms,
+                min_sim=-1.0,
+                part_vis_q=(1.0, 1.0),
+            )
+
+        matches: list[QueryMatch] = []
+        for hit in hits:
+            cal = calibrated_sigmoid_score(
+                hit.sim,
+                logit_scale=self._logit_scale,
+                logit_bias=self._logit_bias,
+            )
+            if cal < q.min_calibrated_score:
+                continue
+            matches.append(
+                QueryMatch(
+                    uid=hit.uid,
+                    track_id=int(hit.global_id),
+                    cam_id=hit.camera_id,
+                    class_label=hit.class_label,
+                    t_start_ms=hit.t_start_ms,
+                    t_end_ms=hit.t_end_ms,
+                    raw_cosine=hit.sim,
+                    calibrated_score=cal,
+                )
+            )
+        matches.sort(key=lambda m: (-m.calibrated_score, -m.raw_cosine, m.uid))
+        return matches
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()

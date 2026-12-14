@@ -1,0 +1,375 @@
+"""Strict Pydantic v2 boundary contracts rejecting bool coercion and NaN/Inf."""
+
+from __future__ import annotations
+
+import math
+from typing import Annotated, Any, Literal
+
+from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
+from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def _reject_bool_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Expected strict integer (not bool), got {type(val).__name__}")
+    return val
+
+
+def _reject_bool_float(val: Any) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Expected finite float (not bool), got {type(val).__name__}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Expected finite float, got {fval!r}")
+    return fval
+
+
+def _validate_xyxy(box: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    if len(box) != 4:
+        raise ValueError(f"xyxy must have 4 elements, got {len(box)}")
+    x1, y1, x2, y2 = (_reject_bool_float(v) for v in box)
+    if x1 < 0.0 or y1 < 0.0 or x2 <= x1 or y2 <= y1:
+        raise ValueError(f"Invalid xyxy box {(x1, y1, x2, y2)}: require 0 <= x1 < x2, 0 <= y1 < y2")
+    return (x1, y1, x2, y2)
+
+
+StrictInt = Annotated[int, _reject_bool_int]
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class TextPromptSpec(_StrictModel):
+    """Natural-language prompt specification."""
+
+    kind: Literal["text"] = "text"
+    text: str = Field(min_length=1)
+
+    @field_validator("text")
+    @classmethod
+    def _strip_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Prompt text must not be blank")
+        return cleaned
+
+
+class BoxPromptSpec(_StrictModel):
+    """Bounding-box prompt specification."""
+
+    kind: Literal["box"] = "box"
+    xyxy: tuple[float, float, float, float]
+    label: str | None = None
+
+    @field_validator("xyxy", mode="before")
+    @classmethod
+    def _check_box(cls, value: Any) -> tuple[float, float, float, float]:
+        if not isinstance(value, (tuple, list)) or len(value) != 4:
+            raise ValueError("xyxy must be a 4-element sequence")
+        return _validate_xyxy((value[0], value[1], value[2], value[3]))
+
+
+class PointPromptSpec(_StrictModel):
+    """Point prompt specification."""
+
+    kind: Literal["point"] = "point"
+    xy: tuple[float, float]
+    is_positive: bool = True
+
+    @field_validator("xy", mode="before")
+    @classmethod
+    def _check_xy(cls, value: Any) -> tuple[float, float]:
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise ValueError("xy must be a 2-element sequence")
+        x = _reject_bool_float(value[0])
+        y = _reject_bool_float(value[1])
+        if x < 0.0 or y < 0.0:
+            raise ValueError(f"Point coordinates must be >= 0, got {(x, y)}")
+        return (x, y)
+
+
+PromptSpec = Annotated[
+    TextPromptSpec | BoxPromptSpec | PointPromptSpec,
+    Field(discriminator="kind"),
+]
+
+
+class OpenVocabDetection(_StrictModel):
+    """Single detection emitted by an open-vocabulary grounder."""
+
+    xyxy: tuple[float, float, float, float]
+    conf: float = Field(ge=0.0, le=1.0)
+    label: str = Field(min_length=1)
+    prompt_index: int = Field(ge=0)
+
+    @field_validator("xyxy", mode="before")
+    @classmethod
+    def _check_box(cls, value: Any) -> tuple[float, float, float, float]:
+        if not isinstance(value, (tuple, list)) or len(value) != 4:
+            raise ValueError("xyxy must be a 4-element sequence")
+        return _validate_xyxy((value[0], value[1], value[2], value[3]))
+
+    @field_validator("conf", mode="before")
+    @classmethod
+    def _check_conf(cls, value: Any) -> float:
+        return _reject_bool_float(value)
+
+    @field_validator("prompt_index", mode="before")
+    @classmethod
+    def _check_prompt_index(cls, value: Any) -> int:
+        return _reject_bool_int(value)
+
+
+class MaskRLE(_StrictModel):
+    """COCO-compatible Fortran-order binary mask RLE."""
+
+    size_hw: tuple[int, int]
+    counts: tuple[int, ...]
+
+    @field_validator("size_hw", mode="before")
+    @classmethod
+    def _check_size_hw(cls, value: Any) -> tuple[int, int]:
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise ValueError("size_hw must be a 2-element (H, W) sequence")
+        h = _reject_bool_int(value[0])
+        w = _reject_bool_int(value[1])
+        if h <= 0 or w <= 0:
+            raise ValueError(f"size_hw must be positive, got {(h, w)}")
+        return (h, w)
+
+    @field_validator("counts", mode="before")
+    @classmethod
+    def _check_counts(cls, value: Any) -> tuple[int, ...]:
+        if not isinstance(value, (tuple, list)) or len(value) == 0:
+            raise ValueError("counts must be a non-empty sequence of non-negative integers")
+        out: list[int] = []
+        for item in value:
+            c = _reject_bool_int(item)
+            if c < 0:
+                raise ValueError(f"RLE count must be >= 0, got {c}")
+            out.append(c)
+        return tuple(out)
+
+    @model_validator(mode="after")
+    def _check_total_pixels(self) -> MaskRLE:
+        expected = self.size_hw[0] * self.size_hw[1]
+        actual = sum(self.counts)
+        if actual != expected:
+            raise ValueError(f"sum(counts)={actual} does not match H*W={expected}")
+        return self
+
+
+class TrackMaskRecord(_StrictModel):
+    """Masklet observation linked to a tracked object."""
+
+    track_id: int
+    frame_idx: int = Field(ge=0)
+    ts_ms: int = Field(ge=0)
+    class_label: str = Field(min_length=1)
+    bbox_xyxy: tuple[float, float, float, float]
+    mask_rle: MaskRLE
+    j_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    f_score: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @field_validator("track_id", "frame_idx", "ts_ms", mode="before")
+    @classmethod
+    def _check_ints(cls, value: Any) -> int:
+        return _reject_bool_int(value)
+
+    @field_validator("bbox_xyxy", mode="before")
+    @classmethod
+    def _check_bbox(cls, value: Any) -> tuple[float, float, float, float]:
+        if not isinstance(value, (tuple, list)) or len(value) != 4:
+            raise ValueError("bbox_xyxy must be a 4-element sequence")
+        return _validate_xyxy((value[0], value[1], value[2], value[3]))
+
+    @field_validator("j_score", "f_score", mode="before")
+    @classmethod
+    def _check_scores(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        return _reject_bool_float(value)
+
+
+class SemanticIndexRecord(_StrictModel):
+    """Metadata record describing an indexed semantic tracklet observation."""
+
+    uid: str = Field(min_length=1)
+    track_id: int
+    cam_id: str = Field(min_length=1)
+    class_label: str = Field(min_length=1)
+    t_start_ms: int = Field(ge=0)
+    t_end_ms: int = Field(ge=0)
+    embedding_dim: int = Field(default=768, gt=0)
+    confidence: float = Field(ge=0.0, le=1.0)
+
+    @field_validator("track_id", "t_start_ms", "t_end_ms", "embedding_dim", mode="before")
+    @classmethod
+    def _check_ints(cls, value: Any) -> int:
+        return _reject_bool_int(value)
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _check_conf(cls, value: Any) -> float:
+        return _reject_bool_float(value)
+
+    @model_validator(mode="after")
+    def _check_time_order(self) -> SemanticIndexRecord:
+        if self.t_start_ms > self.t_end_ms:
+            raise ValueError("t_start_ms must be <= t_end_ms")
+        return self
+
+
+class NaturalLanguageQuery(_StrictModel):
+    """Natural-language retrieval query against SemanticVideoIndex."""
+
+    query_text: str = Field(min_length=1)
+    cam_id: str | None = None
+    min_t_ms: int | None = Field(default=None, ge=0)
+    max_t_ms: int | None = Field(default=None, ge=0)
+    top_k: int = Field(default=10, ge=1, le=200)
+    min_calibrated_score: float = Field(default=0.0, ge=0.0, le=1.0)
+
+    @field_validator("query_text")
+    @classmethod
+    def _strip_query(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("query_text must not be blank")
+        return cleaned
+
+    @field_validator("min_t_ms", "max_t_ms", mode="before")
+    @classmethod
+    def _check_opt_int(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        return _reject_bool_int(value)
+
+    @field_validator("top_k", mode="before")
+    @classmethod
+    def _check_top_k(cls, value: Any) -> int:
+        return _reject_bool_int(value)
+
+    @field_validator("min_calibrated_score", mode="before")
+    @classmethod
+    def _check_score(cls, value: Any) -> float:
+        return _reject_bool_float(value)
+
+    @model_validator(mode="after")
+    def _check_window(self) -> NaturalLanguageQuery:
+        if (
+            self.min_t_ms is not None
+            and self.max_t_ms is not None
+            and self.min_t_ms > self.max_t_ms
+        ):
+            raise ValueError(f"min_t_ms ({self.min_t_ms}) must be <= max_t_ms ({self.max_t_ms})")
+        return self
+
+
+class QueryMatch(_StrictModel):
+    """Single natural-language retrieval hit."""
+
+    uid: str = Field(min_length=1)
+    track_id: int
+    cam_id: str = Field(min_length=1)
+    class_label: str = Field(min_length=1)
+    t_start_ms: int = Field(ge=0)
+    t_end_ms: int = Field(ge=0)
+    raw_cosine: float
+    calibrated_score: float = Field(ge=0.0, le=1.0)
+
+    @field_validator("track_id", "t_start_ms", "t_end_ms", mode="before")
+    @classmethod
+    def _check_ints(cls, value: Any) -> int:
+        return _reject_bool_int(value)
+
+    @field_validator("raw_cosine", "calibrated_score", mode="before")
+    @classmethod
+    def _check_floats(cls, value: Any) -> float:
+        return _reject_bool_float(value)
+
+
+class VlmVerificationOutput(_StrictModel):
+    """Structured output contract returned by async VLM verification."""
+
+    event_id: str = Field(min_length=1)
+    verified: bool
+    confidence: float = Field(ge=0.0, le=1.0)
+    reasoning: str = Field(min_length=1)
+    detected_attributes: tuple[str, ...] = ()
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _check_conf(cls, value: Any) -> float:
+        return _reject_bool_float(value)
+
+
+class VramBudgetConfig(_StrictModel):
+    """VRAM admission and shedding configuration tailored for RTX 5060 8GB."""
+
+    physical_vram_mb: int = Field(default=8151, gt=0)
+    hard_ceiling_mb: int = Field(default=6656, gt=0)
+    driver_safety_margin_mb: int = Field(default=512, ge=0)
+    hot_tier_mb: int = Field(default=2200, ge=0)
+    mask_tier_mb: int = Field(default=1800, ge=0)
+    vlm_tier_mb: int = Field(default=3500, ge=0)
+    shed_cooldown_sec: float = Field(default=5.0, ge=0.0)
+
+    @field_validator(
+        "physical_vram_mb",
+        "hard_ceiling_mb",
+        "driver_safety_margin_mb",
+        "hot_tier_mb",
+        "mask_tier_mb",
+        "vlm_tier_mb",
+        mode="before",
+    )
+    @classmethod
+    def _check_ints(cls, value: Any) -> int:
+        return _reject_bool_int(value)
+
+    @field_validator("shed_cooldown_sec", mode="before")
+    @classmethod
+    def _check_cooldown(cls, value: Any) -> float:
+        return _reject_bool_float(value)
+
+    @model_validator(mode="after")
+    def _check_ceilings(self) -> VramBudgetConfig:
+        if self.hard_ceiling_mb >= self.physical_vram_mb:
+            raise ValueError(
+                f"hard_ceiling_mb ({self.hard_ceiling_mb}) must be < "
+                f"physical_vram_mb ({self.physical_vram_mb})"
+            )
+        if self.driver_safety_margin_mb >= self.physical_vram_mb:
+            raise ValueError(
+                f"driver_safety_margin_mb ({self.driver_safety_margin_mb}) must be < "
+                f"physical_vram_mb ({self.physical_vram_mb})"
+            )
+        return self
+
+
+class PipelineConfig(_StrictModel):
+    """Top-level configuration for HotPathPipeline and cascade policies."""
+
+    cam_id: str = Field(min_length=1)
+    keyframe_interval: int = Field(default=5, ge=1)
+    embedding_dim: int = Field(default=768, ge=1)
+    siglip_logit_scale: float = Field(default=10.0, gt=0.0)
+    siglip_logit_bias: float = -2.0
+    allow_non_commercial_teacher: bool = False
+    privacy_mode: Literal["strict", "relaxed"] = "strict"
+    motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
+    tracker: UnifiedTrackerConfig = Field(default_factory=UnifiedTrackerConfig)
+    vram_budget: VramBudgetConfig = Field(default_factory=VramBudgetConfig)
+
+    @field_validator("keyframe_interval", "embedding_dim", mode="before")
+    @classmethod
+    def _check_ints(cls, value: Any) -> int:
+        return _reject_bool_int(value)
+
+    @field_validator("siglip_logit_scale", "siglip_logit_bias", mode="before")
+    @classmethod
+    def _check_floats(cls, value: Any) -> float:
+        return _reject_bool_float(value)

@@ -1,0 +1,110 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "open-vocab-video-analytics"
+version = "0.1.0"
+description = "Open-Vocabulary Video Analytics, Video Mask Tracking & Small VLM Distillation on RTX 5060 8GB"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "cv-edge-sdk",
+    "numpy>=2.0.0",
+    "opencv-python-headless>=4.10.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "scipy>=1.14.0",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "onnxruntime>=1.20.0,<1.27.0",
+]
+gpu = [
+    "onnxruntime-gpu>=1.20.0,<1.27.0",
+    "nvidia-ml-py>=12.560.0",
+    "tensorrt-cu12>=10.8.0,<11",
+    "torch>=2.7.0",
+    "torchvision>=0.22.0",
+]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.120.0",
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "types-PyYAML>=6.0.12",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ov_analytics"]
+
+[tool.uv]
+package = true
+conflicts = [[{ extra = "cpu" }, { extra = "gpu" }]]
+override-dependencies = ["opencv-python; sys_platform == 'never'"]
+
+[tool.uv.sources]
+cv-edge-sdk = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git", rev = "ba592bca457641d4506b2970bba999a5e4f8d105" }
+torch = [{ index = "pytorch-cu128" }]
+torchvision = [{ index = "pytorch-cu128" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [".sdk-src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"ultralytics".msg = "AGPL-3.0 boundary: ultralytics is strictly forbidden everywhere in open-vocab-video-analytics."
+"cv2.imshow".msg = "Headless Edge runtime: cv2.imshow is banned."
+"torch".msg = "Heavy ML/GPU isolation: only permitted inside designated adapter/trt modules (M2-M5)."
+"torchvision".msg = "Heavy ML/GPU isolation: only permitted inside designated adapter/trt modules (M2-M5)."
+"tensorrt".msg = "Heavy ML/GPU isolation: only permitted inside designated adapter/trt modules (M2-M5)."
+"transformers".msg = "Heavy ML/GPU isolation: only permitted inside designated adapter/trt modules (M2-M5)."
+"accelerate".msg = "Heavy ML/GPU isolation: only permitted inside designated adapter/trt modules (M2-M5)."
+"bitsandbytes".msg = "Heavy ML/GPU isolation: only permitted inside designated adapter/trt modules (M2-M5)."
+"sam2".msg = "Heavy ML/GPU isolation: only permitted inside designated adapter/trt modules (M2-M5)."
+"pynvml".msg = "NVML isolation: pynvml is only permitted inside src/ov_analytics/runtime/nvml_probe.py."
+
+[tool.ruff.lint.per-file-ignores]
+"src/ov_analytics/runtime/nvml_probe.py" = ["TID251"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+
+[[tool.mypy.overrides]]
+module = [
+    "cv2",
+    "cv2.*",
+    "cv_edge_sdk_rs",
+    "cv_edge_sdk_rs.*",
+    "onnxruntime",
+    "onnxruntime.*",
+    "pynvml",
+    "scipy.*",
+    "tensorrt",
+    "tensorrt.*",
+    "torch",
+    "torch.*",
+    "torchvision",
+    "torchvision.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
