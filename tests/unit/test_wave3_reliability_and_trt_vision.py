@@ -542,6 +542,15 @@ def test_readyz_endpoint_reflects_stream_vlm_and_vram_health(tmp_path: Path) -> 
         assert r_ok.json()["status"] == "ready"
         assert r_ok.json()["reasons"] == []
 
+        r_metrics = client.get("/metrics")
+        assert r_metrics.status_code == 200
+        assert "text/plain" in r_metrics.headers["content-type"]
+        body = r_metrics.text
+        assert 'ov_stream_running{cam_id="cam-rz"} 1' in body
+        assert 'ov_vlm_running{cam_id="cam-rz"} 1' in body
+        assert 'ov_vram_used_mb{cam_id="cam-rz"} 2000' in body
+        assert "# TYPE ov_index_observations gauge" in body
+
         # VRAM exceeding safe physical ceiling (8151 - 512 = 7639) -> 503
         probe.mb = 7900
         r_vram = client.get("/readyz")
@@ -572,10 +581,13 @@ def test_readyz_endpoint_reflects_stream_vlm_and_vram_health(tmp_path: Path) -> 
         assert r_shut.status_code == 503
         assert "service_shutting_down" in r_shut.json()["reasons"]
 
-    # Optional stream_manager/vlm_worker None -> 200 ready cleanly.
+    # Optional stream_manager/vlm_worker None -> 200 ready cleanly + escaped Prometheus label.
+    index_min = SemanticVideoIndex(
+        tmp_path / "rz_min.db", embedding_dim=768, gallery_backend="python"
+    )
     state_min = ServiceState(
-        cam_id="cam-min",
-        index=index,
+        cam_id='cam-\\x-"min"\n0',
+        index=index_min,
         text_encoder=SyntheticEmbeddingEncoder(dim=768),
         live_hub=pipe.live_hub,
     )
@@ -583,6 +595,12 @@ def test_readyz_endpoint_reflects_stream_vlm_and_vram_health(tmp_path: Path) -> 
         r_min = min_client.get("/readyz")
         assert r_min.status_code == 200
         assert r_min.json()["status"] == "ready"
+        r_min_m = min_client.get("/metrics")
+        assert r_min_m.status_code == 200
+        assert r'ov_index_tracks{cam_id="cam-\\x-\"min\"\n0"} 0' in r_min_m.text
+        assert "ov_stream_running" not in r_min_m.text
+        assert "ov_vlm_running" not in r_min_m.text
+        assert "ov_vram_used_mb" not in r_min_m.text
 
 
 def test_owlv2_onnx_export_and_vision_runner_path(

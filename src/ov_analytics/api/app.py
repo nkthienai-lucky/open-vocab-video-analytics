@@ -15,7 +15,7 @@ from cv_edge_sdk.runtime.live_hub import LiveFrameHub
 from fastapi import FastAPI, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder
@@ -194,6 +194,22 @@ def _error_payload(
     }
 
 
+def _prom_escape(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _append_prom_metric(
+    lines: list[str],
+    name: str,
+    mtype: Literal["gauge", "counter"],
+    value: int | float,
+    *,
+    cam_label: str,
+) -> None:
+    lines.append(f"# TYPE {name} {mtype}")
+    lines.append(f'{name}{{cam_id="{cam_label}"}} {value}')
+
+
 def _execute_query(state: ServiceState, query: NaturalLanguageQuery) -> QueryResponse:
     q_embs = state.text_encoder.encode_text([query.query_text])
     if q_embs.ndim != 2 or q_embs.shape[0] < 1:
@@ -331,6 +347,196 @@ def create_app(state: ServiceState) -> FastAPI:
                 content=payload.model_dump(),
             )
         return payload
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    def prometheus_metrics() -> PlainTextResponse:
+        cam_lbl = _prom_escape(state.cam_id)
+        lines: list[str] = []
+        _append_prom_metric(
+            lines, "ov_index_tracks", "gauge", state.index.track_count(), cam_label=cam_lbl
+        )
+        _append_prom_metric(
+            lines,
+            "ov_index_observations",
+            "gauge",
+            state.index.observation_count(),
+            cam_label=cam_lbl,
+        )
+        _append_prom_metric(
+            lines,
+            "ov_index_vlm_verifications",
+            "gauge",
+            state.index.vlm_verification_count(),
+            cam_label=cam_lbl,
+        )
+
+        if state.stream_manager is not None:
+            st = state.stream_manager.status()
+            _append_prom_metric(
+                lines,
+                "ov_stream_running",
+                "gauge",
+                1 if st.get("running") else 0,
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_reconnecting",
+                "gauge",
+                1 if st.get("reconnecting") else 0,
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_frames_processed_total",
+                "counter",
+                int(st.get("frames_processed", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_keyframe_ground_calls_total",
+                "counter",
+                int(st.get("keyframe_ground_calls", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_motion_skips_total",
+                "counter",
+                int(st.get("motion_skips", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_reconnects_total",
+                "counter",
+                int(st.get("reconnect_count", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_consecutive_errors",
+                "gauge",
+                int(st.get("consecutive_errors", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_pipeline_compute_fps",
+                "gauge",
+                float(st.get("pipeline_compute_fps", 0.0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_wall_fps",
+                "gauge",
+                float(st.get("stream_wall_fps", 0.0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_stream_mean_compute_ms",
+                "gauge",
+                float(st.get("mean_compute_ms", 0.0)),
+                cam_label=cam_lbl,
+            )
+
+        if state.vlm_worker is not None:
+            vst = state.vlm_worker.stats()
+            _append_prom_metric(
+                lines,
+                "ov_vlm_running",
+                "gauge",
+                1 if vst.get("running") else 0,
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vlm_queue_pending",
+                "gauge",
+                int(vst.get("pending", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vlm_submitted_total",
+                "counter",
+                int(vst.get("submitted", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vlm_completed_total",
+                "counter",
+                int(vst.get("completed", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vlm_failed_total",
+                "counter",
+                int(vst.get("failed", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vlm_dropped_total",
+                "counter",
+                int(vst.get("dropped", 0)),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vlm_mean_latency_ms",
+                "gauge",
+                float(vst.get("mean_latency_ms", 0.0)),
+                cam_label=cam_lbl,
+            )
+
+        if state.probe is not None:
+            _append_prom_metric(
+                lines,
+                "ov_vram_used_mb",
+                "gauge",
+                int(state.probe.used_vram_mb()),
+                cam_label=cam_lbl,
+            )
+        if state.governor is not None:
+            _append_prom_metric(
+                lines,
+                "ov_vram_hard_ceiling_mb",
+                "gauge",
+                int(state.governor.config.hard_ceiling_mb),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vram_resident_hot_mb",
+                "gauge",
+                int(state.governor.resident_mb_for("hot")),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vram_resident_mask_mb",
+                "gauge",
+                int(state.governor.resident_mb_for("mask")),
+                cam_label=cam_lbl,
+            )
+            _append_prom_metric(
+                lines,
+                "ov_vram_resident_vlm_mb",
+                "gauge",
+                int(state.governor.resident_mb_for("vlm")),
+                cam_label=cam_lbl,
+            )
+
+        return PlainTextResponse(
+            content="\n".join(lines) + "\n",
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @app.post("/api/v1/query", response_model=QueryResponse)
     async def query_index(payload: NaturalLanguageQuery) -> QueryResponse:

@@ -2,7 +2,7 @@
 
 **Project 3 (`AI-Engineer-CV`) — Multimodal Open-Vocabulary Video Analytics, Video Mask Tracking & Small VLM Distillation trên RTX 5060 8GB VRAM**
 
-> **Trạng thái hiện tại:** `M0–M6 Complete` (`4097243`, Full 3-Tier Cascade + FastAPI + `LiveFrameHub` + `bluenviron/mediamtx:1.12.2` RTSP TCP `300` frames `854×480` trên `RTX 5060`: **`69.55 FPS`** pipeline compute / `14.379 ms`, `28.41 FPS` stream, **`2899 MiB`** peak NVML `<= 6656 MiB`, MJPEG + Query `73.707 ms` + `SAM 2.1` shed bởi `SmolVLM2` 4-bit NF4, `0` `CV_VRAM_001/002`).  
+> **Trạng thái hiện tại:** `M0–M6 + Edge Optimization Waves 1–3 & Production Release` (`43ba1b5` + `Wave 3 Soak/Observability`: **85 CPU unit/integration tests** + **`bluenviron/mediamtx:1.12.2` RTSP TCP `900` frames** `854×480` trên `RTX 5060`: **`53.16 FPS`** pipeline compute / `18.811 ms`, **`29.12 FPS`** stream wall, **`3226 MiB`** peak NVML `<= 6656 MiB`, `OWLv2 TRT FP16` `23.7 FPS`, `/readyz` + `/metrics` Prometheus + `ops/demo_server.py` + `ops/docker-compose.yml`, `0` `CV_VRAM_001/002`).  
 > **Nền tảng tái sử dụng:** Xây dựng trực tiếp trên [**`cv-edge-sdk v0.1.0`**](https://github.com/nkthienai-lucky/cv-edge-sdk) (`ba592bca457641d4506b2970bba999a5e4f8d105`) và tuân thủ [`AI-Engineer-CV-Roadmap/CONVENTIONS.md`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap/blob/main/CONVENTIONS.md).
 
 ---
@@ -78,10 +78,26 @@ flowchart LR
 | **M4** | Async `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) Event Verification + Student Distillation & Ablation (`Baseline F1=0.6957` -> `SmolVLM2 F1=0.8889` -> `Student CPU F1=0.9286`, `0 MiB` extra VRAM) | **Done** (`7c9fd38`) |
 | **M5** | RTX 5060 `sm_120` Optimization (`ONNX CUDA` / `TRT 10.16 FP16`, `CV_MODEL_004` Precision Gate, Soak Test `VramBudgetGovernor` 3-Tier) | **Done** (`e4f0c42`) |
 | **M6** | FastAPI Query/Ingest Service + `LiveFrameHub` + `MediaMTX` RTSP/WebRTC Integration + Final E2E Audit | **Done** (`4097243`) |
+| **Waves 1–3 & Release** | Edge Inference (`OWLv2 TRT FP16`, `NV12`/adaptive frame pacing, `SmolVLM2` NF4+BF16 vision, `SAM 2.1` occlusion skip, dedup query + SQLite WAL retention, `/readyz`, `/metrics` Prometheus, `ops/docker-compose.yml`, `ops/demo_server.py`, `900`-frame MediaMTX soak) | **Done** (`d009035` → `43ba1b5` + Soak/Ops) |
 
 ---
 
-## 3. Mục lục Tài liệu & ADRs
+## 3. Vận hành Production & Demo (`ops/`)
+
+- **Kiểm chứng CI/CPU (`./ops/verify.sh`):** chạy `ruff format`, `ruff check` (`TID251`), `mypy --strict` (`32` source files), và `pytest tests/unit tests/integration` (`85 passed`).
+- **Hạ tầng Docker (`MediaMTX` + `Prometheus`):**
+  ```bash
+  docker compose -f ops/docker-compose.yml up -d
+  ```
+  `ops/prometheus.yml` scrape `/metrics` tại `host.docker.internal:8088` mỗi `5s`; `/readyz` trả `200` khi stream + VRAM governor khỏe hoặc `503` khi degraded. (Nếu Prometheus chạy trong container Docker trên Linux, khởi chạy server với `--host 0.0.0.0` để gateway Docker kết nối được tới cổng `8088`.)
+- **Interactive 3-Tier Demo UI (`ops/demo_server.py`):**
+  ```bash
+  PYTHONPATH=. .venv/bin/python ops/demo_server.py --host 127.0.0.1 --port 8088
+  ```
+
+---
+
+## 4. Mục lục Tài liệu & ADRs
 
 | Tài liệu | Nội dung chính |
 |---|---|
