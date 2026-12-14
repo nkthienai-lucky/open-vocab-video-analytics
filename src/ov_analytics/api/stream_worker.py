@@ -374,6 +374,18 @@ class RtspStreamManager:
             if not self._async_capture:
                 with suppress(Exception):
                     self._source.close()
+            if not self._stop_event.is_set() and hasattr(self._pipeline, "drain_async"):
+                try:
+                    if not self._pipeline.drain_async(timeout_sec=3.0):
+                        self._logger.warning(
+                            "Timed out draining async embedder at natural stream EOF",
+                            cam_id=self._pipeline.config.cam_id,
+                        )
+                except Exception as exc:
+                    self._logger.warning(
+                        f"Failed draining async embedder at natural stream EOF: {exc}",
+                        cam_id=self._pipeline.config.cam_id,
+                    )
             if hasattr(self._pipeline, "close"):
                 with suppress(Exception):
                     self._pipeline.close()

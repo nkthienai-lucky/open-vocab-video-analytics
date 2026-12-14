@@ -63,6 +63,50 @@ def _is_remote_endpoint(model_id: str) -> bool:
     return any(marker in low for marker in _REMOTE_ENDPOINT_MARKERS)
 
 
+def _is_bitsandbytes_nf4_config(qcfg: Any) -> bool:
+    if not isinstance(qcfg, dict) or not bool(qcfg.get("load_in_4bit")):
+        return False
+    method = str(qcfg.get("quant_method", "bitsandbytes")).strip().lower()
+    qtype = str(qcfg.get("bnb_4bit_quant_type", "nf4")).strip().lower()
+    return method == "bitsandbytes" and qtype == "nf4"
+
+
+def _inspect_local_model_dir(model_id: str) -> tuple[bool, bool, bool]:
+    """Return `(is_local_dir, is_prequantized_nf4, is_non_commercial_local)` from config.json."""
+    model_dir = Path(model_id)
+    if not model_dir.is_dir():
+        return (False, False, False)
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return (True, False, False)
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return (True, False, False)
+    if not isinstance(raw, dict):
+        return (True, False, False)
+
+    is_nf4 = _is_bitsandbytes_nf4_config(raw.get("quantization_config"))
+    markers: list[str] = []
+    for sub in (raw, raw.get("text_config"), raw.get("vision_config")):
+        if not isinstance(sub, dict):
+            continue
+        for key in ("_name_or_path", "model_type"):
+            val = sub.get(key)
+            if isinstance(val, str):
+                markers.append(val)
+        archs = sub.get("architectures")
+        if isinstance(archs, list):
+            markers.extend(str(a) for a in archs)
+    is_nc = any(_is_non_commercial_model(m) for m in markers)
+    return (True, is_nf4, is_nc)
+
+
+def _is_prequantized_local_dir(model_id: str) -> bool:
+    """Return True if `model_id` is a local directory containing pre-quantized bnb NF4 config."""
+    return _inspect_local_model_dir(model_id)[1]
+
+
 def _require_bool(val: Any, *, code: str, name: str) -> bool:
     if not isinstance(val, bool):
         raise ov_error(code, f"{name} must be bool, got {type(val).__name__}")
@@ -413,7 +457,8 @@ class SmolVLM2Adapter:
                 "CV_VLM_004",
                 f"Remote VLM '{clean_model_id}' blocked under PRIVACY_MODE=strict",
             )
-        if not allow_nc and _is_non_commercial_model(clean_model_id):
+        _, _, local_nc = _inspect_local_model_dir(clean_model_id)
+        if not allow_nc and (_is_non_commercial_model(clean_model_id) or local_nc):
             raise ov_error(
                 "CV_VLM_001",
                 f"Non-commercial model '{clean_model_id}' blocked unless "
@@ -482,7 +527,10 @@ class SmolVLM2Adapter:
                 "CV_VLM_004",
                 f"Remote VLM '{self.model_id}' blocked under PRIVACY_MODE=strict",
             )
-        if not self.allow_non_commercial_teacher and _is_non_commercial_model(self.model_id):
+        _, _, local_nc = _inspect_local_model_dir(self.model_id)
+        if not self.allow_non_commercial_teacher and (
+            _is_non_commercial_model(self.model_id) or local_nc
+        ):
             raise ov_error(
                 "CV_VLM_001",
                 f"Non-commercial model '{self.model_id}' blocked by license gate",
@@ -509,15 +557,27 @@ class SmolVLM2Adapter:
                 self.device = target_device
                 self._compute_dtype = compute_dtype
 
-                local_source = Path(self.model_id).exists()
+                local_path_like = self.model_id.startswith(("/", "./", "../", "~"))
+                is_local_dir, prequantized_local, _ = _inspect_local_model_dir(self.model_id)
+                local_source = is_local_dir or local_path_like or Path(self.model_id).exists()
                 load_attempts = (True,) if local_source else (True, False)
                 last_exc: Exception | None = None
                 processor: Any = None
                 model: Any = None
 
+                if prequantized_local and (not use_cuda or self.quantization != "nf4_4bit"):
+                    raise ov_error(
+                        "CV_VLM_001",
+                        f"Pre-quantized NF4 directory '{self.model_id}' requires CUDA and "
+                        f"quantization='nf4_4bit' (got device={target_device!r}, "
+                        f"quantization={self.quantization!r})",
+                    )
+
                 quant_cfg: Any = None
                 use_bnb = use_cuda and self.quantization == "nf4_4bit"
-                if use_bnb:
+                if use_bnb and prequantized_local:
+                    self._active_quantization = "nf4_4bit"
+                elif use_bnb:
                     from transformers import BitsAndBytesConfig
 
                     quant_cfg = BitsAndBytesConfig(
@@ -533,6 +593,7 @@ class SmolVLM2Adapter:
                 else:
                     self._active_quantization = "bf16"
 
+                use_quant_device_map = quant_cfg is not None or (use_bnb and prequantized_local)
                 for local_only in load_attempts:
                     try:
                         processor = AutoProcessor.from_pretrained(
@@ -547,6 +608,8 @@ class SmolVLM2Adapter:
                         if quant_cfg is not None:
                             model_kwargs["quantization_config"] = quant_cfg
                             model_kwargs["device_map"] = {"": target_device}
+                        elif use_quant_device_map:
+                            model_kwargs["device_map"] = {"": target_device}
                         try:
                             model = AutoModelForImageTextToText.from_pretrained(
                                 self.model_id,
@@ -558,7 +621,7 @@ class SmolVLM2Adapter:
                                 self.model_id,
                                 **model_kwargs,
                             )
-                        if quant_cfg is None:
+                        if not use_quant_device_map:
                             model = model.to(target_device)
                         model.eval()
                         break
@@ -581,7 +644,7 @@ class SmolVLM2Adapter:
                 self._cached_yes_no_ids = _extract_yes_no_token_ids(
                     getattr(processor, "tokenizer", None)
                 )
-                self._uses_quantized_device_map = quant_cfg is not None
+                self._uses_quantized_device_map = use_quant_device_map
                 self._last_load_ms = (time.perf_counter() - t_load0) * 1000.0
             except AppError:
                 raise
@@ -596,6 +659,27 @@ class SmolVLM2Adapter:
                 raise ov_error(
                     "CV_VLM_001", f"Failed to load VLM '{self.model_id}': {exc}"
                 ) from exc
+
+    def save_prequantized(self, save_dir: Path | str) -> Path:
+        """Persist loaded (e.g. pre-quantized NF4) model and processor to local NVMe directory."""
+        if not isinstance(save_dir, (str, Path)):
+            raise TypeError(f"save_dir must be str or Path, got {type(save_dir).__name__}")
+        raw_dir = str(save_dir).strip()
+        if not raw_dir or _is_remote_endpoint(raw_dir):
+            raise ValueError(f"save_dir must be a non-blank local path, got {save_dir!r}")
+        out_dir = Path(raw_dir)
+        lease_ctx = (
+            self._governor.acquire_tier("vlm", self.estimated_vram_mb)
+            if self._governor is not None
+            else nullcontext()
+        )
+        with lease_ctx, self._lock:
+            self.load()
+            assert self._model is not None and self._processor is not None
+            out_dir.mkdir(parents=True, exist_ok=True)
+            self._model.save_pretrained(str(out_dir))
+            self._processor.save_pretrained(str(out_dir))
+            return out_dir
 
     def unload(self) -> None:
         """Idempotently release VLM model/processor weights and CUDA allocator cache."""

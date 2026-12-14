@@ -154,8 +154,10 @@ class SemanticVideoIndex:
             )
 
         self._dim = int(embedding_dim)
-        self._logit_scale = float(siglip_logit_scale)
-        self._logit_bias = float(siglip_logit_bias)
+        self._calibration: tuple[float, float] = (
+            float(siglip_logit_scale),
+            float(siglip_logit_bias),
+        )
         self._retention_max_observations = retention_max_observations
         self._lexical_boost = float(lexical_boost)
         self._wal_checkpoint_interval = int(wal_checkpoint_interval)
@@ -188,6 +190,19 @@ class SemanticVideoIndex:
     def dim(self) -> int:
         return self._dim
 
+    @property
+    def calibration(self) -> tuple[float, float]:
+        """Return active SigLIP calibration `(logit_scale, logit_bias)` atomically."""
+        return self._calibration
+
+    @property
+    def _logit_scale(self) -> float:
+        return self._calibration[0]
+
+    @property
+    def _logit_bias(self) -> float:
+        return self._calibration[1]
+
     def set_calibration(self, logit_scale: float, logit_bias: float) -> None:
         """Update SigLIP calibration parameters after lazy encoder weight load."""
         if (
@@ -203,9 +218,11 @@ class SemanticVideoIndex:
             or not math.isfinite(logit_bias)
         ):
             raise ValueError(f"logit_bias must be finite, got {logit_bias!r}")
+        new_cal = (float(logit_scale), float(logit_bias))
+        if new_cal == self._calibration:
+            return
         with self._lock:
-            self._logit_scale = float(logit_scale)
-            self._logit_bias = float(logit_bias)
+            self._calibration = new_cal
 
     @property
     def gallery_backend_name(self) -> str:
@@ -467,7 +484,9 @@ class SemanticVideoIndex:
         trk_cur = self._db.execute(
             """
             DELETE FROM tracks
-            WHERE track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM observations WHERE observations.track_uid = tracks.track_uid
+            )
             """
         )
         return old_uids, max(0, int(trk_cur.rowcount or 0))
@@ -497,7 +516,9 @@ class SemanticVideoIndex:
                     """
                     DELETE FROM tracks
                     WHERE last_ts_ms < ?
-                      AND track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM observations WHERE observations.track_uid = tracks.track_uid
+                      )
                     """,
                     (cutoff_ts_ms,),
                 )
@@ -582,8 +603,7 @@ class SemanticVideoIndex:
         emb_arr = self._validate_embedding_shape(query_embedding)
         allowed_cams = [q.cam_id] if q.cam_id is not None else None
         with self._lock:
-            logit_scale = self._logit_scale
-            logit_bias = self._logit_bias
+            logit_scale, logit_bias = self._calibration
             gallery_len = len(self._gallery)
             if gallery_len == 0:
                 return []

@@ -1,0 +1,226 @@
+{
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "baseline_nvml_vram_mb": 256,
+    "dynamic_b4_trt_build_ms": 0.0
+  },
+  "isolated_owlv2_batching": {
+    "batch_size": 4,
+    "b1_detected_max_batch": 1,
+    "b4_detected_max_batch": 4,
+    "static_b1_loop_ms": 91.04,
+    "static_b1_per_image_ms": 22.76,
+    "dynamic_b4_batched_ms": 91.17,
+    "dynamic_b4_per_image_ms": 22.79,
+    "speedup": 1.0,
+    "mean_top1_iou_vs_b1_all": 1.0,
+    "min_top1_iou_vs_b1_all": 1.0,
+    "top1_label_matches": 4,
+    "frames_evaluated": 4,
+    "max_det_count_delta": 0
+  },
+  "multistream_4cam_800f": {
+    "wave6_baseline": {
+      "detected_grounder_max_batch_size": 1,
+      "total_frames_processed": 800,
+      "elapsed_wall_sec": 4.803,
+      "aggregate_system_wall_fps": 166.57,
+      "aggregate_compute_fps": 178.51,
+      "batcher": {
+        "running": false,
+        "total_requests": 173,
+        "batches_dispatched": 92,
+        "mean_batch_size": 1.88,
+        "max_batch_size": 4,
+        "max_batch_wait_ms": 4.0
+      },
+      "async_embed_totals": {
+        "submitted": 0,
+        "completed": 0,
+        "dropped": 0,
+        "failed": 0,
+        "indexed_total": 0
+      },
+      "cross_camera_query_ok": true,
+      "peak_nvml_vram_mb": 1109,
+      "per_stream": {
+        "car-shadow": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 47.05,
+          "mean_compute_ms": 21.254,
+          "p95_compute_ms": 93.876,
+          "keyframe_ground_calls": 40,
+          "embeddings_indexed": 0
+        },
+        "cows": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 46.12,
+          "mean_compute_ms": 21.685,
+          "p95_compute_ms": 94.684,
+          "keyframe_ground_calls": 40,
+          "embeddings_indexed": 14
+        },
+        "bus": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 42.44,
+          "mean_compute_ms": 23.563,
+          "p95_compute_ms": 104.798,
+          "keyframe_ground_calls": 47,
+          "embeddings_indexed": 14
+        },
+        "horsejump-high": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 42.9,
+          "mean_compute_ms": 23.308,
+          "p95_compute_ms": 96.617,
+          "keyframe_ground_calls": 46,
+          "embeddings_indexed": 14
+        }
+      }
+    },
+    "wave9b_b1_async": {
+      "detected_grounder_max_batch_size": 1,
+      "total_frames_processed": 800,
+      "elapsed_wall_sec": 1.593,
+      "aggregate_system_wall_fps": 502.04,
+      "aggregate_compute_fps": 556.62,
+      "batcher": {
+        "running": false,
+        "total_requests": 41,
+        "batches_dispatched": 11,
+        "mean_batch_size": 3.727,
+        "max_batch_size": 4,
+        "max_batch_wait_ms": 8.0
+      },
+      "async_embed_totals": {
+        "submitted": 22,
+        "completed": 22,
+        "dropped": 0,
+        "failed": 0,
+        "indexed_total": 17
+      },
+      "cross_camera_query_ok": true,
+      "peak_nvml_vram_mb": 1117,
+      "per_stream": {
+        "car-shadow": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 145.14,
+          "mean_compute_ms": 6.89,
+          "p95_compute_ms": 10.171,
+          "keyframe_ground_calls": 5,
+          "embeddings_indexed": 0
+        },
+        "cows": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 135.25,
+          "mean_compute_ms": 7.394,
+          "p95_compute_ms": 10.19,
+          "keyframe_ground_calls": 3,
+          "embeddings_indexed": 0
+        },
+        "bus": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 140.91,
+          "mean_compute_ms": 7.097,
+          "p95_compute_ms": 10.446,
+          "keyframe_ground_calls": 6,
+          "embeddings_indexed": 0
+        },
+        "horsejump-high": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 135.32,
+          "mean_compute_ms": 7.39,
+          "p95_compute_ms": 10.894,
+          "keyframe_ground_calls": 8,
+          "embeddings_indexed": 0
+        }
+      }
+    },
+    "wave9b_dynamic_b4_async": {
+      "detected_grounder_max_batch_size": 4,
+      "total_frames_processed": 800,
+      "elapsed_wall_sec": 1.483,
+      "aggregate_system_wall_fps": 539.38,
+      "aggregate_compute_fps": 614.51,
+      "batcher": {
+        "running": false,
+        "total_requests": 44,
+        "batches_dispatched": 11,
+        "mean_batch_size": 4.0,
+        "max_batch_size": 4,
+        "max_batch_wait_ms": 8.0
+      },
+      "async_embed_totals": {
+        "submitted": 28,
+        "completed": 28,
+        "dropped": 0,
+        "failed": 0,
+        "indexed_total": 20
+      },
+      "cross_camera_query_ok": true,
+      "peak_nvml_vram_mb": 1441,
+      "per_stream": {
+        "car-shadow": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 158.09,
+          "mean_compute_ms": 6.326,
+          "p95_compute_ms": 8.573,
+          "keyframe_ground_calls": 8,
+          "embeddings_indexed": 0
+        },
+        "cows": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 148.83,
+          "mean_compute_ms": 6.719,
+          "p95_compute_ms": 9.972,
+          "keyframe_ground_calls": 7,
+          "embeddings_indexed": 0
+        },
+        "bus": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 156.19,
+          "mean_compute_ms": 6.402,
+          "p95_compute_ms": 9.111,
+          "keyframe_ground_calls": 5,
+          "embeddings_indexed": 0
+        },
+        "horsejump-high": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 151.4,
+          "mean_compute_ms": 6.605,
+          "p95_compute_ms": 10.033,
+          "keyframe_ground_calls": 8,
+          "embeddings_indexed": 0
+        }
+      }
+    },
+    "wall_fps_speedup_vs_w6": 3.24,
+    "compute_fps_speedup_vs_w6": 3.44,
+    "b4_vs_b1_async_wall_ratio": 1.07
+  },
+  "smolvlm2_nf4_nvme": {
+    "isolated_fresh_subprocesses": true,
+    "hf_onthefly_nf4": {
+      "model_id": "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
+      "active_quantization": "nf4_4bit",
+      "cold_load_ms": 73709.69,
+      "first_infer_ms": 6993.53,
+      "warm_infer_ms": 349.43,
+      "vram_after_load_mb": 1918,
+      "verified": true,
+      "confidence": 0.9627
+    },
+    "nvme_prequantized_nf4": {
+      "model_id": "data/models/smolvlm2_nf4",
+      "active_quantization": "nf4_4bit",
+      "cold_load_ms": 21891.31,
+      "first_infer_ms": 2235.96,
+      "warm_infer_ms": 357.79,
+      "vram_after_load_mb": 1898,
+      "verified": true,
+      "confidence": 0.9627
+    },
+    "cold_load_speedup": 3.37,
+    "vqa_parity_ok": true
+  }
+}
