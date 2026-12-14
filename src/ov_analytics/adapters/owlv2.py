@@ -1,0 +1,248 @@
+"""Apache-2.0 OWLv2-Base-Patch16-Ensemble adapter with BF16 autocast and VRAM shedding."""
+
+from __future__ import annotations
+
+import gc
+import inspect
+import math
+from collections.abc import Sequence
+from contextlib import nullcontext
+from typing import Any
+
+import cv2
+import numpy as np
+
+from ov_analytics.errors import ov_error
+from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.schemas import OpenVocabDetection
+
+DEFAULT_OWLV2_MODEL = "google/owlv2-base-patch16-ensemble"
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cudaerrormemoryallocation" in msg
+
+
+class Owlv2Adapter:
+    """Open-vocab detector wrapping google/owlv2-base-patch16-ensemble (Apache-2.0)."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_OWLV2_MODEL,
+        device: str = "cuda:0",
+        max_prompts_per_call: int = 15,
+        estimated_vram_mb: int = 1100,
+        governor: VramBudgetGovernor | None = None,
+    ) -> None:
+        if max_prompts_per_call < 1:
+            raise ValueError(f"max_prompts_per_call must be >= 1, got {max_prompts_per_call}")
+        self.model_id = model_id
+        self.device = device
+        self.max_prompts_per_call = max_prompts_per_call
+        self.estimated_vram_mb = estimated_vram_mb
+        self._governor = governor
+        self._processor: Any = None
+        self._model: Any = None
+        self._last_peak_vram_mb: float | None = None
+
+        if self._governor is not None:
+            self._governor.register_shed_handler(
+                "hot",
+                self.unload,
+                key=f"Owlv2Adapter:{id(self)}",
+            )
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None and self._processor is not None
+
+    @property
+    def last_peak_vram_mb(self) -> float | None:
+        return self._last_peak_vram_mb
+
+    def load(self) -> None:
+        """Lazily load OWLv2 weights onto target device."""
+        if self.is_loaded:
+            return
+        try:
+            import torch
+            from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+
+            target_device = (
+                self.device
+                if (self.device.startswith("cuda") and torch.cuda.is_available())
+                else "cpu"
+            )
+            self.device = target_device
+            try:
+                processor = AutoProcessor.from_pretrained(self.model_id, local_files_only=True)
+                model = AutoModelForZeroShotObjectDetection.from_pretrained(
+                    self.model_id,
+                    local_files_only=True,
+                )
+            except OSError:
+                processor = AutoProcessor.from_pretrained(self.model_id)
+                model = AutoModelForZeroShotObjectDetection.from_pretrained(self.model_id)
+            model.to(target_device)
+            model.eval()
+            self._processor = processor
+            self._model = model
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
+                raise ov_error("CV_VRAM_002", f"CUDA OOM loading {self.model_id}: {exc}") from exc
+            raise ov_error(
+                "CV_GROUND_001",
+                f"Failed to load OWLv2 '{self.model_id}': {exc}",
+            ) from exc
+
+    def unload(self) -> None:
+        """Release model weights and clear CUDA cache."""
+        self._model = None
+        self._processor = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def _validate_inputs(
+        self,
+        prompts: Sequence[str],
+        score_threshold: float,
+    ) -> list[str]:
+        if (
+            isinstance(score_threshold, bool)
+            or not isinstance(score_threshold, (int, float))
+            or not math.isfinite(score_threshold)
+            or score_threshold < 0.0
+            or score_threshold > 1.0
+        ):
+            raise ov_error(
+                "CV_GROUND_003",
+                f"score_threshold must be finite in [0.0, 1.0], got {score_threshold!r}",
+            )
+        cleaned = [p.strip() for p in prompts if isinstance(p, str) and p.strip()]
+        if not cleaned:
+            raise ov_error("CV_GROUND_003", "Prompts sequence must contain at least one label")
+        return cleaned
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        """Run open-vocabulary detection across chunked prompt batches."""
+        valid_prompts = self._validate_inputs(prompts, score_threshold)
+        if frame_bgr.ndim != 3 or frame_bgr.shape[0] <= 0 or frame_bgr.shape[1] <= 0:
+            raise ov_error("CV_GROUND_003", f"Invalid frame shape: {frame_bgr.shape}")
+
+        self.load()
+        import torch
+        from PIL import Image
+
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+
+        detections: list[OpenVocabDetection] = []
+        use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
+        if use_cuda_bf16:
+            torch.cuda.reset_peak_memory_stats(self.device)
+
+        post_fn = getattr(self._processor, "post_process_grounded_object_detection", None)
+        if post_fn is None:
+            post_fn = self._processor.post_process_object_detection
+        sig_params = inspect.signature(post_fn).parameters
+
+        lease_ctx = (
+            self._governor.acquire_tier("hot", self.estimated_vram_mb)
+            if self._governor is not None
+            else nullcontext()
+        )
+        try:
+            with lease_ctx, torch.inference_mode():
+                amp_ctx = (
+                    torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                    if use_cuda_bf16
+                    else nullcontext()
+                )
+                target_sizes = torch.tensor([[h, w]], device=self.device)
+                for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
+                    chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
+                    inputs = self._processor(
+                        text=[chunk],
+                        images=pil_img,
+                        return_tensors="pt",
+                    )
+                    moved = {k: v.to(self.device) for k, v in inputs.items()}
+                    with amp_ctx:
+                        outputs = self._model(**moved)
+
+                    post_kwargs: dict[str, Any] = {
+                        "threshold": float(score_threshold),
+                        "target_sizes": target_sizes,
+                    }
+                    if "text_labels" in sig_params:
+                        post_kwargs["text_labels"] = [chunk]
+
+                    results = post_fn(outputs=outputs, **post_kwargs)
+                    if not results:
+                        continue
+                    res0 = results[0]
+                    boxes = res0["boxes"].detach().float().cpu().numpy()
+                    scores = res0["scores"].detach().float().cpu().numpy()
+                    raw_labels = res0.get("text_labels", res0.get("labels", []))
+
+                    for box, score_val, raw_lbl in zip(boxes, scores, raw_labels, strict=False):
+                        score = float(score_val)
+                        if score < score_threshold:
+                            continue
+                        if isinstance(raw_lbl, int) or hasattr(raw_lbl, "item"):
+                            local_idx = int(raw_lbl.item() if hasattr(raw_lbl, "item") else raw_lbl)
+                            if not (0 <= local_idx < len(chunk)):
+                                continue
+                            canonical_label = chunk[local_idx]
+                        else:
+                            label_str = str(raw_lbl).strip()
+                            if label_str not in chunk:
+                                continue
+                            local_idx = chunk.index(label_str)
+                            canonical_label = label_str
+
+                        x1 = max(0.0, min(float(w), float(box[0])))
+                        y1 = max(0.0, min(float(h), float(box[1])))
+                        x2 = max(0.0, min(float(w), float(box[2])))
+                        y2 = max(0.0, min(float(h), float(box[3])))
+                        if x2 <= x1 or y2 <= y1:
+                            continue
+                        detections.append(
+                            OpenVocabDetection(
+                                xyxy=(x1, y1, x2, y2),
+                                conf=min(1.0, max(0.0, score)),
+                                label=canonical_label,
+                                prompt_index=chunk_start + local_idx,
+                            )
+                        )
+            if use_cuda_bf16:
+                self._last_peak_vram_mb = float(
+                    torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+                )
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
+                raise ov_error("CV_VRAM_002", f"CUDA OOM in OWLv2: {exc}") from exc
+            raise ov_error("CV_GROUND_002", f"OWLv2 inference failed: {exc}") from exc
+
+        return detections

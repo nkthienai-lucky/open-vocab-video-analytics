@@ -114,6 +114,16 @@ class SemanticVideoIndex:
     def dim(self) -> int:
         return self._dim
 
+    def set_calibration(self, logit_scale: float, logit_bias: float) -> None:
+        """Update SigLIP calibration parameters after lazy encoder weight load."""
+        if not math.isfinite(logit_scale) or logit_scale <= 0.0:
+            raise ValueError(f"logit_scale must be finite > 0, got {logit_scale!r}")
+        if not math.isfinite(logit_bias):
+            raise ValueError(f"logit_bias must be finite, got {logit_bias!r}")
+        with self._lock:
+            self._logit_scale = float(logit_scale)
+            self._logit_bias = float(logit_bias)
+
     @property
     def gallery_backend_name(self) -> str:
         return self._gallery.backend_name

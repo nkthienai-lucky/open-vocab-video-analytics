@@ -1,0 +1,64 @@
+{
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "hard_ceiling_mb": 6656
+  },
+  "dataset": {
+    "name": "LVIS v1.0 val (COCO val2017 minival stratified subset)",
+    "seed": 42,
+    "num_images": 100,
+    "num_annotations": 1429
+  },
+  "grounding_dino_tiny": {
+    "model_id": "IDEA-Research/grounding-dino-tiny",
+    "display_name": "Grounding-DINO-Tiny",
+    "precision": "bf16",
+    "score_threshold": 0.15,
+    "num_images": 100,
+    "mean_prompts_per_image": 20.15,
+    "ap": 0.4637,
+    "ap_rare": 0.4906,
+    "ap_common": 0.359,
+    "ap_frequent": 0.4891,
+    "num_evaluated_categories": 269,
+    "mean_latency_ms": 491.92,
+    "peak_torch_vram_mb": 2074.6,
+    "peak_nvml_vram_mb": 5847
+  },
+  "owlv2_base": {
+    "model_id": "google/owlv2-base-patch16-ensemble",
+    "display_name": "OWLv2-Base-Patch16-Ensemble",
+    "precision": "bf16",
+    "score_threshold": 0.1,
+    "num_images": 100,
+    "mean_prompts_per_image": 20.15,
+    "ap": 0.5687,
+    "ap_rare": 0.5889,
+    "ap_common": 0.5659,
+    "ap_frequent": 0.5661,
+    "num_evaluated_categories": 269,
+    "mean_latency_ms": 134.03,
+    "peak_torch_vram_mb": 751.3,
+    "peak_nvml_vram_mb": 1225
+  },
+  "siglip2_retrieval": {
+    "model_id": "google/siglip2-base-patch16-224",
+    "dim": 768,
+    "logit_scale": 112.6689,
+    "logit_bias": -16.7717,
+    "num_crops_indexed": 250,
+    "num_queries": 108,
+    "recall_at_1": 0.75,
+    "recall_at_5": 0.8889,
+    "encode_crops_total_ms": 1435.19,
+    "encode_ms_per_crop": 5.741,
+    "encode_text_total_ms": 66.44,
+    "python_gallery_total_ms": 327.743,
+    "rust_gallery_total_ms": 32.132,
+    "rust_per_query_ms": 0.2975,
+    "speedup_x": 10.2,
+    "max_abs_diff": 2.549618358105299e-08,
+    "peak_torch_vram_mb": 1489.5,
+    "peak_nvml_vram_mb": 2227
+  }
+}

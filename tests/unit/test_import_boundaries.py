@@ -10,7 +10,26 @@ SCAN_DIRS = ("src", "tests", "eval", "ops")
 
 FORBIDDEN_ROOT_MODULES = frozenset({"ultralytics"})
 HEAVY_ML_MODULES = frozenset(
-    {"torch", "torchvision", "tensorrt", "transformers", "accelerate", "bitsandbytes", "sam2"}
+    {
+        "torch",
+        "torchvision",
+        "tensorrt",
+        "transformers",
+        "accelerate",
+        "bitsandbytes",
+        "sam2",
+        "PIL",
+        "huggingface_hub",
+        "safetensors",
+        "sentencepiece",
+    }
+)
+ML_ALLOWED_FILES = frozenset(
+    {
+        "src/ov_analytics/adapters/grounding_dino.py",
+        "src/ov_analytics/adapters/owlv2.py",
+        "src/ov_analytics/adapters/siglip2.py",
+    }
 )
 NVML_ALLOWED_FILES = frozenset({"src/ov_analytics/runtime/nvml_probe.py"})
 
@@ -31,22 +50,28 @@ def _const_str(node: ast.AST) -> str | None:
     return None
 
 
+def _build_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _inside_function_def(node: ast.AST, parents: dict[int, ast.AST]) -> bool:
+    cur: ast.AST | None = node
+    while cur is not None:
+        cur = parents.get(id(cur))
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return True
+    return False
+
+
 def _check_file(path: Path) -> list[str]:
     rel = path.relative_to(ROOT).as_posix()
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+    parents = _build_parent_map(tree)
     violations: list[str] = []
-
-    # Verify top-level imports in nvml_probe.py do not pull pynvml eagerly.
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                root_pkg = alias.name.split(".", 1)[0]
-                if root_pkg == "pynvml":
-                    violations.append(f"{rel}:{stmt.lineno} top-level import pynvml is forbidden")
-        elif isinstance(stmt, ast.ImportFrom) and stmt.module:
-            root_pkg = stmt.module.split(".", 1)[0]
-            if root_pkg == "pynvml":
-                violations.append(f"{rel}:{stmt.lineno} top-level from pynvml import is forbidden")
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -55,9 +80,19 @@ def _check_file(path: Path) -> list[str]:
                 if root_pkg in FORBIDDEN_ROOT_MODULES:
                     violations.append(f"{rel}:{node.lineno} forbidden import {alias.name}")
                 if root_pkg in HEAVY_ML_MODULES:
-                    violations.append(f"{rel}:{node.lineno} isolated ML import {alias.name}")
-                if root_pkg == "pynvml" and rel not in NVML_ALLOWED_FILES:
-                    violations.append(f"{rel}:{node.lineno} pynvml outside nvml_probe.py")
+                    if rel not in ML_ALLOWED_FILES:
+                        violations.append(f"{rel}:{node.lineno} isolated ML import {alias.name}")
+                    elif not _inside_function_def(node, parents):
+                        violations.append(
+                            f"{rel}:{node.lineno} module-scope ML import {alias.name} is forbidden"
+                        )
+                if root_pkg == "pynvml":
+                    if rel not in NVML_ALLOWED_FILES:
+                        violations.append(f"{rel}:{node.lineno} pynvml outside nvml_probe.py")
+                    elif not _inside_function_def(node, parents):
+                        violations.append(
+                            f"{rel}:{node.lineno} module-scope import pynvml is forbidden"
+                        )
 
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
@@ -65,9 +100,19 @@ def _check_file(path: Path) -> list[str]:
             if root_pkg in FORBIDDEN_ROOT_MODULES:
                 violations.append(f"{rel}:{node.lineno} forbidden from-import {mod}")
             if root_pkg in HEAVY_ML_MODULES:
-                violations.append(f"{rel}:{node.lineno} isolated ML from-import {mod}")
-            if root_pkg == "pynvml" and rel not in NVML_ALLOWED_FILES:
-                violations.append(f"{rel}:{node.lineno} pynvml outside nvml_probe.py")
+                if rel not in ML_ALLOWED_FILES:
+                    violations.append(f"{rel}:{node.lineno} isolated ML from-import {mod}")
+                elif not _inside_function_def(node, parents):
+                    violations.append(
+                        f"{rel}:{node.lineno} module-scope ML from-import {mod} is forbidden"
+                    )
+            if root_pkg == "pynvml":
+                if rel not in NVML_ALLOWED_FILES:
+                    violations.append(f"{rel}:{node.lineno} pynvml outside nvml_probe.py")
+                elif not _inside_function_def(node, parents):
+                    violations.append(
+                        f"{rel}:{node.lineno} module-scope from pynvml import is forbidden"
+                    )
             if root_pkg == "cv2" and any(a.name == "imshow" for a in node.names):
                 violations.append(f"{rel}:{node.lineno} cv2.imshow is banned")
 
@@ -112,7 +157,7 @@ def _check_file(path: Path) -> list[str]:
 
 
 def test_import_boundaries() -> None:
-    """Enforce zero AGPL/GUI leaks and strict ML/NVML isolation across the repository."""
+    """Enforce zero AGPL/GUI leaks and strict lazy ML/NVML isolation across the repository."""
     all_violations: list[str] = []
     for py_file in _iter_python_files():
         all_violations.extend(_check_file(py_file))

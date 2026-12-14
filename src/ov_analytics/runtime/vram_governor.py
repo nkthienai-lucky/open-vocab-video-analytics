@@ -53,7 +53,9 @@ class VramBudgetGovernor:
         self._active_leases: dict[TierName, int] = {t: 0 for t in _ALL_TIERS}
         self._resident_mb: dict[TierName, int] = {t: 0 for t in _ALL_TIERS}
         self._tier_gen: dict[TierName, int] = {t: 0 for t in _ALL_TIERS}
-        self._shed_handlers: dict[TierName, Callable[[], None]] = {}
+        self._shed_handlers: dict[TierName, dict[str, Callable[[], None]]] = {
+            t: {} for t in _ALL_TIERS
+        }
         self._pending_shed: set[TierName] = set()
         self._shed_until: float = 0.0
         self._in_shed_cooldown: bool = False
@@ -97,10 +99,16 @@ class VramBudgetGovernor:
         with self._lock:
             return self._resident_mb[tier]
 
-    def register_shed_handler(self, tier: TierName, handler: Callable[[], None]) -> None:
-        """Register a weight-eviction callback invoked outside the governor lock."""
+    def register_shed_handler(
+        self,
+        tier: TierName,
+        handler: Callable[[], None],
+        *,
+        key: str = "default",
+    ) -> None:
+        """Register a named weight-eviction callback invoked outside the governor lock."""
         with self._lock:
-            self._shed_handlers[tier] = handler
+            self._shed_handlers[tier][key] = handler
 
     def _shed_order_for(self, requesting_tier: TierName) -> tuple[TierName, ...]:
         if requesting_tier == "hot":
@@ -141,6 +149,17 @@ class VramBudgetGovernor:
                             self._resident_mb[target_tier] = 0
                             self._pending_shed.discard(target_tier)
 
+    def _composite_handler_locked(self, tier: TierName) -> Callable[[], None] | None:
+        handlers = list(self._shed_handlers[tier].values())
+        if not handlers:
+            return None
+
+        def _run_all() -> None:
+            for fn in handlers:
+                fn()
+
+        return _run_all
+
     def evict_tier(self, tier: TierName) -> bool:
         """Explicitly evict a cached tier's resident weights if no active lease is held."""
         handler: Callable[[], None] | None = None
@@ -148,10 +167,10 @@ class VramBudgetGovernor:
         with self._lock:
             if self._active_leases[tier] > 0:
                 return False
-            if self._resident_mb[tier] == 0:
+            if self._resident_mb[tier] == 0 and not self._shed_handlers[tier]:
                 return True
             snap_gen = self._tier_gen[tier]
-            handler = self._shed_handlers.get(tier)
+            handler = self._composite_handler_locked(tier)
             if handler is None:
                 self._resident_mb[tier] = 0
                 return True
@@ -193,7 +212,7 @@ class VramBudgetGovernor:
             if not ok:
                 for other in self._shed_order_for(tier):
                     if self._active_leases[other] == 0 and self._resident_mb[other] > 0:
-                        handler = self._shed_handlers.get(other)
+                        handler = self._composite_handler_locked(other)
                         if handler is not None:
                             candidates.append((other, self._tier_gen[other], handler))
                         else:
@@ -261,7 +280,7 @@ class VramBudgetGovernor:
                 self._active_leases[tier] = max(0, self._active_leases[tier] - 1)
                 if self._active_leases[tier] == 0 and tier in self._pending_shed:
                     deferred_gen = self._tier_gen[tier]
-                    deferred_handler = self._shed_handlers.get(tier)
+                    deferred_handler = self._composite_handler_locked(tier)
                     if deferred_handler is None:
                         self._resident_mb[tier] = 0
                         self._pending_shed.discard(tier)
@@ -280,7 +299,7 @@ class VramBudgetGovernor:
             self._shed_until = self._clock() + self.config.shed_cooldown_sec
             for tier in ("vlm", "mask"):
                 if self._active_leases[tier] == 0:
-                    handler = self._shed_handlers.get(tier)
+                    handler = self._composite_handler_locked(tier)
                     if handler is not None and self._resident_mb[tier] > 0:
                         to_shed_now.append((tier, self._tier_gen[tier], handler))
                     else:
