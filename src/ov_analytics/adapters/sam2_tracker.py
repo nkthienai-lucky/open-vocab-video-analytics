@@ -73,7 +73,7 @@ def _tight_bbox_from_mask(mask_u8: np.ndarray) -> tuple[float, float, float, flo
 
 
 def _outputs_occluded(outputs: Any) -> bool:
-    """Return True when SAM 2.1 reports object_score_logits < 0 across all tracked objects."""
+    """Return True when SAM 2.1 reports non-finite or all-negative object_score_logits."""
     obj_scores = getattr(outputs, "object_score_logits", None)
     if obj_scores is None:
         return False
@@ -83,6 +83,8 @@ def _outputs_occluded(outputs: Any) -> bool:
         arr = np.asarray(obj_scores, dtype=np.float32)
     if arr.size == 0:
         return False
+    if not np.all(np.isfinite(arr)):
+        return True
     return bool(np.max(arr) < 0.0)
 
 
@@ -570,6 +572,14 @@ class Sam2VideoTrackerAdapter:
                     adm.evicted_frames,
                     pinned_seeds=frozenset(policy.seed_frames),
                 )
+                records = self._masks_to_records(
+                    logits,
+                    obj_ids=ordered_obj_ids,
+                    labels=labels,
+                    frame_idx=clean_fidx,
+                    ts_ms=clean_ts,
+                    frame_hw=(h, w),
+                )
                 self._sessions[session_id] = _SessionState(
                     session=session,
                     policy=policy,
@@ -579,14 +589,7 @@ class Sam2VideoTrackerAdapter:
                     frame_hw=(h, w),
                     eviction_count=len(adm.evicted_frames),
                 )
-                return self._masks_to_records(
-                    logits,
-                    obj_ids=ordered_obj_ids,
-                    labels=labels,
-                    frame_idx=clean_fidx,
-                    ts_ms=clean_ts,
-                    frame_hw=(h, w),
-                )
+                return records
         except AppError:
             raise
         except Exception as exc:
@@ -733,5 +736,21 @@ class Sam2VideoTrackerAdapter:
                 ts_ms=ts_ms,
             )
             return records[clean_tid]
-        records = self.propagate_frame(sid, frame_bgr, frame_idx=frame_idx, ts_ms=ts_ms)
-        return records[clean_tid]
+        try:
+            records = self.propagate_frame(sid, frame_bgr, frame_idx=frame_idx, ts_ms=ts_ms)
+            return records[clean_tid]
+        except AppError as exc:
+            if exc.code_str != "CV_MASK_001":
+                raise
+            with self._lock:
+                session_gone = sid not in self._sessions
+            if not session_gone:
+                raise
+            records = self.start_session(
+                sid,
+                frame_bgr,
+                {clean_tid: prompt},
+                frame_idx=frame_idx,
+                ts_ms=ts_ms,
+            )
+            return records[clean_tid]

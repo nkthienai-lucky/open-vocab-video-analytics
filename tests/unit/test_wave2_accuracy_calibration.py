@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import builtins
 import math
 import sys
 import threading
 import types
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import pytest
 from cv_edge_sdk.inference.runner import build_sidecar_meta, write_sidecar_meta
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
 from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.tracking.types import TrackOutput
 
 from ov_analytics.adapters import Sam2VideoTrackerAdapter, Siglip2Encoder, SmolVLM2Adapter
@@ -45,9 +47,20 @@ def test_semantic_store_track_deduplication(tmp_path: Path) -> None:
     idx = SemanticVideoIndex(tmp_path / "dedup.db", embedding_dim=8, gallery_backend="python")
     try:
         q_vec = _unit(0)
-        # Track 1 has 8 high-sim observations; track 2 and track 3 have lower-sim observations.
-        for fidx in range(8):
-            emb = _unit(0) * (0.95 - 0.01 * fidx) + _unit(1) * 0.1
+        # Empty index returns [] cleanly even when deduplicate_tracks=True.
+        assert (
+            SemanticVideoIndex(
+                tmp_path / "empty.db", embedding_dim=8, gallery_backend="python"
+            ).query(
+                NaturalLanguageQuery(query_text="car", top_k=5, deduplicate_tracks=True),
+                q_vec,
+            )
+            == []
+        )
+
+        # Track 1 has 35 high-sim observations (>25 over-fetch cap); tracks 2 and 3 sit below them.
+        for fidx in range(35):
+            emb = _unit(0) * (0.98 - 0.005 * fidx) + _unit(1) * 0.1
             idx.upsert_observation(
                 track_id=1,
                 cam_id="cam0",
@@ -274,9 +287,38 @@ def test_siglip2_text_normalization_and_sidecar_calibration(
         lambda *a, **kw: types.SimpleNamespace(close=lambda: None),
     )
     edge = Siglip2EdgeVisionEncoder(onnx_path, backend="onnx_cpu", verify_sha256=False)
-    edge.load()
-    assert edge.logit_scale == pytest.approx(14.25)
-    assert edge.logit_bias == pytest.approx(-1.75)
+    # Edge encoder rejects non-finite sidecar metadata and isn't shadowed by unloaded text_encoder.
+    bad_onnx = tmp_path / "bad_siglip2.onnx"
+    bad_onnx.write_bytes(b"fake-onnx")
+    (tmp_path / "bad_siglip2.onnx.meta.json").write_text(
+        '{"precision": "fp32", "logit_scale": Infinity, "logit_bias": NaN}',
+        encoding="utf-8",
+    )
+    unloaded_text = Siglip2Encoder(device="cpu")
+    edge_bad = Siglip2EdgeVisionEncoder(
+        bad_onnx,
+        backend="onnx_cpu",
+        verify_sha256=False,
+        logit_scale=11.0,
+        logit_bias=-3.0,
+        text_encoder=unloaded_text,
+    )
+    edge_bad.load()
+    assert edge_bad.logit_scale == pytest.approx(11.0)
+    assert edge_bad.logit_bias == pytest.approx(-3.0)
+    edge.unload()
+    edge_bad.unload()
+
+    # Loaded text_encoder overrides sidecar defaults.
+    edge_with_unloaded = Siglip2EdgeVisionEncoder(
+        onnx_path,
+        backend="onnx_cpu",
+        verify_sha256=False,
+        text_encoder=unloaded_text,
+    )
+    edge_with_unloaded.load()
+    assert edge_with_unloaded.logit_scale == pytest.approx(14.25)
+    assert edge_with_unloaded.logit_bias == pytest.approx(-1.75)
 
 
 def test_siglip2_export_persists_logit_scale_and_bias_sidecar(
@@ -303,7 +345,7 @@ def test_siglip2_export_persists_logit_scale_and_bias_sidecar(
         def reshape(self, *_a: Any) -> _FakeParam:
             return self
 
-        def item(self) -> float:
+        def item(self) -> builtins.float:
             return self._val
 
     class _FakeBaseModule:
@@ -328,8 +370,8 @@ def test_siglip2_export_persists_logit_scale_and_bias_sidecar(
         def eval(self) -> _FakeSiglipHfModel:
             return self
 
-    fake_torch.nn = types.SimpleNamespace(Module=_FakeBaseModule)  # type: ignore[attr-defined]
-    fake_torch.nn.functional = types.SimpleNamespace(normalize=lambda x, **_kw: x)  # type: ignore[attr-defined]
+    fake_nn_functional = types.SimpleNamespace(normalize=lambda x, **_kw: x)
+    fake_torch.nn = types.SimpleNamespace(Module=_FakeBaseModule, functional=fake_nn_functional)  # type: ignore[attr-defined]
     fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
     fake_torch.float32 = "float32"  # type: ignore[attr-defined]
     fake_torch.randn = lambda *a, **kw: "dummy"  # type: ignore[attr-defined]
@@ -404,7 +446,7 @@ def test_sam2_occlusion_gating_clamping_uint8_path_and_rlock(
         def __getitem__(self, item: Any) -> _FakeTorchTensor:
             return _FakeTorchTensor(self._arr[item])
 
-        def __gt__(self, other: float) -> _FakeTorchTensor:
+        def __gt__(self, other: builtins.float) -> _FakeTorchTensor:
             return _FakeTorchTensor(self._arr > other)
 
         def __eq__(self, other: object) -> _FakeTorchTensor:  # type: ignore[override]
@@ -439,16 +481,13 @@ def test_sam2_occlusion_gating_clamping_uint8_path_and_rlock(
 
     class _MockSess:
         def __init__(self) -> None:
-            self.obj_ids: list[int] = [1, 2]
-            self.obj_with_new_inputs: list[int] = [1, 2]
+            self.obj_ids: list[int] = []
+            self.obj_with_new_inputs: list[int] = []
             self.processed_frames: dict[int, Any] = {}
-            self.output_dict_per_obj: dict[int, dict[str, dict[int, Any]]] = {
-                1: {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}},
-                2: {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}},
-            }
-            self.frames_tracked_per_obj: dict[int, dict[int, bool]] = {1: {}, 2: {}}
-            self.point_inputs_per_obj: dict[int, dict[int, Any]] = {1: {}, 2: {}}
-            self.mask_inputs_per_obj: dict[int, dict[int, Any]] = {1: {}, 2: {}}
+            self.output_dict_per_obj: dict[int, dict[str, dict[int, Any]]] = {}
+            self.frames_tracked_per_obj: dict[int, dict[int, bool]] = {}
+            self.point_inputs_per_obj: dict[int, dict[int, Any]] = {}
+            self.mask_inputs_per_obj: dict[int, dict[int, Any]] = {}
 
     proc_calls: list[dict[str, Any]] = []
 
@@ -458,6 +497,17 @@ def test_sam2_occlusion_gating_clamping_uint8_path_and_rlock(
 
         def add_inputs_to_inference_session(self, **kwargs: Any) -> None:
             proc_calls.append(kwargs)
+            sess = kwargs["inference_session"]
+            for oid in kwargs["obj_ids"]:
+                if oid not in sess.obj_ids:
+                    sess.obj_ids.append(oid)
+                    sess.output_dict_per_obj[oid] = {
+                        "cond_frame_outputs": {},
+                        "non_cond_frame_outputs": {},
+                    }
+                    sess.frames_tracked_per_obj[oid] = {}
+                    sess.point_inputs_per_obj[oid] = {}
+                    sess.mask_inputs_per_obj[oid] = {}
 
         def __call__(self, *, images: Any, return_tensors: str = "pt") -> dict[str, Any]:
             return {"pixel_values": images}
@@ -537,18 +587,99 @@ def test_sam2_occlusion_gating_clamping_uint8_path_and_rlock(
     assert adapter.session_memory_len("s-occ") == 2
     assert 3 not in sess_state.session.processed_frames
 
+    # NaN object_score_logits also skipped from memory admission even when mask has foreground.
+    def _nan_call(*, inference_session: _MockSess, frame: Any, frame_idx: int) -> Any:
+        inference_session.processed_frames[frame_idx] = frame
+        logits = np.full((2, 1, 16, 16), -4.0, dtype=np.float32)
+        logits[0, 0, 2:6, 2:6] = 5.0
+        return types.SimpleNamespace(
+            pred_masks=_FakeTorchTensor(logits),
+            object_score_logits=_FakeTorchTensor(np.array([float("nan"), 1.0], dtype=np.float32)),
+        )
+
+    monkeypatch.setattr(model, "__call__", _nan_call)
+    adapter.propagate_frame("s-occ", frame, frame_idx=4, ts_ms=160)
+    assert adapter.session_memory_len("s-occ") == 2
+    assert 4 not in sess_state.session.processed_frames
+
+    # Single-object Torch uint8 path + degenerate clamped box raises without leaking session.
+    class _SingleObjSam2:
+        def __call__(self, *, inference_session: _MockSess, frame: Any, frame_idx: int) -> Any:
+            inference_session.obj_ids = [1]
+            inference_session.processed_frames[frame_idx] = frame
+            logits = np.full((1, 1, 16, 16), -4.0, dtype=np.float32)
+            logits[0, 0, 3:7, 3:7] = 6.0
+            return types.SimpleNamespace(
+                pred_masks=_FakeTorchTensor(logits),
+                object_score_logits=_FakeTorchTensor(np.array([2.0], dtype=np.float32)),
+            )
+
+    single_adapter = Sam2VideoTrackerAdapter(device="cpu")
+    single_adapter._processor = _MockProc()
+    single_adapter._model = _SingleObjSam2()
+    single_adapter._torch_dtype = "float32"
+
+    with pytest.raises(AppError) as exc_deg:
+        single_adapter.start_session(
+            "s-bad-box",
+            frame,
+            {1: BoxPromptSpec(xyxy=(20.0, 20.0, 30.0, 30.0))},
+        )
+    assert exc_deg.value.code_str == "CV_MASK_001"
+    assert single_adapter.active_session_ids == ()
+
+    # track_mask recovers cleanly when another thread calls unload() after has_session check.
+    r1 = single_adapter.track_mask(
+        frame, BoxPromptSpec(xyxy=(2.0, 2.0, 8.0, 8.0)), frame_idx=0, ts_ms=0, track_id=9
+    )
+    assert r1.bbox_xyxy is not None
+
+    orig_propagate = single_adapter.propagate_frame
+
+    def _race_unload_then_propagate(
+        session_id: str,
+        frame_bgr: np.ndarray,
+        *,
+        frame_idx: int,
+        ts_ms: int,
+    ) -> dict[int, Any]:
+        single_adapter.unload()
+        single_adapter._processor = _MockProc()
+        single_adapter._model = _SingleObjSam2()
+        single_adapter._torch_dtype = "float32"
+        return orig_propagate(session_id, frame_bgr, frame_idx=frame_idx, ts_ms=ts_ms)
+
+    monkeypatch.setattr(single_adapter, "propagate_frame", _race_unload_then_propagate)
+    r2 = single_adapter.track_mask(
+        frame, BoxPromptSpec(xyxy=(2.0, 2.0, 8.0, 8.0)), frame_idx=1, ts_ms=40, track_id=9
+    )
+    assert r2.track_id == 9 and r2.bbox_xyxy is not None
+
 
 def test_stream_manager_uniform_temporal_sampling(tmp_path: Path) -> None:
     class _EmptySource:
         cam_id = "cam-buf"
+        width = 4
+        height = 4
+        fps = 25.0
+        active_kind = "synthetic"
 
         def open(self) -> None:
             return None
 
-        def read_frame(self) -> VideoFrame | None:
+        def read(self) -> VideoFrame | None:
             return None
 
+        def __iter__(self) -> Iterator[VideoFrame]:
+            return iter(())
+
         def close(self) -> None:
+            return None
+
+        def __enter__(self) -> _EmptySource:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
             return None
 
     class _NoopGrounder:
@@ -580,7 +711,14 @@ def test_stream_manager_uniform_temporal_sampling(tmp_path: Path) -> None:
     )
     try:
         mgr = RtspStreamManager(_EmptySource(), pipe, prompts=["person"], max_buffered_frames=20)
-        for i in range(16):
+        assert mgr.latest_clip_frames(max_frames=4) == []
+
+        for i in range(2):
+            mgr._buffer.append(np.full((4, 4, 3), i, dtype=np.uint8))
+        short = mgr.latest_clip_frames(max_frames=4)
+        assert [int(f[0, 0, 0]) for f in short] == [0, 1]
+
+        for i in range(2, 16):
             mgr._buffer.append(np.full((4, 4, 3), i, dtype=np.uint8))
 
         sampled = mgr.latest_clip_frames(max_frames=4)

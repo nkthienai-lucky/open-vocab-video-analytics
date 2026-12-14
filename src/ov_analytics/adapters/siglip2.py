@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
@@ -388,8 +389,12 @@ def export_siglip2_vision_onnx(
         },
     )
     if hasattr(model, "logit_scale") and model.logit_scale is not None:
-        meta["logit_scale"] = float(model.logit_scale.exp().detach().float().reshape(()).item())
+        scale_val = float(model.logit_scale.exp().detach().float().reshape(()).item())
+        if math.isfinite(scale_val) and scale_val > 0.0:
+            meta["logit_scale"] = scale_val
     if hasattr(model, "logit_bias") and model.logit_bias is not None:
-        meta["logit_bias"] = float(model.logit_bias.detach().float().reshape(()).item())
+        bias_val = float(model.logit_bias.detach().float().reshape(()).item())
+        if math.isfinite(bias_val):
+            meta["logit_bias"] = bias_val
     write_sidecar_meta(out_path, meta)
     return out_path

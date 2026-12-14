@@ -8,7 +8,7 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from cv_edge_sdk.reid.gallery import VectorGallery
@@ -355,32 +355,14 @@ class SemanticVideoIndex:
                 obs_uids.append(obs_uid)
         return obs_uids
 
-    def query(
-        self,
-        q: NaturalLanguageQuery,
-        query_embedding: np.ndarray,
+    @staticmethod
+    def _build_sorted_matches(
+        hits: Sequence[Any],
+        *,
+        min_calibrated_score: float,
+        logit_scale: float,
+        logit_bias: float,
     ) -> list[QueryMatch]:
-        """Search VectorGallery using full L2 cosine and calibrate SigLIP scores."""
-        emb_arr = self._validate_embedding_shape(query_embedding)
-        allowed_cams = [q.cam_id] if q.cam_id is not None else None
-        with self._lock:
-            logit_scale = self._logit_scale
-            logit_bias = self._logit_bias
-            fetch_k = (
-                min(max(q.top_k * 5, 25), max(len(self._gallery), q.top_k))
-                if q.deduplicate_tracks
-                else q.top_k
-            )
-            hits = self._gallery.search(
-                emb_arr,
-                top_k=fetch_k,
-                allowed_camera_ids=allowed_cams,
-                min_t_ms=q.min_t_ms,
-                max_t_ms=q.max_t_ms,
-                min_sim=-1.0,
-                part_vis_q=(1.0, 1.0),
-            )
-
         matches: list[QueryMatch] = []
         for hit in hits:
             cal = calibrated_sigmoid_score(
@@ -388,7 +370,7 @@ class SemanticVideoIndex:
                 logit_scale=logit_scale,
                 logit_bias=logit_bias,
             )
-            if cal < q.min_calibrated_score:
+            if cal < min_calibrated_score:
                 continue
             matches.append(
                 QueryMatch(
@@ -403,9 +385,10 @@ class SemanticVideoIndex:
                 )
             )
         matches.sort(key=lambda m: (-m.calibrated_score, -m.raw_cosine, m.uid))
-        if not q.deduplicate_tracks:
-            return matches
+        return matches
 
+    @staticmethod
+    def _deduplicate_by_track(matches: list[QueryMatch], top_k: int) -> list[QueryMatch]:
         deduped: list[QueryMatch] = []
         seen_tracks: set[tuple[str, int]] = set()
         for match in matches:
@@ -414,9 +397,62 @@ class SemanticVideoIndex:
                 continue
             seen_tracks.add(key)
             deduped.append(match)
-            if len(deduped) >= q.top_k:
+            if len(deduped) >= top_k:
                 break
         return deduped
+
+    def query(
+        self,
+        q: NaturalLanguageQuery,
+        query_embedding: np.ndarray,
+    ) -> list[QueryMatch]:
+        """Search VectorGallery using full L2 cosine and calibrate SigLIP scores."""
+        emb_arr = self._validate_embedding_shape(query_embedding)
+        allowed_cams = [q.cam_id] if q.cam_id is not None else None
+        with self._lock:
+            logit_scale = self._logit_scale
+            logit_bias = self._logit_bias
+            gallery_len = len(self._gallery)
+            if gallery_len == 0:
+                return []
+            fetch_k = min(max(q.top_k * 5, 25), gallery_len) if q.deduplicate_tracks else q.top_k
+            hits = self._gallery.search(
+                emb_arr,
+                top_k=fetch_k,
+                allowed_camera_ids=allowed_cams,
+                min_t_ms=q.min_t_ms,
+                max_t_ms=q.max_t_ms,
+                min_sim=-1.0,
+                part_vis_q=(1.0, 1.0),
+            )
+            matches = self._build_sorted_matches(
+                hits,
+                min_calibrated_score=q.min_calibrated_score,
+                logit_scale=logit_scale,
+                logit_bias=logit_bias,
+            )
+            if not q.deduplicate_tracks:
+                return matches
+            deduped = self._deduplicate_by_track(matches, q.top_k)
+            # If one track dominated the bounded over-fetch, expand once to full gallery.
+            if len(deduped) < q.top_k and len(hits) == fetch_k and fetch_k < gallery_len:
+                full_hits = self._gallery.search(
+                    emb_arr,
+                    top_k=gallery_len,
+                    allowed_camera_ids=allowed_cams,
+                    min_t_ms=q.min_t_ms,
+                    max_t_ms=q.max_t_ms,
+                    min_sim=-1.0,
+                    part_vis_q=(1.0, 1.0),
+                )
+                full_matches = self._build_sorted_matches(
+                    full_hits,
+                    min_calibrated_score=q.min_calibrated_score,
+                    logit_scale=logit_scale,
+                    logit_bias=logit_bias,
+                )
+                deduped = self._deduplicate_by_track(full_matches, q.top_k)
+            return deduped
 
     def close(self) -> None:
         with self._lock:
