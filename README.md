@@ -2,7 +2,7 @@
 
 **Project 3 (`AI-Engineer-CV`) — Multimodal Open-Vocabulary Video Analytics, Video Mask Tracking & Small VLM Distillation trên RTX 5060 8GB VRAM**
 
-> **Trạng thái hiện tại:** `M1 Guardrails, SDK Bridge & Core Contracts Complete` (`99dfee7`, chuẩn bị sang **M2** — Open-Vocab Grounding & `SigLIP 2`).  
+> **Trạng thái hiện tại:** `M1 Guardrails, SDK Bridge & Core Contracts Complete` (`157fa9c`, chuẩn bị sang **M2** — Open-Vocab Grounding & `SigLIP 2`).  
 > **Nền tảng tái sử dụng:** Xây dựng trực tiếp trên [**`cv-edge-sdk v0.1.0`**](https://github.com/nkthienai-lucky/cv-edge-sdk) (`ba592bca457641d4506b2970bba999a5e4f8d105`) và tuân thủ [`AI-Engineer-CV-Roadmap/CONVENTIONS.md`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap/blob/main/CONVENTIONS.md).
 
 ---
@@ -72,7 +72,7 @@ flowchart LR
 | Milestone | Phạm vi chính | Trạng thái |
 |---|---|---|
 | **M0** | Khởi tạo repo, `LICENSE` (MIT), `.gitignore`, `STATUS.md` (`TBD`), `LESSONS.md`, `docs/01..03`, `ADR-001..004`, và **M1 Design Spec** qua Adversarial Spec Audit | **Done** |
-| **M1** | **Layer 6+2 first** (`pyproject.toml`, `./ops/verify.sh`, CI + `cv_edge_sdk_rs`, `TID251`, `mypy --strict`, `AGENTS.md`), `OV_ERROR_REGISTRY`, Pydantic schemas, `VramBudgetGovernor`, `SemanticVideoIndex` (`VectorGallery` + `SQLiteWalConnection`), `HotPathPipeline`, `MaskRLE` + `J&F` + `BoundedMemoryBankPolicy` + `hypothesis` & real-fixture tests | **Done** (`99dfee7`) |
+| **M1** | **Layer 6+2 first** (`pyproject.toml`, `./ops/verify.sh`, CI + `cv_edge_sdk_rs`, `TID251`, `mypy --strict`, `AGENTS.md`), `OV_ERROR_REGISTRY`, Pydantic schemas, `VramBudgetGovernor`, `SemanticVideoIndex` (`VectorGallery` + `SQLiteWalConnection`), `HotPathPipeline`, `MaskRLE` + `J&F` + `BoundedMemoryBankPolicy` + `hypothesis` & real-fixture tests | **Done** (`157fa9c`) |
 | **M2** | Open-Vocab Grounding (`Grounding-DINO-Tiny` / `OWLv2`) & `SigLIP 2` (`dim=768` + sigmoid calibration) — Benchmark `LVIS v1.0` minival & Text-to-Video Retrieval trên `VectorGallery` Rust SIMD | **Pending** |
 | **M3** | Video Mask Tracking với `SAM 2.1 Hiera-Tiny` + `BoundedMemoryBankPolicy` — Benchmark `SA-V`, `Ref-YouTube-VOS`, `LVOS v2` (`J`, `F`, `J&F`, peak VRAM video dài) | **Pending** |
 | **M4** | Async `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) Event Verification + Student Distillation & Ablation | **Pending** |
