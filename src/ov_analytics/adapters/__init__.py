@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ov_analytics.adapters.edge_grounder import EdgeOpenVocabAdapter
 from ov_analytics.adapters.grounding_dino import GroundingDinoAdapter
 from ov_analytics.adapters.owlv2 import Owlv2Adapter, export_owlv2_vision_onnx
 from ov_analytics.adapters.protocols import (
@@ -21,6 +22,7 @@ __all__ = [
     "BaseOpenVocabGrounder",
     "BaseVideoMaskTracker",
     "BaseVideoVlm",
+    "EdgeOpenVocabAdapter",
     "GroundingDinoAdapter",
     "Owlv2Adapter",
     "Sam2VideoTrackerAdapter",

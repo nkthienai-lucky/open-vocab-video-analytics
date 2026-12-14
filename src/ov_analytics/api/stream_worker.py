@@ -374,6 +374,9 @@ class RtspStreamManager:
             if not self._async_capture:
                 with suppress(Exception):
                     self._source.close()
+            if hasattr(self._pipeline, "close"):
+                with suppress(Exception):
+                    self._pipeline.close()
             with self._lock:
                 self._reconnecting = False
                 self._running = False

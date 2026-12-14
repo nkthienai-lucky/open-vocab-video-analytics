@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
 from ov_analytics.pipeline.async_vlm_worker import AsyncVlmWorker
 from ov_analytics.pipeline.distillation import (
     DistillationSample,
@@ -26,6 +27,8 @@ from ov_analytics.pipeline.reid_recovery import (
 
 __all__ = [
     "AppearanceReIdLinker",
+    "AsyncGroundResult",
+    "AsyncKeyframeGrounder",
     "AsyncVlmWorker",
     "BatchedGrounderProxy",
     "DistillationSample",

@@ -1,0 +1,112 @@
+{
+  "cpu_siglip2_micro": {
+    "onnx_cpu_fp32": {
+      "elapsed_ms": 7994.58,
+      "ms_per_crop": 124.915,
+      "throughput_fps": 8.01,
+      "parity_vs_fp32": null
+    },
+    "openvino_cpu_fp32": {
+      "elapsed_ms": 5252.96,
+      "ms_per_crop": 82.077,
+      "throughput_fps": 12.18,
+      "parity_vs_fp32": {
+        "mean_cosine": 1.0,
+        "min_cosine": 1.0,
+        "passed_0_985_gate": true
+      }
+    },
+    "onnx_cpu_int8": {
+      "elapsed_ms": 7876.93,
+      "ms_per_crop": 123.077,
+      "throughput_fps": 8.12,
+      "parity_vs_fp32": {
+        "mean_cosine": 0.80465,
+        "min_cosine": 0.72527,
+        "passed_0_985_gate": false
+      }
+    },
+    "openvino_cpu_int8": {
+      "elapsed_ms": 8734.37,
+      "ms_per_crop": 136.475,
+      "throughput_fps": 7.33,
+      "parity_vs_fp32": {
+        "mean_cosine": 0.80445,
+        "min_cosine": 0.72738,
+        "passed_0_985_gate": false
+      }
+    }
+  },
+  "cpu_edge_e2e_30fps": {
+    "frames_measured": 299,
+    "elapsed_sec": 1.233,
+    "wall_fps": 242.44,
+    "compute_fps": 242.97,
+    "fps": 242.44,
+    "mean_ms": 4.116,
+    "p95_ms": 6.194,
+    "p99_ms": 7.449,
+    "ground_updates": 2,
+    "embeddings_indexed": 0,
+    "grounder_model": "google/owlvit-base-patch32",
+    "encoder_backend": "openvino_cpu",
+    "encoder_model": "data/models/siglip2_vision.onnx",
+    "async_grounding": true,
+    "max_crops_per_keyframe": 4,
+    "gpu_vram_mb": 0,
+    "realtime_30fps_paced": {
+      "frames_measured": 149,
+      "elapsed_sec": 4.972,
+      "wall_fps": 29.97,
+      "compute_fps": 88.54,
+      "fps": 29.97,
+      "mean_ms": 11.294,
+      "p95_ms": 15.977,
+      "p99_ms": 210.177,
+      "ground_updates": 10,
+      "embeddings_indexed": 5
+    }
+  },
+  "gpu_owlv2_cuda_preprocess": {
+    "cpu_opencv_preprocess_ms": 15.818,
+    "hf_slow_ground_e2e_ms": 32.584,
+    "cuda_fast_ground_e2e_ms": 23.263,
+    "e2e_speedup": 1.4,
+    "parity_pairs": 12,
+    "mean_top1_iou": 0.8267,
+    "min_top1_iou": 0.0,
+    "mean_best_same_class_iou": 0.91,
+    "min_best_same_class_iou": 0.0078
+  },
+  "gpu_e2e_rtx5060": {
+    "scene": "vn_traffic_dense_200f",
+    "sync_baseline": {
+      "frames_measured": 199,
+      "elapsed_sec": 8.21,
+      "wall_fps": 24.24,
+      "compute_fps": 24.24,
+      "fps": 24.24,
+      "mean_ms": 41.25,
+      "p95_ms": 108.296,
+      "p99_ms": 120.989,
+      "ground_updates": 39,
+      "embeddings_indexed": 524
+    },
+    "wave7_cuda_async_cropcap6": {
+      "frames_measured": 199,
+      "elapsed_sec": 6.423,
+      "wall_fps": 30.98,
+      "compute_fps": 30.99,
+      "fps": 30.98,
+      "mean_ms": 32.272,
+      "p95_ms": 47.425,
+      "p99_ms": 54.819,
+      "ground_updates": 39,
+      "embeddings_indexed": 234
+    },
+    "fps_speedup": 1.28,
+    "baseline_nvml_vram_mb": 256,
+    "peak_nvml_vram_mb": 1409,
+    "hard_ceiling_mb": 6656
+  }
+}

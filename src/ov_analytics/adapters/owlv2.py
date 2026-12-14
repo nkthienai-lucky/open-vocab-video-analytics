@@ -96,6 +96,47 @@ def _preprocess_owlv2_bgr_to_nchw(
     return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None, ...], dtype=np.float32)
 
 
+def _preprocess_owlv2_bgr_to_cuda_tensor(
+    frame_bgr: np.ndarray,
+    size_hw: tuple[int, int] = (960, 960),
+    *,
+    device: str,
+    torch_mod: Any,
+    mean_t: Any | None = None,
+    std_t: Any | None = None,
+) -> Any:
+    """Upload uint8 BGR frame to GPU and perform pad/resize/RGB/CLIP-norm via Torch ops."""
+    valid_bgr = _validate_owlv2_bgr_frame(frame_bgr, label="frame_bgr")
+    th, tw = _validate_owlv2_size_hw(size_hw)
+    h, w = int(valid_bgr.shape[0]), int(valid_bgr.shape[1])
+    side = max(h, w)
+
+    raw_gpu = torch_mod.from_numpy(np.ascontiguousarray(valid_bgr)).to(device=device)
+    rgb_nchw = raw_gpu.flip(-1).permute(2, 0, 1).unsqueeze(0).to(dtype=torch_mod.float32)
+    if h != side or w != side:
+        rgb_nchw = torch_mod.nn.functional.pad(
+            rgb_nchw, (0, side - w, 0, side - h), mode="constant", value=128.0
+        )
+    if side != th or side != tw:
+        rgb_nchw = torch_mod.nn.functional.interpolate(
+            rgb_nchw,
+            size=(th, tw),
+            mode="bilinear",
+            align_corners=False,
+            antialias=(side > max(th, tw)),
+        )
+    if mean_t is None:
+        mean_t = torch_mod.tensor(
+            _OWLV2_MEAN.reshape(1, 3, 1, 1), device=device, dtype=torch_mod.float32
+        )
+    if std_t is None:
+        std_t = torch_mod.tensor(
+            _OWLV2_STD.reshape(1, 3, 1, 1), device=device, dtype=torch_mod.float32
+        )
+    rgb_nchw.mul_(1.0 / 255.0).sub_(mean_t).div_(std_t)
+    return rgb_nchw.contiguous()
+
+
 @dataclass(slots=True)
 class _Owlv2DetectionOutputsFallback:
     pred_boxes: Any
@@ -452,6 +493,7 @@ class Owlv2Adapter:
         self._image_embedder_has_interp = False
         self._model_dtype: Any = None
         self._text_cache: OrderedDict[tuple[str, ...], tuple[Any, Any]] = OrderedDict()
+        self._cuda_mean_std: tuple[Any, Any] | None = None
         self._last_peak_vram_mb: float | None = None
 
         if self._governor is not None:
@@ -563,6 +605,7 @@ class Owlv2Adapter:
             self._image_embedder_has_interp = False
             self._model_dtype = None
             self._text_cache.clear()
+            self._cuda_mean_std = None
             gc.collect()
             try:
                 import torch
@@ -701,7 +744,34 @@ class Owlv2Adapter:
         if supports_decoupled:
             pv_np: np.ndarray | None = None
             pv_tensor: Any = None
-            if use_fast:
+            pv_gpu_pre: Any = None
+            cuda_pre_ok = (
+                use_fast and self.device.startswith("cuda") and torch_mod.cuda.is_available()
+            )
+            if cuda_pre_ok:
+                if self._cuda_mean_std is None:
+                    self._cuda_mean_std = (
+                        torch_mod.tensor(
+                            _OWLV2_MEAN.reshape(1, 3, 1, 1),
+                            device=self.device,
+                            dtype=torch_mod.float32,
+                        ),
+                        torch_mod.tensor(
+                            _OWLV2_STD.reshape(1, 3, 1, 1),
+                            device=self.device,
+                            dtype=torch_mod.float32,
+                        ),
+                    )
+                mean_gpu, std_gpu = self._cuda_mean_std
+                pv_gpu_pre = _preprocess_owlv2_bgr_to_cuda_tensor(
+                    frame_bgr,
+                    self._extract_target_hw(),
+                    device=self.device,
+                    torch_mod=torch_mod,
+                    mean_t=mean_gpu,
+                    std_t=std_gpu,
+                )
+            elif use_fast:
                 pv_np = _preprocess_owlv2_bgr_to_nchw(frame_bgr, self._extract_target_hw())
             else:
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
@@ -714,8 +784,11 @@ class Owlv2Adapter:
                     self._model_dtype if self._model_dtype is not None else torch_mod.float32
                 )
                 if hasattr(self._vision_runner, "infer_gpu_tensors"):
-                    pv_src = torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor
-                    pv_gpu = pv_src.to(device=self.device, dtype=torch_mod.float32)
+                    if pv_gpu_pre is not None:
+                        pv_gpu = pv_gpu_pre
+                    else:
+                        pv_src = torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor
+                        pv_gpu = pv_src.to(device=self.device, dtype=torch_mod.float32)
                     runner_out = self._vision_runner.infer_gpu_tensors({"pixel_values": pv_gpu})
                     if "image_feats" not in runner_out or "pred_boxes" not in runner_out:
                         raise ov_error(
@@ -726,8 +799,9 @@ class Owlv2Adapter:
                     pred_boxes = runner_out["pred_boxes"].to(device=self.device, dtype=out_dtype)
                 else:
                     if pv_np is None:
+                        src_t = pv_gpu_pre if pv_gpu_pre is not None else pv_tensor
                         pv_np = np.ascontiguousarray(
-                            pv_tensor.detach().float().cpu().numpy(),
+                            src_t.detach().float().cpu().numpy(),
                             dtype=np.float32,
                         )
                     try:
@@ -749,7 +823,11 @@ class Owlv2Adapter:
                         np.ascontiguousarray(runner_out["pred_boxes"])
                     ).to(device=self.device, dtype=out_dtype)
             else:
-                pv_src = torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor
+                pv_src = (
+                    pv_gpu_pre
+                    if pv_gpu_pre is not None
+                    else (torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor)
+                )
                 pixel_values = pv_src.to(
                     self.device,
                     dtype=self._model_dtype if self._model_dtype is not None else pv_src.dtype,

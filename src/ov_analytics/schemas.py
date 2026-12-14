@@ -417,6 +417,8 @@ class PipelineConfig(_StrictModel):
     min_crop_size_px: int = Field(default=1, ge=1)
     min_crop_blur_var: float = Field(default=0.0, ge=0.0)
     crop_context_margin: float = Field(default=0.0, ge=0.0, le=0.5)
+    max_crops_per_keyframe: int = Field(default=0, ge=0)
+    async_grounding: StrictBool = False
 
     @field_validator("cam_id")
     @classmethod
@@ -435,6 +437,7 @@ class PipelineConfig(_StrictModel):
         "reid_max_gap_frames",
         "reindex_cooldown_frames",
         "min_crop_size_px",
+        "max_crops_per_keyframe",
         mode="before",
     )
     @classmethod

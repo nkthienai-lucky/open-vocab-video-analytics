@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import threading
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -21,6 +22,7 @@ from cv_edge_sdk.tracking.types import RawDetection, TrackOutput
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder, BaseOpenVocabGrounder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
 from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
+from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
 from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
@@ -168,12 +170,32 @@ class HotPathPipeline:
         self._last_foreground_boxes: list[tuple[float, float, float, float]] = []
         self._frames_since_ground = config.keyframe_interval
         self._ground_step = 0
+        self._async_epoch_min_frame = 0
+        self._last_async_prompts: tuple[str, ...] | None = None
+        self._cmc_warp_history: deque[tuple[int, np.ndarray | None]] = deque(maxlen=64)
+        self._async_grounder: AsyncKeyframeGrounder | None = None
+        self._closed = False
         self._tracker = UnifiedTracker(
             config.tracker,
             backend=self._tracker_backend,
             registry=OV_ERROR_REGISTRY,
         )
         self._labels = DynamicLabelRegistry()
+
+    def close(self) -> None:
+        """Stop background async grounder worker (if enabled) idempotently."""
+        with self._lock:
+            self._closed = True
+            ag = self._async_grounder
+            self._async_grounder = None
+        if ag is not None:
+            ag.stop()
+
+    def __enter__(self) -> HotPathPipeline:
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
 
     def reset_tracking(self) -> None:
         """Atomically reset MotionGate, CMC, Re-ID linker, tracker, and labels."""
@@ -183,6 +205,11 @@ class HotPathPipeline:
                 self._cmc.reset()
             if self._reid is not None:
                 self._reid.reset()
+            if self._async_grounder is not None:
+                self._async_grounder.reset_pending()
+            self._cmc_warp_history.clear()
+            self._last_async_prompts = None
+            self._async_epoch_min_frame = -1
             self._last_foreground_boxes = []
             self._frames_since_ground = self.config.keyframe_interval
             self._ground_step = 0
@@ -271,6 +298,8 @@ class HotPathPipeline:
         h, w = frame.frame_bgr.shape[:2]
 
         with self._lock:
+            if self._closed:
+                raise ov_error("CV_GROUND_002", "HotPathPipeline has been closed")
             gate_decision = self._motion_gate.evaluate(frame.frame_bgr)
             affine_warp: np.ndarray | None = None
             if self._cmc is not None and gate_decision.reason != "static_skip":
@@ -309,7 +338,75 @@ class HotPathPipeline:
             indexed_count = 0
             raw_tracks: list[TrackOutput]
 
-            if not should_ground:
+            if self._async_epoch_min_frame < 0:
+                self._async_epoch_min_frame = frame.frame_idx
+            if self.config.async_grounding:
+                self._cmc_warp_history.append((frame.frame_idx, affine_warp))
+
+            ground_threshold = min(float(score_threshold), float(self.config.tracker.conf_low))
+
+            if self.config.async_grounding and self._ground_step > 0:
+                if self._async_grounder is None:
+                    self._async_grounder = AsyncKeyframeGrounder(
+                        self._grounder, governor=self._governor
+                    )
+                    self._async_grounder.start()
+                prompts_tuple = tuple(valid_prompts)
+                if (
+                    self._last_async_prompts is not None
+                    and prompts_tuple != self._last_async_prompts
+                ):
+                    self._async_grounder.reset_pending()
+                self._last_async_prompts = prompts_tuple
+
+                worker_err = self._async_grounder.pop_last_error()
+                if worker_err is not None:
+                    raise worker_err
+
+                async_res: AsyncGroundResult | None = self._async_grounder.poll_result()
+                if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
+                    ran_grounder = True
+                    self._ground_step += 1
+                    warped_dets = self._warp_detections_since(
+                        async_res.detections,
+                        source_frame_idx=async_res.frame_idx,
+                        frame_wh=(w, h),
+                    )
+                    raw_dets = [
+                        RawDetection(
+                            xyxy=det_box,
+                            conf=det_conf,
+                            class_id=self._labels.get_or_register(det_label),
+                        )
+                        for det_box, det_conf, det_label in warped_dets
+                    ]
+                    raw_tracks = self._tracker.update(
+                        raw_dets,
+                        frame.frame_idx,
+                        frame.ts_ms,
+                        frame_wh=(w, h),
+                        affine_warp=affine_warp,
+                    )
+                else:
+                    raw_tracks = self._tracker.predict_only(
+                        frame.frame_idx,
+                        frame.ts_ms,
+                        frame_wh=(w, h),
+                        is_stride_skip=True,
+                        affine_warp=affine_warp,
+                    )
+
+                if should_ground:
+                    self._frames_since_ground = 0
+                    self._async_grounder.submit(
+                        frame.frame_idx,
+                        frame.frame_bgr,
+                        valid_prompts,
+                        score_threshold=ground_threshold,
+                    )
+                else:
+                    self._frames_since_ground += 1
+            elif not should_ground:
                 self._frames_since_ground += 1
                 raw_tracks = self._tracker.predict_only(
                     frame.frame_idx,
@@ -322,7 +419,7 @@ class HotPathPipeline:
                 ran_grounder = True
                 self._frames_since_ground = 0
                 self._ground_step += 1
-                ground_threshold = min(float(score_threshold), float(self.config.tracker.conf_low))
+                self._last_async_prompts = tuple(valid_prompts)
                 with self._governor.acquire_tier("hot"):
                     detections = self._grounder.ground(
                         frame.frame_bgr,
@@ -375,14 +472,16 @@ class HotPathPipeline:
                 cooldown = self.config.reindex_cooldown_frames
                 selected_tracks: list[TrackOutput] = []
                 selected_crops: list[np.ndarray] = []
+                selected_unknown: list[bool] = []
                 unencoded_active: list[TrackOutput] = []
 
                 for trk, crop in zip(valid_tracks, crops, strict=True):
+                    is_unknown = self._reid is not None and not self._reid.has_mapping(trk.track_id)
                     if cooldown <= 0:
                         selected_tracks.append(trk)
                         selected_crops.append(crop)
+                        selected_unknown.append(is_unknown)
                         continue
-                    is_unknown = self._reid is not None and not self._reid.has_mapping(trk.track_id)
                     cid = (
                         self._reid.canonical_id_for(trk.track_id)
                         if self._reid is not None
@@ -394,8 +493,35 @@ class HotPathPipeline:
                     if is_unknown or due_refresh:
                         selected_tracks.append(trk)
                         selected_crops.append(crop)
+                        selected_unknown.append(is_unknown)
                     else:
                         unencoded_active.append(trk)
+
+                crop_cap = self.config.max_crops_per_keyframe
+                if crop_cap > 0 and len(selected_tracks) > crop_cap:
+
+                    def _crop_priority(idx_i: int) -> tuple[int, float]:
+                        box = selected_tracks[idx_i].xyxy
+                        area = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
+                        return (
+                            1 if selected_unknown[idx_i] else 0,
+                            float(selected_tracks[idx_i].conf) * math.sqrt(area),
+                        )
+
+                    ranked = sorted(range(len(selected_tracks)), key=_crop_priority, reverse=True)
+                    keep_set = set(ranked[:crop_cap])
+                    kept_tracks: list[TrackOutput] = []
+                    kept_crops: list[np.ndarray] = []
+                    for idx_i, (trk, crop) in enumerate(
+                        zip(selected_tracks, selected_crops, strict=True)
+                    ):
+                        if idx_i in keep_set:
+                            kept_tracks.append(trk)
+                            kept_crops.append(crop)
+                        else:
+                            unencoded_active.append(trk)
+                    selected_tracks = kept_tracks
+                    selected_crops = kept_crops
 
                 active_now_raw_ids = {
                     int(t.track_id) + self._track_id_offset
@@ -491,6 +617,59 @@ class HotPathPipeline:
             tracks=tuple(tracks),
             indexed_count=indexed_count,
         )
+
+    def _warp_detections_since(
+        self,
+        detections: Sequence[Any],
+        *,
+        source_frame_idx: int,
+        frame_wh: tuple[int, int],
+    ) -> list[tuple[tuple[float, float, float, float], float, str]]:
+        """Project async detections forward from `source_frame_idx` via accumulated CMC warps."""
+        if (
+            len(self._cmc_warp_history) == self._cmc_warp_history.maxlen
+            and self._cmc_warp_history
+            and self._cmc_warp_history[0][0] > source_frame_idx + 1
+        ):
+            self._logger.warning(
+                "CMC warp history truncated before async detection arrived; "
+                "compensation may be partial",
+                cam_id=self.config.cam_id,
+                frame_id=source_frame_idx,
+            )
+        mat = np.eye(3, dtype=np.float64)
+        for fidx, warp in self._cmc_warp_history:
+            if fidx <= source_frame_idx or warp is None:
+                continue
+            w_arr = np.asarray(warp, dtype=np.float64)
+            if w_arr.shape != (2, 3) or not np.isfinite(w_arr).all():
+                continue
+            step = np.vstack([w_arr, np.array([[0.0, 0.0, 1.0]], dtype=np.float64)])
+            mat = step @ mat
+
+        affine = mat[:2, :]
+        has_transform = not np.allclose(affine, np.eye(2, 3, dtype=np.float64), atol=1e-6)
+        w, h = float(frame_wh[0]), float(frame_wh[1])
+        projected: list[tuple[tuple[float, float, float, float], float, str]] = []
+        for det in detections:
+            x1, y1, x2, y2 = (float(v) for v in det.xyxy)
+            if has_transform:
+                pts = np.array(
+                    [[x1, y1, 1.0], [x2, y1, 1.0], [x2, y2, 1.0], [x1, y2, 1.0]],
+                    dtype=np.float64,
+                )
+                warped = pts @ affine.T
+                x1 = float(np.min(warped[:, 0]))
+                y1 = float(np.min(warped[:, 1]))
+                x2 = float(np.max(warped[:, 0]))
+                y2 = float(np.max(warped[:, 1]))
+            x1_c = max(0.0, min(w - 1.0, x1))
+            y1_c = max(0.0, min(h - 1.0, y1))
+            x2_c = max(0.0, min(w, x2))
+            y2_c = max(0.0, min(h, y2))
+            if x2_c - x1_c >= 1.0 and y2_c - y1_c >= 1.0:
+                projected.append(((x1_c, y1_c, x2_c, y2_c), float(det.conf), str(det.label)))
+        return projected
 
     def run_source(
         self,
