@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: nkthienai-lucky/cv-edge-sdk
+          ref: ba592bca457641d4506b2970bba999a5e4f8d105
+          path: .sdk-src
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .sdk-src/crates/cv-edge-sdk-rs
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --python 3.12 --extra cpu
+      - run: |
+          uvx --from 'maturin>=1.7,<2.0' maturin build --release -m .sdk-src/crates/cv-edge-sdk-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/rust_wheels
+          uv pip install --reinstall /tmp/rust_wheels/*.whl
+      - run: ./ops/verify.sh

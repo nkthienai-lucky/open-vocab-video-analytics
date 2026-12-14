@@ -1,0 +1,41 @@
+{
+  "python_version": "3.12.16",
+  "machine": "x86_64",
+  "gallery_1k": {
+    "entries": 1000,
+    "dim": 768,
+    "queries": 50,
+    "python_total_ms": 819.245,
+    "rust_total_ms": 83.035,
+    "rust_per_query_ms": 1.6607,
+    "speedup_x": 9.87,
+    "max_abs_diff": 2.1197966923458544e-08
+  },
+  "gallery_10k": {
+    "entries": 10000,
+    "dim": 768,
+    "queries": 50,
+    "python_total_ms": 9119.739,
+    "rust_total_ms": 1354.997,
+    "rust_per_query_ms": 27.0999,
+    "speedup_x": 6.73,
+    "max_abs_diff": 2.650516972568795e-08
+  },
+  "pipeline_and_wal": {
+    "hot_path": {
+      "frames_read": 60,
+      "keyframe_ground_calls": 12,
+      "motion_skips": 27,
+      "embeddings_indexed": 24,
+      "fps": 620.61,
+      "tracker_backend": "rust"
+    },
+    "sqlite_wal_stress": {
+      "threads": 6,
+      "tx_per_thread": 50,
+      "journal_mode": "wal",
+      "rows_written": 300,
+      "elapsed_ms": 43.09
+    }
+  }
+}
