@@ -239,7 +239,9 @@ def _execute_query(state: ServiceState, query: NaturalLanguageQuery) -> QueryRes
     scale = getattr(state.text_encoder, "logit_scale", None)
     bias = getattr(state.text_encoder, "logit_bias", None)
     if isinstance(scale, (int, float)) and isinstance(bias, (int, float)):
-        state.index.set_calibration(float(scale), float(bias))
+        target_cal = (float(scale), float(bias))
+        if getattr(state.index, "calibration", None) != target_cal:
+            state.index.set_calibration(*target_cal)
     matches = state.index.query(query, q_embs[0])
     return QueryResponse(query_text=query.query_text, matches=matches)
 

@@ -188,6 +188,11 @@ class SemanticVideoIndex:
     def dim(self) -> int:
         return self._dim
 
+    @property
+    def calibration(self) -> tuple[float, float]:
+        """Return active SigLIP calibration `(logit_scale, logit_bias)`."""
+        return (self._logit_scale, self._logit_bias)
+
     def set_calibration(self, logit_scale: float, logit_bias: float) -> None:
         """Update SigLIP calibration parameters after lazy encoder weight load."""
         if (
@@ -203,9 +208,13 @@ class SemanticVideoIndex:
             or not math.isfinite(logit_bias)
         ):
             raise ValueError(f"logit_bias must be finite, got {logit_bias!r}")
+        scale_f = float(logit_scale)
+        bias_f = float(logit_bias)
+        if scale_f == self._logit_scale and bias_f == self._logit_bias:
+            return
         with self._lock:
-            self._logit_scale = float(logit_scale)
-            self._logit_bias = float(logit_bias)
+            self._logit_scale = scale_f
+            self._logit_bias = bias_f
 
     @property
     def gallery_backend_name(self) -> str:
@@ -467,7 +476,9 @@ class SemanticVideoIndex:
         trk_cur = self._db.execute(
             """
             DELETE FROM tracks
-            WHERE track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM observations WHERE observations.track_uid = tracks.track_uid
+            )
             """
         )
         return old_uids, max(0, int(trk_cur.rowcount or 0))
@@ -497,7 +508,9 @@ class SemanticVideoIndex:
                     """
                     DELETE FROM tracks
                     WHERE last_ts_ms < ?
-                      AND track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM observations WHERE observations.track_uid = tracks.track_uid
+                      )
                     """,
                     (cutoff_ts_ms,),
                 )

@@ -186,6 +186,7 @@ class HotPathPipeline:
         self._cmc_warp_history: deque[tuple[int, np.ndarray | None]] = deque(maxlen=64)
         self._async_grounder: AsyncKeyframeGrounder | None = None
         self._async_embedder: AsyncEmbedIndexWorker | None = None
+        self._last_async_embed_stats: dict[str, Any] | None = None
         self._embed_epoch = 0
         self._closed = False
         self._tracker = UnifiedTracker(
@@ -215,12 +216,29 @@ class HotPathPipeline:
                     cam_id=self.config.cam_id,
                 )
             ae.stop()
+            snap = ae.stats()
+            snap["running"] = False
+            with self._lock:
+                self._last_async_embed_stats = snap
+
+    def drain_async(self, timeout_sec: float = 5.0) -> bool:
+        """Drain background AsyncEmbedIndexWorker queue (if active) before EOF close."""
+        with self._lock:
+            ae = self._async_embedder
+        if ae is None:
+            return True
+        return ae.drain(timeout_sec=timeout_sec)
 
     def async_embed_stats(self) -> dict[str, Any]:
         """Return snapshot stats from the background embedding/indexing worker (if active)."""
         with self._lock:
             ae = self._async_embedder
-        return ae.stats() if ae is not None else {"running": False, "indexed_total": 0}
+            snap = dict(self._last_async_embed_stats) if self._last_async_embed_stats else None
+        if ae is not None:
+            return ae.stats()
+        if snap is not None:
+            return snap
+        return {"running": False, "indexed_total": 0}
 
     def __enter__(self) -> HotPathPipeline:
         return self

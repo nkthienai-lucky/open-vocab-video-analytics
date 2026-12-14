@@ -63,6 +63,20 @@ def _is_remote_endpoint(model_id: str) -> bool:
     return any(marker in low for marker in _REMOTE_ENDPOINT_MARKERS)
 
 
+def _is_prequantized_local_dir(model_id: str) -> bool:
+    """Return True if `model_id` is a local directory containing pre-quantized NF4 config."""
+    model_dir = Path(model_id)
+    cfg_path = model_dir / "config.json"
+    if not model_dir.is_dir() or not cfg_path.is_file():
+        return False
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    qcfg = raw.get("quantization_config") if isinstance(raw, dict) else None
+    return isinstance(qcfg, dict) and bool(qcfg)
+
+
 def _require_bool(val: Any, *, code: str, name: str) -> bool:
     if not isinstance(val, bool):
         raise ov_error(code, f"{name} must be bool, got {type(val).__name__}")
@@ -510,14 +524,17 @@ class SmolVLM2Adapter:
                 self._compute_dtype = compute_dtype
 
                 local_source = Path(self.model_id).exists()
-                load_attempts = (True,) if local_source else (True, False)
+                prequantized_local = _is_prequantized_local_dir(self.model_id)
+                load_attempts = (True,) if (local_source or prequantized_local) else (True, False)
                 last_exc: Exception | None = None
                 processor: Any = None
                 model: Any = None
 
                 quant_cfg: Any = None
                 use_bnb = use_cuda and self.quantization == "nf4_4bit"
-                if use_bnb:
+                if use_bnb and prequantized_local:
+                    self._active_quantization = "nf4_4bit"
+                elif use_bnb:
                     from transformers import BitsAndBytesConfig
 
                     quant_cfg = BitsAndBytesConfig(
@@ -533,6 +550,7 @@ class SmolVLM2Adapter:
                 else:
                     self._active_quantization = "bf16"
 
+                use_quant_device_map = quant_cfg is not None or (use_bnb and prequantized_local)
                 for local_only in load_attempts:
                     try:
                         processor = AutoProcessor.from_pretrained(
@@ -547,6 +565,8 @@ class SmolVLM2Adapter:
                         if quant_cfg is not None:
                             model_kwargs["quantization_config"] = quant_cfg
                             model_kwargs["device_map"] = {"": target_device}
+                        elif use_quant_device_map:
+                            model_kwargs["device_map"] = {"": target_device}
                         try:
                             model = AutoModelForImageTextToText.from_pretrained(
                                 self.model_id,
@@ -558,7 +578,7 @@ class SmolVLM2Adapter:
                                 self.model_id,
                                 **model_kwargs,
                             )
-                        if quant_cfg is None:
+                        if not use_quant_device_map:
                             model = model.to(target_device)
                         model.eval()
                         break
@@ -581,7 +601,7 @@ class SmolVLM2Adapter:
                 self._cached_yes_no_ids = _extract_yes_no_token_ids(
                     getattr(processor, "tokenizer", None)
                 )
-                self._uses_quantized_device_map = quant_cfg is not None
+                self._uses_quantized_device_map = use_quant_device_map
                 self._last_load_ms = (time.perf_counter() - t_load0) * 1000.0
             except AppError:
                 raise
@@ -596,6 +616,17 @@ class SmolVLM2Adapter:
                 raise ov_error(
                     "CV_VLM_001", f"Failed to load VLM '{self.model_id}': {exc}"
                 ) from exc
+
+    def save_prequantized(self, save_dir: Path | str) -> Path:
+        """Persist loaded (e.g. pre-quantized NF4) model and processor to local NVMe directory."""
+        out_dir = Path(save_dir)
+        with self._lock:
+            self.load()
+            assert self._model is not None and self._processor is not None
+            out_dir.mkdir(parents=True, exist_ok=True)
+            self._model.save_pretrained(str(out_dir))
+            self._processor.save_pretrained(str(out_dir))
+            return out_dir
 
     def unload(self) -> None:
         """Idempotently release VLM model/processor weights and CUDA allocator cache."""

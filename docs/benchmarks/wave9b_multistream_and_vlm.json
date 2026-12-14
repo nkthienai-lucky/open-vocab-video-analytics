@@ -1,0 +1,158 @@
+{
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "baseline_nvml_vram_mb": 1312,
+    "dynamic_b4_trt_build_ms": 0.0
+  },
+  "isolated_owlv2_batching": {
+    "batch_size": 4,
+    "static_b1_loop_ms": 101.11,
+    "static_b1_per_image_ms": 25.28,
+    "dynamic_b4_batched_ms": 104.9,
+    "dynamic_b4_per_image_ms": 26.22,
+    "speedup": 0.96,
+    "mean_top1_iou_vs_b1": 1.0,
+    "min_top1_iou_vs_b1": 1.0,
+    "frames_with_detections": 3
+  },
+  "multistream_4cam_800f": {
+    "wave6_baseline": {
+      "total_frames_processed": 800,
+      "elapsed_wall_sec": 5.28,
+      "aggregate_system_wall_fps": 151.53,
+      "aggregate_compute_fps": 161.82,
+      "batcher": {
+        "running": false,
+        "total_requests": 173,
+        "batches_dispatched": 92,
+        "mean_batch_size": 1.88,
+        "max_batch_size": 4,
+        "max_batch_wait_ms": 4.0
+      },
+      "async_embed_totals": {
+        "submitted": 0,
+        "completed": 0,
+        "dropped": 0,
+        "failed": 0,
+        "indexed_total": 0
+      },
+      "cross_camera_query_ok": true,
+      "peak_nvml_vram_mb": 2165,
+      "per_stream": {
+        "car-shadow": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 42.68,
+          "mean_compute_ms": 23.433,
+          "p95_compute_ms": 104.523,
+          "keyframe_ground_calls": 40,
+          "embeddings_indexed": 0
+        },
+        "cows": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 41.82,
+          "mean_compute_ms": 23.911,
+          "p95_compute_ms": 102.133,
+          "keyframe_ground_calls": 40,
+          "embeddings_indexed": 14
+        },
+        "bus": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 38.42,
+          "mean_compute_ms": 26.029,
+          "p95_compute_ms": 112.004,
+          "keyframe_ground_calls": 47,
+          "embeddings_indexed": 14
+        },
+        "horsejump-high": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 38.9,
+          "mean_compute_ms": 25.704,
+          "p95_compute_ms": 108.906,
+          "keyframe_ground_calls": 46,
+          "embeddings_indexed": 14
+        }
+      }
+    },
+    "wave9b_dynamic_b4_async": {
+      "total_frames_processed": 800,
+      "elapsed_wall_sec": 2.12,
+      "aggregate_system_wall_fps": 377.36,
+      "aggregate_compute_fps": 426.93,
+      "batcher": {
+        "running": false,
+        "total_requests": 46,
+        "batches_dispatched": 12,
+        "mean_batch_size": 3.833,
+        "max_batch_size": 4,
+        "max_batch_wait_ms": 8.0
+      },
+      "async_embed_totals": {
+        "submitted": 30,
+        "completed": 30,
+        "dropped": 0,
+        "failed": 0,
+        "indexed_total": 24
+      },
+      "cross_camera_query_ok": true,
+      "peak_nvml_vram_mb": 2363,
+      "per_stream": {
+        "car-shadow": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 110.72,
+          "mean_compute_ms": 9.032,
+          "p95_compute_ms": 13.158,
+          "keyframe_ground_calls": 6,
+          "embeddings_indexed": 0
+        },
+        "cows": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 103.41,
+          "mean_compute_ms": 9.671,
+          "p95_compute_ms": 13.277,
+          "keyframe_ground_calls": 8,
+          "embeddings_indexed": 0
+        },
+        "bus": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 108.85,
+          "mean_compute_ms": 9.187,
+          "p95_compute_ms": 14.114,
+          "keyframe_ground_calls": 7,
+          "embeddings_indexed": 0
+        },
+        "horsejump-high": {
+          "frames_processed": 200,
+          "pipeline_compute_fps": 103.95,
+          "mean_compute_ms": 9.62,
+          "p95_compute_ms": 15.177,
+          "keyframe_ground_calls": 9,
+          "embeddings_indexed": 0
+        }
+      }
+    },
+    "wall_fps_speedup": 2.49,
+    "compute_fps_speedup": 2.64
+  },
+  "smolvlm2_nf4_nvme": {
+    "hf_onthefly_nf4": {
+      "model_id": "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
+      "active_quantization": "nf4_4bit",
+      "cold_load_ms": 9716.42,
+      "infer_ms": 3331.37,
+      "vram_after_load_mb": 2815,
+      "verified": true,
+      "confidence": 0.9627
+    },
+    "nvme_prequantized_nf4": {
+      "model_id": "data/models/smolvlm2_nf4",
+      "active_quantization": "nf4_4bit",
+      "cold_load_ms": 1941.03,
+      "infer_ms": 426.24,
+      "vram_after_load_mb": 2815,
+      "verified": true,
+      "confidence": 0.9627
+    },
+    "cold_load_speedup": 5.01,
+    "vqa_parity_ok": true
+  }
+}
