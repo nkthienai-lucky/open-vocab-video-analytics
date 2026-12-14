@@ -89,7 +89,7 @@ flowchart LR
   ```bash
   docker compose -f ops/docker-compose.yml up -d
   ```
-  `ops/prometheus.yml` scrape `/metrics` tại `host.docker.internal:8088` mỗi `5s`; `/readyz` trả `200` khi stream + VRAM governor khỏe hoặc `503` khi degraded.
+  `ops/prometheus.yml` scrape `/metrics` tại `host.docker.internal:8088` mỗi `5s`; `/readyz` trả `200` khi stream + VRAM governor khỏe hoặc `503` khi degraded. (Nếu Prometheus chạy trong container Docker trên Linux, khởi chạy server với `--host 0.0.0.0` để gateway Docker kết nối được tới cổng `8088`.)
 - **Interactive 3-Tier Demo UI (`ops/demo_server.py`):**
   ```bash
   PYTHONPATH=. .venv/bin/python ops/demo_server.py --host 127.0.0.1 --port 8088

@@ -166,17 +166,22 @@ def _build_davis_single_seq_mp4(seq: str, out_mp4: Path, *, repeat: int = 2) -> 
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    assert proc.stdin is not None
-    for p in picked:
-        img = cv2.imread(str(p))
-        if img is None:
-            continue
-        if img.shape[:2] != (480, 854):
-            img = cv2.resize(img, (854, 480), interpolation=cv2.INTER_AREA)
-        proc.stdin.write(img.tobytes())
-    proc.stdin.close()
-    if proc.wait(timeout=60) != 0:
-        raise RuntimeError(f"ffmpeg clip build failed for {out_mp4}")
+    try:
+        assert proc.stdin is not None
+        for p in picked:
+            img = cv2.imread(str(p))
+            if img is None:
+                continue
+            if img.shape[:2] != (480, 854):
+                img = cv2.resize(img, (854, 480), interpolation=cv2.INTER_AREA)
+            proc.stdin.write(img.tobytes())
+        proc.stdin.close()
+        if proc.wait(timeout=60) != 0:
+            raise RuntimeError(f"ffmpeg clip build failed for {out_mp4}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
     return out_mp4
 
 
@@ -239,6 +244,7 @@ class SwitchableLoopingSource:
         self._on_clip_reset = on_clip_reset
         self._inner: OpenCvVideoSource | None = None
         self._global_idx = 0
+        self._pending_switch: tuple[Path, Callable[[], None] | None, threading.Event] | None = None
 
     @property
     def width(self) -> int:
@@ -258,16 +264,25 @@ class SwitchableLoopingSource:
     def active_kind(self) -> str:
         return "opencv_switch_loop"
 
-    def switch_clip(self, new_mp4: Path) -> None:
+    def request_switch(
+        self,
+        new_mp4: Path,
+        *,
+        on_switched: Callable[[], None] | None = None,
+    ) -> threading.Event:
+        """Queue clip switch to execute safely on the stream worker thread."""
+        done = threading.Event()
         with self._lock:
-            self._mp4_path = new_mp4
-            if self._inner is not None:
-                self._inner.close()
-                src = OpenCvVideoSource(new_mp4, cam_id=self._cam_id)
-                src.open()
-                self._inner = src
-            if self._on_clip_reset is not None:
-                self._on_clip_reset()
+            if self._pending_switch is not None:
+                self._pending_switch[2].set()
+            if self._inner is None:
+                self._mp4_path = new_mp4
+                if on_switched is not None:
+                    on_switched()
+                done.set()
+            else:
+                self._pending_switch = (new_mp4, on_switched, done)
+        return done
 
     def open(self) -> None:
         with self._lock:
@@ -278,6 +293,21 @@ class SwitchableLoopingSource:
 
     def read(self) -> VideoFrame | None:
         with self._lock:
+            pending = self._pending_switch
+            self._pending_switch = None
+            if pending is not None:
+                new_mp4, on_switched, done = pending
+                try:
+                    self._mp4_path = new_mp4
+                    if self._inner is not None:
+                        self._inner.close()
+                    src = OpenCvVideoSource(new_mp4, cam_id=self._cam_id)
+                    src.open()
+                    self._inner = src
+                    if on_switched is not None:
+                        on_switched()
+                finally:
+                    done.set()
             if self._inner is None:
                 return None
             frame = self._inner.read()
@@ -307,6 +337,9 @@ class SwitchableLoopingSource:
 
     def close(self) -> None:
         with self._lock:
+            if self._pending_switch is not None:
+                self._pending_switch[2].set()
+                self._pending_switch = None
             if self._inner is not None:
                 self._inner.close()
                 self._inner = None
@@ -323,6 +356,8 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
     """HotPathPipeline subclass drawing tracked boxes + HUD onto LiveFrameHub & caching crops."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._demo_live_hub: LiveFrameHub = kwargs.pop("live_hub")
+        kwargs["live_hub"] = LiveFrameHub()
         kwargs["publish_jpeg"] = False
         super().__init__(*args, **kwargs)
         self._demo_lock = threading.RLock()
@@ -346,9 +381,14 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
         vis = frame.frame_bgr.copy()
         h, w = vis.shape[:2]
 
+        with self._lock:
+            label_by_track = {
+                trk.track_id: self._labels.label_for(trk.class_id) for trk in res.tracks
+            }
+
         active_boxes: list[tuple[int, str, tuple[float, float, float, float], float]] = []
         for trk in res.tracks:
-            label = self._labels.label_for(trk.class_id)
+            label = label_by_track.get(trk.track_id, f"class_{trk.class_id}")
             x1 = max(0, min(w - 1, int(round(trk.xyxy[0]))))
             y1 = max(0, min(h - 1, int(round(trk.xyxy[1]))))
             x2 = max(1, min(w, int(round(trk.xyxy[2]))))
@@ -382,8 +422,7 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
 
         with self._demo_lock:
             self._latest_frame = frame.frame_bgr.copy()
-            if active_boxes:
-                self._latest_boxes = active_boxes
+            self._latest_boxes = active_boxes
 
         mode = (
             "KEYFRAME: OWLv2+NMS + SigLIP2 TRT+ReID"
@@ -405,7 +444,7 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
 
         ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         jpeg_bytes = buf.tobytes() if ok else None
-        self._live_hub.publish(
+        self._demo_live_hub.publish(
             {
                 "cam_id": self.config.cam_id,
                 "frame_idx": frame.frame_idx,
@@ -663,10 +702,15 @@ _DASHBOARD_HTML = """<!doctype html>
 
     function renderSceneUI() {
       const bar = document.getElementById('sceneButtons');
-      bar.innerHTML = Object.entries(SCENES).map(([sid, s]) =>
-        `<button class="scene-btn ${sid === CURRENT_SCENE ? 'active' : ''}" ` +
-        `id="btn-scene-${sid}" onclick="switchScene('${sid}')">${s.title}</button>`
-      ).join('');
+      bar.replaceChildren();
+      for (const [sid, s] of Object.entries(SCENES)) {
+        const btn = document.createElement('button');
+        btn.className = 'scene-btn' + (sid === CURRENT_SCENE ? ' active' : '');
+        btn.id = 'btn-scene-' + sid;
+        btn.textContent = s.title;
+        btn.addEventListener('click', () => switchScene(sid));
+        bar.appendChild(btn);
+      }
       const s = SCENES[CURRENT_SCENE];
       if (!s) return;
       document.getElementById('activeSceneTitle').textContent = s.title;
@@ -674,10 +718,15 @@ _DASHBOARD_HTML = """<!doctype html>
       document.getElementById('promptStatus').textContent =
         'Đang nhận diện: ' + s.prompts.join(', ');
       document.getElementById('vlmQuestion').value = s.vlm_question;
-      document.getElementById('queryChips').innerHTML = s.queries.map(([lbl, q]) =>
-        `<span class="chip" ` +
-        `onclick="quickQuery(${JSON.stringify(q).replace(/"/g, '&quot;')})">${lbl}</span>`
-      ).join('');
+      const chips = document.getElementById('queryChips');
+      chips.replaceChildren();
+      for (const [lbl, q] of s.queries) {
+        const chip = document.createElement('span');
+        chip.className = 'chip';
+        chip.textContent = lbl;
+        chip.addEventListener('click', () => quickQuery(q));
+        chips.appendChild(chip);
+      }
       document.getElementById('queryInput').value = s.queries[0][1];
     }
 
@@ -744,16 +793,45 @@ _DASHBOARD_HTML = """<!doctype html>
       if (!data.matches.length) {
         box.textContent = 'Chưa có track phù hợp trong chỉ mục.'; return;
       }
-      const deduped = data.matches.slice(0, 4);
-      box.innerHTML = `<div class="matches">` + deduped.map(m => `
-        <div class="mcard">
-          <img src="/api/demo/crop/${m.track_id}/${m.t_start_ms}" alt="${m.class_label}" />
-          <div class="meta">
-            <div><b>#${m.track_id} ${m.class_label}</b></div>
-            <div style="color:var(--green)">Score: <b>${m.calibrated_score.toFixed(4)}</b></div>
-            <div style="color:var(--muted)">cos=${m.raw_cosine.toFixed(3)} · ${m.t_start_ms}ms</div>
-          </div>
-        </div>`).join('') + `</div>`;
+      const grid = document.createElement('div');
+      grid.className = 'matches';
+      for (const m of data.matches.slice(0, 4)) {
+        const tid = Number.parseInt(m.track_id, 10) || 0;
+        const ts = Number.parseInt(m.t_start_ms, 10) || 0;
+        const card = document.createElement('div');
+        card.className = 'mcard';
+
+        const img = document.createElement('img');
+        img.src = '/api/demo/crop/' + encodeURIComponent(tid) + '/' + encodeURIComponent(ts);
+        img.alt = String(m.class_label ?? '');
+        card.appendChild(img);
+
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+
+        const titleRow = document.createElement('div');
+        const boldTitle = document.createElement('b');
+        boldTitle.textContent = '#' + tid + ' ' + String(m.class_label ?? '');
+        titleRow.appendChild(boldTitle);
+        meta.appendChild(titleRow);
+
+        const scoreRow = document.createElement('div');
+        scoreRow.style.color = 'var(--green)';
+        scoreRow.textContent = 'Score: ';
+        const boldScore = document.createElement('b');
+        boldScore.textContent = Number(m.calibrated_score || 0).toFixed(4);
+        scoreRow.appendChild(boldScore);
+        meta.appendChild(scoreRow);
+
+        const subRow = document.createElement('div');
+        subRow.style.color = 'var(--muted)';
+        subRow.textContent = 'cos=' + Number(m.raw_cosine || 0).toFixed(3) + ' · ' + ts + 'ms';
+        meta.appendChild(subRow);
+
+        card.appendChild(meta);
+        grid.appendChild(card);
+      }
+      box.replaceChildren(grid);
     }
 
     async function runSegment() {
@@ -762,15 +840,35 @@ _DASHBOARD_HTML = """<!doctype html>
       const res = await fetch('/api/demo/segment', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) { box.textContent = JSON.stringify(data); return; }
-      box.innerHTML = `
-        <div style="margin-bottom:8px;">
-          <b>Track #${data.track_id} (${data.label})</b> · Diện tích mặt nạ:
-          <b>${data.mask_area_px} px</b> · SAM 2.1 Resident: <b>${data.mask_tier_mb} MiB</b> ·
-          NVML: <b>${data.vram_used_mb} MiB</b>
-        </div>
-        <img class="stream" style="min-height:180px;"
-          src="data:image/jpeg;base64,${data.overlay_jpg_b64}" alt="SAM 2.1 Mask" />
-      `;
+
+      const hdr = document.createElement('div');
+      hdr.style.marginBottom = '8px';
+      const bTrack = document.createElement('b');
+      bTrack.textContent = 'Track #' + (Number.parseInt(data.track_id, 10) || 0) +
+        ' (' + String(data.label ?? '') + ')';
+      const bArea = document.createElement('b');
+      bArea.textContent = String(Number.parseInt(data.mask_area_px, 10) || 0) + ' px';
+      const bMask = document.createElement('b');
+      bMask.textContent = String(Number.parseInt(data.mask_tier_mb, 10) || 0) + ' MiB';
+      const bVram = document.createElement('b');
+      bVram.textContent = String(data.vram_used_mb ?? '?') + ' MiB';
+      hdr.append(
+        bTrack,
+        document.createTextNode(' · Diện tích mặt nạ: '),
+        bArea,
+        document.createTextNode(' · SAM 2.1 Resident: '),
+        bMask,
+        document.createTextNode(' · NVML: '),
+        bVram
+      );
+
+      const img = document.createElement('img');
+      img.className = 'stream';
+      img.style.minHeight = '180px';
+      img.alt = 'SAM 2.1 Mask';
+      img.src = 'data:image/jpeg;base64,' + String(data.overlay_jpg_b64 || '');
+
+      box.replaceChildren(hdr, img);
       refreshTelemetry();
     }
 
@@ -785,20 +883,55 @@ _DASHBOARD_HTML = """<!doctype html>
       const data = await res.json();
       if (!res.ok) { out.textContent = JSON.stringify(data); return; }
       const r = data.result;
-      const badge = r.verified
-        ? '<span class="badge-yes">YES (XÁC NHẬN)</span>'
-        : '<span class="badge-no">NO (PHỦ NHẬN)</span>';
-      out.innerHTML = `
-        <div style="margin-bottom:6px;">${badge} &nbsp; Confidence:
-          <b>${(r.confidence * 100).toFixed(1)}%</b> · Độ trễ: <b>${data.latency_ms} ms</b></div>
-        <div style="color:var(--muted);margin-bottom:6px;">${r.reasoning}</div>
-        <div style="color:var(--cyan);margin-bottom:6px;">Governor Shed Check:
-          Tier 2 (SAM 2.1) was resident=<b>${data.mask_was_resident_before}</b> →
-          shed after VLM=<b>${data.mask_was_shed}</b> (mask=${data.mask_tier_after_mb} MiB)</div>
-        <div class="vlm-frames">
-          ${data.frames_b64.map(b => `<img src="data:image/jpeg;base64,${b}" />`).join('')}
-        </div>
-      `;
+
+      const topRow = document.createElement('div');
+      topRow.style.marginBottom = '6px';
+      const badge = document.createElement('span');
+      badge.className = r.verified ? 'badge-yes' : 'badge-no';
+      badge.textContent = r.verified ? 'YES (XÁC NHẬN)' : 'NO (PHỦ NHẬN)';
+      const bConf = document.createElement('b');
+      bConf.textContent = (Number(r.confidence || 0) * 100).toFixed(1) + '%';
+      const bLat = document.createElement('b');
+      bLat.textContent = String(data.latency_ms ?? 0) + ' ms';
+      topRow.append(
+        badge,
+        document.createTextNode('   Confidence: '),
+        bConf,
+        document.createTextNode(' · Độ trễ: '),
+        bLat
+      );
+
+      const reasonRow = document.createElement('div');
+      reasonRow.style.color = 'var(--muted)';
+      reasonRow.style.marginBottom = '6px';
+      reasonRow.textContent = String(r.reasoning ?? '');
+
+      const govRow = document.createElement('div');
+      govRow.style.color = 'var(--cyan)';
+      govRow.style.marginBottom = '6px';
+      const bBefore = document.createElement('b');
+      bBefore.textContent = String(Boolean(data.mask_was_resident_before));
+      const bShed = document.createElement('b');
+      bShed.textContent = String(Boolean(data.mask_was_shed));
+      govRow.append(
+        document.createTextNode('Governor Shed Check: Tier 2 (SAM 2.1) was resident='),
+        bBefore,
+        document.createTextNode(' → shed after VLM='),
+        bShed,
+        document.createTextNode(
+          ' (mask=' + (Number.parseInt(data.mask_tier_after_mb, 10) || 0) + ' MiB)'
+        )
+      );
+
+      const strip = document.createElement('div');
+      strip.className = 'vlm-frames';
+      for (const b of (data.frames_b64 || [])) {
+        const img = document.createElement('img');
+        img.src = 'data:image/jpeg;base64,' + String(b);
+        strip.appendChild(img);
+      }
+
+      out.replaceChildren(topRow, reasonRow, govRow, strip);
       refreshTelemetry();
     }
 
@@ -821,250 +954,287 @@ def main() -> None:
     args = parser.parse_args()
 
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="ov_demo_")
-    tmp_dir = Path(tmp_dir_obj.name)
-
-    clip_paths: dict[str, Path] = {
-        "vn_traffic": _build_vn_traffic_mp4(args.vn_traffic_src, tmp_dir / "vn_traffic.mp4")
-    }
-    for sid in ("horse_jump", "hockey", "cows", "city_bus"):
-        clip_paths[sid] = _build_davis_single_seq_mp4(
-            str(SCENARIOS[sid]["davis_seq"]),
-            tmp_dir / f"{sid}.mp4",
-        )
-
-    active_scene = {"id": "vn_traffic"}
-    scene_lock = threading.RLock()
-
-    cfg = PipelineConfig.for_open_vocab(cam_id="ov_demo_cam0", keyframe_interval=5)
-    probe = NvmlGpuProbe(device_index=0)
-    gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
-    index = SemanticVideoIndex(
-        tmp_dir / "demo.sqlite3",
-        max_entries=10_000,
-        retention_max_observations=5000,
-    )
-    hub = LiveFrameHub()
-
-    text_encoder = Siglip2Encoder(device="cpu", batch_size=8, estimated_vram_mb=0)
-    text_encoder.load()
-    index.set_calibration(text_encoder.logit_scale, text_encoder.logit_bias)
-
+    index: SemanticVideoIndex | None = None
+    text_encoder: Siglip2Encoder | None = None
     owl_runner: TrtMultiTensorRunner | None = None
-    if not args.no_trt_owlv2 and OWLV2_ENGINE_PATH.is_file():
-        owl_runner = TrtMultiTensorRunner(
-            OWLV2_ENGINE_PATH,
-            backend_name="trt_fp16",
-            verify_sha256=True,
-            strict_meta=True,
-        )
-    grounder = Owlv2Adapter(estimated_vram_mb=800, governor=gov, vision_runner=owl_runner)
+    grounder: Owlv2Adapter | None = None
+    vision_encoder: BaseEmbeddingEncoder | None = None
+    stream_mgr: RtspStreamManager | None = None
+    sam2: Sam2VideoTrackerAdapter | None = None
+    vlm_worker: AsyncVlmWorker | None = None
 
-    vision_encoder: BaseEmbeddingEncoder
-    if not args.no_trt_siglip2 and SIGLIP2_ENGINE_PATH.is_file():
-        edge_encoder = Siglip2EdgeVisionEncoder(
-            SIGLIP2_ENGINE_PATH,
-            backend="trt_fp16",
-            require_cuda=True,
-            batch_size=8,
-            verify_sha256=True,
-            strict_meta=True,
-            estimated_vram_mb=1200,
-            text_encoder=text_encoder,
+    try:
+        tmp_dir = Path(tmp_dir_obj.name)
+        clip_paths: dict[str, Path] = {
+            "vn_traffic": _build_vn_traffic_mp4(args.vn_traffic_src, tmp_dir / "vn_traffic.mp4")
+        }
+        for sid in ("horse_jump", "hockey", "cows", "city_bus"):
+            clip_paths[sid] = _build_davis_single_seq_mp4(
+                str(SCENARIOS[sid]["davis_seq"]),
+                tmp_dir / f"{sid}.mp4",
+            )
+
+        active_scene = {"id": "vn_traffic"}
+        scene_lock = threading.RLock()
+
+        cfg = PipelineConfig.for_open_vocab(cam_id="ov_demo_cam0", keyframe_interval=5)
+        probe = NvmlGpuProbe(device_index=0)
+        gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
+        index = SemanticVideoIndex(
+            tmp_dir / "demo.sqlite3",
+            max_entries=10_000,
+            retention_max_observations=5000,
+        )
+        hub = LiveFrameHub()
+
+        text_encoder = Siglip2Encoder(device="cpu", batch_size=8, estimated_vram_mb=0)
+        text_encoder.load()
+        index.set_calibration(text_encoder.logit_scale, text_encoder.logit_bias)
+
+        if not args.no_trt_owlv2 and OWLV2_ENGINE_PATH.is_file():
+            owl_runner = TrtMultiTensorRunner(
+                OWLV2_ENGINE_PATH,
+                backend_name="trt_fp16",
+                verify_sha256=True,
+                strict_meta=True,
+            )
+        grounder = Owlv2Adapter(estimated_vram_mb=800, governor=gov, vision_runner=owl_runner)
+
+        if not args.no_trt_siglip2 and SIGLIP2_ENGINE_PATH.is_file():
+            edge_encoder = Siglip2EdgeVisionEncoder(
+                SIGLIP2_ENGINE_PATH,
+                backend="trt_fp16",
+                require_cuda=True,
+                batch_size=8,
+                verify_sha256=True,
+                strict_meta=True,
+                estimated_vram_mb=1200,
+                text_encoder=text_encoder,
+                governor=gov,
+            )
+            edge_encoder.load()
+            vision_encoder = edge_encoder
+        else:
+            gpu_siglip = Siglip2Encoder(batch_size=8, estimated_vram_mb=1200, governor=gov)
+            gpu_siglip.load()
+            vision_encoder = gpu_siglip
+        grounder.load()
+
+        pipeline = AnnotatedDemoHotPathPipeline(
+            cfg,
+            grounder=grounder,
+            encoder=vision_encoder,
+            index=index,
+            governor=gov,
+            live_hub=hub,
+            tracker_backend="auto",
+        )
+        source = SwitchableLoopingSource(
+            clip_paths["vn_traffic"],
+            cam_id=cfg.cam_id,
+            frame_interval_sec=0.055,
+            on_clip_reset=pipeline.reset_tracking,
+        )
+        stream_mgr = RtspStreamManager(
+            source,
+            pipeline,
+            source_uri="demo://multi-scenario",
+            prompts=SCENARIOS["vn_traffic"]["prompts"],
+            score_threshold=0.22,
+            max_buffered_frames=32,
+            auto_reconnect=True,
+        )
+
+        sam2 = Sam2VideoTrackerAdapter(estimated_vram_mb=1800, governor=gov)
+        vlm = SmolVLM2Adapter(
+            estimated_vram_mb=3500,
+            response_format="vqa_yesno",
+            max_frames=4,
+            max_image_size=384,
+            max_new_tokens=16,
             governor=gov,
         )
-        edge_encoder.load()
-        vision_encoder = edge_encoder
-    else:
-        gpu_siglip = Siglip2Encoder(batch_size=8, estimated_vram_mb=1200, governor=gov)
-        gpu_siglip.load()
-        vision_encoder = gpu_siglip
-    grounder.load()
+        vlm_worker = AsyncVlmWorker(vlm, index=index, overflow_policy="drop_oldest")
+        vlm_worker.start()
 
-    pipeline = AnnotatedDemoHotPathPipeline(
-        cfg,
-        grounder=grounder,
-        encoder=vision_encoder,
-        index=index,
-        governor=gov,
-        live_hub=hub,
-        tracker_backend="auto",
-    )
-    source = SwitchableLoopingSource(
-        clip_paths["vn_traffic"],
-        cam_id=cfg.cam_id,
-        frame_interval_sec=0.055,
-        on_clip_reset=pipeline.reset_tracking,
-    )
-    stream_mgr = RtspStreamManager(
-        source,
-        pipeline,
-        source_uri="demo://multi-scenario",
-        prompts=SCENARIOS["vn_traffic"]["prompts"],
-        score_threshold=0.22,
-        max_buffered_frames=32,
-        auto_reconnect=True,
-    )
+        state = ServiceState(
+            cam_id=cfg.cam_id,
+            index=index,
+            text_encoder=text_encoder,
+            live_hub=hub,
+            stream_manager=stream_mgr,
+            vlm_worker=vlm_worker,
+            governor=gov,
+            probe=probe,
+            manage_lifecycle=False,
+        )
+        app = create_app(state)
 
-    sam2 = Sam2VideoTrackerAdapter(estimated_vram_mb=1800, governor=gov)
-    vlm = SmolVLM2Adapter(
-        estimated_vram_mb=3500,
-        response_format="vqa_yesno",
-        max_frames=4,
-        max_image_size=384,
-        max_new_tokens=16,
-        governor=gov,
-    )
-    vlm.load()
-    vlm_worker = AsyncVlmWorker(vlm, index=index, overflow_policy="drop_oldest")
-    vlm_worker.start()
+        @app.get("/", response_class=HTMLResponse)
+        def dashboard() -> str:
+            return _DASHBOARD_HTML
 
-    state = ServiceState(
-        cam_id=cfg.cam_id,
-        index=index,
-        text_encoder=text_encoder,
-        live_hub=hub,
-        stream_manager=stream_mgr,
-        vlm_worker=vlm_worker,
-        governor=gov,
-        probe=probe,
-        manage_lifecycle=True,
-    )
-    app = create_app(state)
+        @app.get("/api/demo/scenarios")
+        def demo_scenarios() -> dict[str, Any]:
+            with scene_lock:
+                return {"active": active_scene["id"], "scenarios": SCENARIOS}
 
-    @app.get("/", response_class=HTMLResponse)
-    def dashboard() -> str:
-        return _DASHBOARD_HTML
+        @app.post("/api/demo/scene/{scene_id}")
+        def demo_switch_scene(scene_id: str) -> dict[str, Any]:
+            if scene_id not in SCENARIOS:
+                raise HTTPException(status_code=404, detail=f"Unknown scene '{scene_id}'")
+            assert stream_mgr is not None
+            prompts = SCENARIOS[scene_id]["prompts"]
 
-    @app.get("/api/demo/scenarios")
-    def demo_scenarios() -> dict[str, Any]:
-        with scene_lock:
-            return {"active": active_scene["id"], "scenarios": SCENARIOS}
+            def _apply_scene() -> None:
+                pipeline.reset_for_scene()
+                stream_mgr.update_prompts(
+                    prompts,
+                    score_threshold=0.22,
+                    reset_tracking=True,
+                )
 
-    @app.post("/api/demo/scene/{scene_id}")
-    def demo_switch_scene(scene_id: str) -> dict[str, Any]:
-        if scene_id not in SCENARIOS:
-            raise HTTPException(status_code=404, detail=f"Unknown scene '{scene_id}'")
-        with scene_lock:
-            active_scene["id"] = scene_id
-            pipeline.reset_for_scene()
-            source.switch_clip(clip_paths[scene_id])
-            stream_mgr.update_prompts(
-                SCENARIOS[scene_id]["prompts"],
-                score_threshold=0.22,
-                reset_tracking=True,
-            )
+            with scene_lock:
+                active_scene["id"] = scene_id
+                switched_evt = source.request_switch(
+                    clip_paths[scene_id],
+                    on_switched=_apply_scene,
+                )
+            switched_evt.wait(timeout=2.0)
             return {"active": scene_id, "scenario": SCENARIOS[scene_id]}
 
-    @app.get("/api/demo/governor")
-    def demo_governor() -> dict[str, Any]:
-        return {
-            "state": gov.state,
-            "hot_mb": gov.resident_mb_for("hot"),
-            "mask_mb": gov.resident_mb_for("mask"),
-            "vlm_mb": gov.resident_mb_for("vlm"),
-        }
+        @app.get("/api/demo/governor")
+        def demo_governor() -> dict[str, Any]:
+            return {
+                "state": gov.state,
+                "hot_mb": gov.resident_mb_for("hot"),
+                "mask_mb": gov.resident_mb_for("mask"),
+                "vlm_mb": gov.resident_mb_for("vlm"),
+            }
 
-    @app.get("/api/demo/crop/{track_id}/{ts_ms}")
-    def demo_crop(track_id: int, ts_ms: int) -> Response:
-        jpg = pipeline.get_crop_jpeg(track_id, ts_ms)
-        if jpg is None:
-            raise HTTPException(status_code=404, detail="Crop thumbnail not cached")
-        return Response(content=jpg, media_type="image/jpeg")
+        @app.get("/api/demo/crop/{track_id}/{ts_ms}")
+        def demo_crop(track_id: int, ts_ms: int) -> Response:
+            jpg = pipeline.get_crop_jpeg(track_id, ts_ms)
+            if jpg is None:
+                raise HTTPException(status_code=404, detail="Crop thumbnail not cached")
+            return Response(content=jpg, media_type="image/jpeg")
 
-    @app.post("/api/demo/segment")
-    def demo_segment() -> dict[str, Any]:
-        snap = pipeline.latest_frame_and_box()
-        if snap is None:
-            raise HTTPException(status_code=400, detail="Stream not warmed up yet")
-        frame_bgr, (tid, label, xyxy) = snap
-        sess_id = f"demo-seg-{int(time.time() * 1000)}"
-        mask_rec = sam2.start_session(
-            sess_id,
-            frame_bgr,
-            {tid: BoxPromptSpec(xyxy=xyxy, label=label)},
-            frame_idx=0,
-            ts_ms=0,
-        )[tid]
-        index.record_mask_event(
-            event_id=sess_id,
-            cam_id=cfg.cam_id,
-            record=TrackMaskRecord(
-                track_id=tid,
-                frame_idx=0,
-                ts_ms=0,
-                class_label=label,
-                mask_rle=mask_rec.mask_rle,
-            ),
-        )
-        mask_bin = decode_mask_rle(mask_rec.mask_rle) > 0
-        overlay = frame_bgr.copy()
-        tint = np.zeros_like(overlay)
-        tint[:, :] = (238, 211, 34)
-        overlay[mask_bin] = cv2.addWeighted(overlay[mask_bin], 0.45, tint[mask_bin], 0.55, 0)
-        contours, _ = cv2.findContours(
-            mask_bin.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        cv2.drawContours(overlay, contours, -1, (0, 255, 255), 2)
-        x1, y1, x2, y2 = (int(round(v)) for v in xyxy)
-        cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 255, 255), 2)
-        cv2.putText(
-            overlay,
-            f"SAM 2.1 Mask #{tid} {label} ({int(mask_bin.sum())} px)",
-            (14, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.70,
-            (0, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-        return {
-            "event_id": sess_id,
-            "track_id": tid,
-            "label": label,
-            "mask_area_px": int(mask_bin.sum()),
-            "mask_tier_mb": gov.resident_mb_for("mask"),
-            "vram_used_mb": probe.used_vram_mb(),
-            "overlay_jpg_b64": _encode_jpg_b64(overlay),
-        }
+        @app.post("/api/demo/segment")
+        def demo_segment() -> dict[str, Any]:
+            assert sam2 is not None and index is not None
+            snap = pipeline.latest_frame_and_box()
+            if snap is None:
+                raise HTTPException(status_code=400, detail="Stream not warmed up yet")
+            frame_bgr, (tid, label, xyxy) = snap
+            sess_id = f"demo-seg-{int(time.time() * 1000)}"
+            try:
+                mask_rec = sam2.start_session(
+                    sess_id,
+                    frame_bgr,
+                    {tid: BoxPromptSpec(xyxy=xyxy, label=label)},
+                    frame_idx=0,
+                    ts_ms=0,
+                )[tid]
+                mask_bin = decode_mask_rle(mask_rec.mask_rle) > 0
+            finally:
+                sam2.end_session(sess_id)
+            index.record_mask_event(
+                event_id=sess_id,
+                cam_id=cfg.cam_id,
+                record=TrackMaskRecord(
+                    track_id=tid,
+                    frame_idx=0,
+                    ts_ms=0,
+                    class_label=label,
+                    mask_rle=mask_rec.mask_rle,
+                ),
+            )
+            overlay = frame_bgr.copy()
+            if np.any(mask_bin):
+                tint = np.zeros_like(overlay)
+                tint[:, :] = (238, 211, 34)
+                overlay[mask_bin] = cv2.addWeighted(
+                    overlay[mask_bin], 0.45, tint[mask_bin], 0.55, 0
+                )
+            contours, _ = cv2.findContours(
+                mask_bin.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            cv2.drawContours(overlay, contours, -1, (0, 255, 255), 2)
+            x1, y1, x2, y2 = (int(round(v)) for v in xyxy)
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 255, 255), 2)
+            cv2.putText(
+                overlay,
+                f"SAM 2.1 Mask #{tid} {label} ({int(mask_bin.sum())} px)",
+                (14, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.70,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            return {
+                "event_id": sess_id,
+                "track_id": tid,
+                "label": label,
+                "mask_area_px": int(mask_bin.sum()),
+                "mask_tier_mb": gov.resident_mb_for("mask"),
+                "vram_used_mb": probe.used_vram_mb(),
+                "overlay_jpg_b64": _encode_jpg_b64(overlay),
+            }
 
-    @app.post("/api/demo/verify")
-    def demo_verify(
-        payload: Annotated[dict[str, Any] | None, Body()] = None,
-    ) -> dict[str, Any]:
-        body = payload or {}
-        question = str(body.get("question", "Is an object visible in this clip?")).strip()
-        frames = stream_mgr.latest_clip_frames(max_frames=4)
-        if not frames:
-            raise HTTPException(status_code=400, detail="No frames buffered yet")
-        was_mask_resident = sam2.is_loaded and gov.resident_mb_for("mask") > 0
-        eid = f"demo-vlm-{int(time.time() * 1000)}"
-        t0 = time.perf_counter()
-        out = vlm_worker.submit(eid, frames, question).result(timeout=90.0)
-        lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        return {
-            "event_id": eid,
-            "result": out.model_dump(),
-            "latency_ms": lat_ms,
-            "mask_was_resident_before": was_mask_resident,
-            "mask_was_shed": was_mask_resident and (not sam2.is_loaded),
-            "mask_tier_after_mb": gov.resident_mb_for("mask"),
-            "frames_b64": [_encode_jpg_b64(f, quality=75) for f in frames],
-        }
+        @app.post("/api/demo/verify")
+        def demo_verify(
+            payload: Annotated[dict[str, Any] | None, Body()] = None,
+        ) -> dict[str, Any]:
+            assert stream_mgr is not None and sam2 is not None and vlm_worker is not None
+            body = payload or {}
+            raw_q = body.get("question")
+            if raw_q is None:
+                question = "Is an object visible in this clip?"
+            elif isinstance(raw_q, str) and raw_q.strip():
+                question = raw_q.strip()
+            else:
+                raise HTTPException(status_code=400, detail="question must be a non-empty string")
+            frames = stream_mgr.latest_clip_frames(max_frames=4)
+            if not frames:
+                raise HTTPException(status_code=400, detail="No frames buffered yet")
+            was_mask_resident = sam2.is_loaded and gov.resident_mb_for("mask") > 0
+            eid = f"demo-vlm-{int(time.time() * 1000)}"
+            t0 = time.perf_counter()
+            try:
+                out = vlm_worker.submit(eid, frames, question).result(timeout=90.0)
+            except TimeoutError as exc:
+                raise HTTPException(status_code=504, detail="VLM verification timed out") from exc
+            lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "event_id": eid,
+                "result": out.model_dump(),
+                "latency_ms": lat_ms,
+                "mask_was_resident_before": was_mask_resident,
+                "mask_was_shed": was_mask_resident and (not sam2.is_loaded),
+                "mask_tier_after_mb": gov.resident_mb_for("mask"),
+                "frames_b64": [_encode_jpg_b64(f, quality=75) for f in frames],
+            }
 
-    stream_mgr.start()
-    try:
+        stream_mgr.start()
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     finally:
-        stream_mgr.stop()
-        vlm_worker.stop()
-        sam2.unload()
-        grounder.unload()
+        if stream_mgr is not None:
+            stream_mgr.stop()
+        if vlm_worker is not None:
+            vlm_worker.stop()
+        if sam2 is not None:
+            sam2.unload()
+        if grounder is not None:
+            grounder.unload()
         if owl_runner is not None:
             owl_runner.close()
-        if hasattr(vision_encoder, "unload"):
+        if vision_encoder is not None and hasattr(vision_encoder, "unload"):
             vision_encoder.unload()
-        text_encoder.unload()
-        index.close()
+        if text_encoder is not None:
+            text_encoder.unload()
+        if index is not None:
+            index.close()
         tmp_dir_obj.cleanup()
 
 
