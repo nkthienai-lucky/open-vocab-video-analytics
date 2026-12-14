@@ -22,6 +22,7 @@ from ov_analytics.adapters.owlv2 import (
     _OWLV2_STD,
     _is_cuda_oom,
     _Owlv2DetectionOutputsFallback,
+    _preprocess_owlv2_bgr_to_nchw,
     _validate_nms_params,
     _validate_owlv2_bgr_frame,
     _validate_owlv2_size_hw,
@@ -161,15 +162,15 @@ class EdgeOpenVocabAdapter:
     def load(self) -> None:
         """Lazily load edge zero-shot model weights onto target device."""
         with self._lock:
-            if self.is_loaded:
-                if (
-                    self._vision_runner is not None
-                    and hasattr(self._vision_runner, "load")
-                    and not getattr(self._vision_runner, "is_loaded", True)
-                ):
-                    self._vision_runner.load()
-                return
             try:
+                if self.is_loaded:
+                    if (
+                        self._vision_runner is not None
+                        and hasattr(self._vision_runner, "load")
+                        and not getattr(self._vision_runner, "is_loaded", True)
+                    ):
+                        self._vision_runner.load()
+                    return
                 import torch
 
                 if (
@@ -219,6 +220,7 @@ class EdgeOpenVocabAdapter:
                             delattr(backbone, "vision_model")
                         if hasattr(model, "box_head"):
                             delattr(model, "box_head")
+                        gc.collect()
                         if has_cuda:
                             torch.cuda.empty_cache()
             except AppError:
@@ -353,7 +355,11 @@ class EdgeOpenVocabAdapter:
         pv_np: np.ndarray | None = None
         pv_tensor: Any = None
         if use_fast:
-            pv_np = _preprocess_owlvit_bgr_to_nchw(frame_bgr, target_hw)
+            pv_np = (
+                _preprocess_owlv2_bgr_to_nchw(frame_bgr, target_hw)
+                if hasattr(self._model, "owlv2")
+                else _preprocess_owlvit_bgr_to_nchw(frame_bgr, target_hw)
+            )
         else:
             rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
             pil_img = pil_image_cls.fromarray(rgb)
@@ -423,83 +429,91 @@ class EdgeOpenVocabAdapter:
 
         out_path = Path(output_onnx)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        _, model = self._load_hf_pair(torch.float32)
-        model = model.to("cpu").float().eval()
+        model: Any = None
+        wrapper: Any = None
+        dummy: Any = None
+        loaded_model: Any = None
+        try:
+            _, model = self._load_hf_pair(torch.float32)
+            model = model.to("cpu").float().eval()
 
-        has_interp = (
-            hasattr(model, "image_embedder")
-            and "interpolate_pos_encoding" in inspect.signature(model.image_embedder).parameters
-        )
-        expected_sz = getattr(
-            getattr(getattr(model, "config", None), "vision_config", None),
-            "image_size",
-            None,
-        )
-        use_interp = isinstance(expected_sz, int) and (th != expected_sz or tw != expected_sz)
-
-        class _EdgeVisionBoxWrapper(nn.Module):  # type: ignore[misc]
-            def __init__(self, inner: Any) -> None:
-                super().__init__()
-                self.inner = inner
-
-            def forward(self, pixel_values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-                img_out = (
-                    self.inner.image_embedder(
-                        pixel_values=pixel_values, interpolate_pos_encoding=use_interp
-                    )
-                    if has_interp
-                    else self.inner.image_embedder(pixel_values=pixel_values)
-                )
-                feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
-                batch_size, nh, nw, hidden_dim = feature_map.shape
-                image_feats = torch.reshape(feature_map, (batch_size, nh * nw, hidden_dim))
-                pred_boxes = self.inner.box_predictor(image_feats, feature_map, use_interp)
-                return image_feats, pred_boxes
-
-        wrapper = _EdgeVisionBoxWrapper(model).eval()
-        dummy = torch.randn(1, 3, th, tw, device="cpu", dtype=torch.float32)
-        with torch.inference_mode():
-            torch.onnx.export(
-                wrapper,
-                (dummy,),
-                str(out_path),
-                input_names=["pixel_values"],
-                output_names=["image_feats", "pred_boxes"],
-                opset_version=int(opset),
-                do_constant_folding=True,
-                dynamo=False,
+            has_interp = (
+                hasattr(model, "image_embedder")
+                and "interpolate_pos_encoding" in inspect.signature(model.image_embedder).parameters
             )
+            expected_sz = getattr(
+                getattr(getattr(model, "config", None), "vision_config", None),
+                "image_size",
+                None,
+            )
+            use_interp = isinstance(expected_sz, int) and (th != expected_sz or tw != expected_sz)
 
-        loaded_model = onnx.load_model(str(out_path), load_external_data=True)
-        onnx.save_model(loaded_model, str(out_path), save_as_external_data=False)
-        for ext_file in out_path.parent.glob(f"{out_path.name}.data*"):
-            ext_file.unlink(missing_ok=True)
-        extra_data = out_path.with_suffix(out_path.suffix + ".data")
-        if extra_data.is_file():
-            extra_data.unlink()
+            class _EdgeVisionBoxWrapper(nn.Module):  # type: ignore[misc]
+                def __init__(self, inner: Any) -> None:
+                    super().__init__()
+                    self.inner = inner
 
-        backbone = self._get_text_backbone(model)
-        vision_params = (
-            sum(p.numel() for p in backbone.vision_model.parameters())
-            if backbone is not None and hasattr(backbone, "vision_model")
-            else sum(p.numel() for p in model.parameters())
-        )
-        meta = build_sidecar_meta(
-            precision="fp32",
-            onnx_sha256=sha256_file(out_path),
-            param_count=int(vision_params),
-            imgsz_hw=(th, tw),
-            input_name="pixel_values",
-            output_names=("image_feats", "pred_boxes"),
-            input_shapes={
-                "min": (1, 3, th, tw),
-                "opt": (1, 3, th, tw),
-                "max": (1, 3, th, tw),
-            },
-        )
-        meta["model_id"] = self.model_id
-        write_sidecar_meta(out_path, meta)
-        return out_path
+                def forward(self, pixel_values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    img_out = (
+                        self.inner.image_embedder(
+                            pixel_values=pixel_values, interpolate_pos_encoding=use_interp
+                        )
+                        if has_interp
+                        else self.inner.image_embedder(pixel_values=pixel_values)
+                    )
+                    feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
+                    batch_size, nh, nw, hidden_dim = feature_map.shape
+                    image_feats = torch.reshape(feature_map, (batch_size, nh * nw, hidden_dim))
+                    pred_boxes = self.inner.box_predictor(image_feats, feature_map, use_interp)
+                    return image_feats, pred_boxes
+
+            wrapper = _EdgeVisionBoxWrapper(model).eval()
+            dummy = torch.randn(1, 3, th, tw, device="cpu", dtype=torch.float32)
+            with torch.inference_mode():
+                torch.onnx.export(
+                    wrapper,
+                    (dummy,),
+                    str(out_path),
+                    input_names=["pixel_values"],
+                    output_names=["image_feats", "pred_boxes"],
+                    opset_version=int(opset),
+                    do_constant_folding=True,
+                    dynamo=False,
+                )
+
+            loaded_model = onnx.load_model(str(out_path), load_external_data=True)
+            onnx.save_model(loaded_model, str(out_path), save_as_external_data=False)
+            for ext_file in out_path.parent.glob(f"{out_path.name}.data*"):
+                ext_file.unlink(missing_ok=True)
+            extra_data = out_path.with_suffix(out_path.suffix + ".data")
+            if extra_data.is_file():
+                extra_data.unlink()
+
+            backbone = self._get_text_backbone(model)
+            vision_params = (
+                sum(p.numel() for p in backbone.vision_model.parameters())
+                if backbone is not None and hasattr(backbone, "vision_model")
+                else sum(p.numel() for p in model.parameters())
+            )
+            meta = build_sidecar_meta(
+                precision="fp32",
+                onnx_sha256=sha256_file(out_path),
+                param_count=int(vision_params),
+                imgsz_hw=(th, tw),
+                input_name="pixel_values",
+                output_names=("image_feats", "pred_boxes"),
+                input_shapes={
+                    "min": (1, 3, th, tw),
+                    "opt": (1, 3, th, tw),
+                    "max": (1, 3, th, tw),
+                },
+            )
+            meta["model_id"] = self.model_id
+            write_sidecar_meta(out_path, meta)
+            return out_path
+        finally:
+            del model, wrapper, dummy, loaded_model
+            gc.collect()
 
     def ground(
         self,

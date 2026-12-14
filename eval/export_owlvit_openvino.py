@@ -39,7 +39,11 @@ def main() -> None:
         type=Path,
         default=Path("data/models/owlvit_base_patch32_vision.onnx"),
     )
-    parser.add_argument("--export-ir", action="store_true", default=True)
+    parser.add_argument(
+        "--export-ir",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--frames", type=int, default=12)
     args = parser.parse_args()
 
@@ -54,6 +58,9 @@ def main() -> None:
         ov.save_model(ov_model, str(ir_xml))
         meta = dict(read_sidecar_meta(onnx_path))
         meta["xml_sha256"] = sha256_file(ir_xml)
+        bin_path = ir_xml.with_suffix(".bin")
+        if bin_path.is_file():
+            meta["bin_sha256"] = sha256_file(bin_path)
         write_sidecar_meta(ir_xml, meta)
 
     frame_paths = sorted(glob.glob("data/raw/davis2017/DAVIS/JPEGImages/480p/car-shadow/*.jpg"))[

@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 import numpy as np
 from cv_edge_sdk.inference.multi_tensor import verify_sidecar_sha256
+from cv_edge_sdk.inference.runner import sha256_file
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
@@ -28,18 +29,26 @@ _OV_TYPE_TO_DTYPE: dict[str, np.dtype[Any]] = {
     "f16": np.dtype(np.float16),
     "int64": np.dtype(np.int64),
     "i64": np.dtype(np.int64),
+    "int64_t": np.dtype(np.int64),
     "int32": np.dtype(np.int32),
     "i32": np.dtype(np.int32),
+    "int32_t": np.dtype(np.int32),
+    "int8": np.dtype(np.int8),
+    "i8": np.dtype(np.int8),
+    "int8_t": np.dtype(np.int8),
     "uint8": np.dtype(np.uint8),
     "u8": np.dtype(np.uint8),
+    "uint8_t": np.dtype(np.uint8),
     "boolean": np.dtype(np.bool_),
     "bool": np.dtype(np.bool_),
 }
 
 
 def _resolve_ov_dtype(ov_type: Any) -> np.dtype[Any] | None:
-    """Map an OpenVINO element_type representation to a NumPy dtype."""
+    """Map an OpenVINO element_type representation to a NumPy dtype (rejecting bf16 truncation)."""
     raw = str(ov_type).strip().lower()
+    if "bf16" in raw or "bfloat16" in raw:
+        return None
     if "'" in raw:
         parts = raw.split("'")
         if len(parts) >= 2 and parts[1] in _OV_TYPE_TO_DTYPE:
@@ -56,32 +65,57 @@ def _resolve_ov_dtype(ov_type: Any) -> np.dtype[Any] | None:
     return None
 
 
-def _resolve_port_names(port: Any, known_names: set[str]) -> tuple[str, str, set[str]]:
+def _resolve_port_names(
+    port: Any, port_idx: int, known_names: set[str]
+) -> tuple[str, str, set[str]]:
     """Return (canonical_name, ov_raw_key, all_aliases) resolving fused OpenVINO tensor names."""
-    any_name = str(port.get_any_name())
-    aliases: set[str] = {any_name}
+    node_friendly: str | None = None
+    if hasattr(port, "get_node"):
+        with suppress(Exception):
+            node = port.get_node()
+            if node is not None and hasattr(node, "get_friendly_name"):
+                node_friendly = str(node.get_friendly_name())
+
+    any_name: str | None = None
+    if hasattr(port, "get_any_name"):
+        with suppress(Exception):
+            any_name = str(port.get_any_name())
+    raw_key = any_name or node_friendly or f"port_{port_idx}"
+
+    aliases: set[str] = {raw_key}
     if hasattr(port, "get_names"):
         with suppress(Exception):
             aliases.update(str(n) for n in port.get_names())
 
-    node_friendly: str | None = None
-    if hasattr(port, "get_node"):
-        try:
-            node = port.get_node()
-            if node is not None and hasattr(node, "get_friendly_name"):
-                node_friendly = str(node.get_friendly_name())
-        except Exception:
-            node_friendly = None
-
     for candidate in sorted(aliases):
         if candidate in known_names:
-            return candidate, any_name, aliases
-    if node_friendly is not None and node_friendly in aliases:
-        return node_friendly, any_name, aliases
-    plain = [n for n in sorted(aliases) if not n.startswith("/")]
+            return candidate, raw_key, aliases
+    plain = [n for n in sorted(aliases) if "/" not in n]
     if plain:
-        return plain[0], any_name, aliases
-    return any_name, any_name, aliases
+        return plain[0], raw_key, aliases
+    if node_friendly is not None and node_friendly in aliases:
+        return node_friendly, raw_key, aliases
+    return raw_key, raw_key, aliases
+
+
+def _extract_known_port_sets(meta: dict[str, Any] | None) -> tuple[set[str], set[str]]:
+    known_inputs: set[str] = set()
+    known_outputs: set[str] = set()
+    if not isinstance(meta, dict):
+        return known_inputs, known_outputs
+    inp_n = meta.get("input_name")
+    if isinstance(inp_n, str) and inp_n:
+        known_inputs.add(inp_n)
+    inp_ns = meta.get("input_names")
+    if isinstance(inp_ns, (list, tuple)):
+        known_inputs.update(str(n) for n in inp_ns if isinstance(n, str) and n)
+    out_n = meta.get("output_name")
+    if isinstance(out_n, str) and out_n:
+        known_outputs.add(out_n)
+    out_ns = meta.get("output_names")
+    if isinstance(out_ns, (list, tuple)):
+        known_outputs.update(str(n) for n in out_ns if isinstance(n, str) and n)
+    return known_inputs, known_outputs
 
 
 class OpenVinoMultiTensorRunner:
@@ -104,9 +138,13 @@ class OpenVinoMultiTensorRunner:
             raise ValueError(
                 f"performance_hint must be 'LATENCY' or 'THROUGHPUT', got {performance_hint!r}"
             )
-        if num_streams is not None and (isinstance(num_streams, bool) or num_streams < 1):
+        if num_streams is not None and (
+            isinstance(num_streams, bool) or not isinstance(num_streams, int) or num_streams < 1
+        ):
             raise ValueError(f"num_streams must be strict int >= 1 or None, got {num_streams!r}")
-        if num_threads is not None and (isinstance(num_threads, bool) or num_threads < 1):
+        if num_threads is not None and (
+            isinstance(num_threads, bool) or not isinstance(num_threads, int) or num_threads < 1
+        ):
             raise ValueError(f"num_threads must be strict int >= 1 or None, got {num_threads!r}")
         if not isinstance(device, str) or not device.strip():
             raise ValueError("device must be a non-blank string")
@@ -137,7 +175,7 @@ class OpenVinoMultiTensorRunner:
         self._input_ov_keys: dict[str, str] = {}
         self._input_alias_to_canonical: dict[str, str] = {}
         self._output_alias_to_canonical: dict[str, str] = {}
-        self._closed = False
+        self._permanently_closed = False
 
     @property
     def backend_name(self) -> str:
@@ -163,10 +201,37 @@ class OpenVinoMultiTensorRunner:
         with self._lock:
             return dict(self._meta) if self._meta is not None else None
 
+    def _verify_ir_bin_sha256(self, meta: dict[str, Any] | None) -> None:
+        if not self._verify_sha256:
+            return
+        bin_path = self._model_path.with_suffix(".bin")
+        expected_bin_sha = meta.get("bin_sha256") if isinstance(meta, dict) else None
+        if isinstance(expected_bin_sha, str) and expected_bin_sha.strip():
+            if not bin_path.is_file():
+                raise ov_error(
+                    "CV_MODEL_001",
+                    f"Missing OpenVINO IR weights file '{bin_path}' referenced by bin_sha256",
+                )
+            actual_bin_sha = sha256_file(bin_path)
+            if actual_bin_sha != expected_bin_sha.strip():
+                raise ov_error(
+                    "CV_MODEL_001",
+                    f"OpenVINO IR weights SHA-256 mismatch for '{bin_path.name}'",
+                )
+        elif self._strict_meta:
+            raise ov_error(
+                "CV_MODEL_001",
+                f"Sidecar metadata missing required 'bin_sha256' for '{self._model_path.name}'",
+            )
+
     def load(self) -> None:
         """Verify model & sidecar, compile OpenVINO model for target device, and warm request."""
         with self._lock:
-            self._closed = False
+            if self._permanently_closed:
+                raise ov_error(
+                    "CV_MODEL_002",
+                    f"OpenVinoMultiTensorRunner for '{self._model_path.name}' was closed",
+                )
             if self._compiled is not None and self._request is not None:
                 return
             suffix = self._model_path.suffix.lower()
@@ -187,16 +252,9 @@ class OpenVinoMultiTensorRunner:
                 strict_meta=self._strict_meta,
                 registry=OV_ERROR_REGISTRY,
             )
-            self._meta = meta
-            known_inputs: set[str] = set()
-            known_outputs: set[str] = set()
-            if isinstance(meta, dict):
-                inp_n = meta.get("input_name")
-                if isinstance(inp_n, str) and inp_n:
-                    known_inputs.add(inp_n)
-                out_ns = meta.get("output_names")
-                if isinstance(out_ns, (list, tuple)):
-                    known_outputs.update(str(n) for n in out_ns if isinstance(n, str) and n)
+            if suffix == ".xml":
+                self._verify_ir_bin_sha256(meta)
+            known_inputs, known_outputs = _extract_known_port_sets(meta)
 
             try:
                 ov = self._ov_mod
@@ -227,8 +285,13 @@ class OpenVinoMultiTensorRunner:
                 in_dtypes: dict[str, np.dtype[Any]] = {}
                 in_ov_keys: dict[str, str] = {}
                 in_aliases: dict[str, str] = {}
-                for port in ports_in:
-                    canonical, raw_key, aliases = _resolve_port_names(port, known_inputs)
+                for idx, port in enumerate(ports_in):
+                    canonical, raw_key, aliases = _resolve_port_names(port, idx, known_inputs)
+                    if canonical in in_dtypes:
+                        raise ov_error(
+                            "CV_MODEL_001",
+                            f"Duplicate OpenVINO input canonical port name '{canonical}'",
+                        )
                     resolved_dt = _resolve_ov_dtype(port.get_element_type())
                     if resolved_dt is None:
                         raise ov_error(
@@ -236,22 +299,40 @@ class OpenVinoMultiTensorRunner:
                             f"Unsupported OpenVINO input dtype '{port.get_element_type()}' "
                             f"for '{canonical}'",
                         )
+                    for alias in aliases:
+                        if alias in in_aliases and in_aliases[alias] != canonical:
+                            raise ov_error(
+                                "CV_MODEL_001",
+                                f"OpenVINO input alias collision '{alias}' across ports",
+                            )
+                        in_aliases[alias] = canonical
                     in_names.append(canonical)
                     in_dtypes[canonical] = resolved_dt
                     in_ov_keys[canonical] = raw_key
-                    for alias in aliases:
-                        in_aliases[alias] = canonical
 
                 out_names: list[str] = []
+                seen_out: set[str] = set()
                 out_aliases: dict[str, str] = {}
-                for port in ports_out:
-                    canonical, _raw_key, aliases = _resolve_port_names(port, known_outputs)
-                    out_names.append(canonical)
+                for idx, port in enumerate(ports_out):
+                    canonical, _raw_key, aliases = _resolve_port_names(port, idx, known_outputs)
+                    if canonical in seen_out:
+                        raise ov_error(
+                            "CV_MODEL_001",
+                            f"Duplicate OpenVINO output canonical port name '{canonical}'",
+                        )
+                    seen_out.add(canonical)
                     for alias in aliases:
+                        if alias in out_aliases and out_aliases[alias] != canonical:
+                            raise ov_error(
+                                "CV_MODEL_001",
+                                f"OpenVINO output alias collision '{alias}' across ports",
+                            )
                         out_aliases[alias] = canonical
+                    out_names.append(canonical)
 
                 request = compiled.create_infer_request()
 
+                self._meta = meta
                 self._compiled = compiled
                 self._request = request
                 self._input_names = tuple(in_names)
@@ -275,7 +356,7 @@ class OpenVinoMultiTensorRunner:
         check_finite: bool,
     ) -> dict[str, np.ndarray]:
         if not isinstance(inputs, Mapping):
-            raise ov_error("CV_MODEL_003", "inputs must be a Mapping of tensor_name -> ndarray")
+            raise ov_error("CV_MODEL_002", "inputs must be a Mapping of tensor_name -> ndarray")
 
         canonical_inputs: dict[str, np.ndarray] = {}
         extra: list[str] = []
@@ -285,7 +366,7 @@ class OpenVinoMultiTensorRunner:
                 extra.append(key)
             elif canonical in canonical_inputs:
                 raise ov_error(
-                    "CV_MODEL_003",
+                    "CV_MODEL_002",
                     f"Duplicate alias provided for OpenVINO input '{canonical}': '{key}'",
                 )
             else:
@@ -293,13 +374,13 @@ class OpenVinoMultiTensorRunner:
 
         if extra:
             raise ov_error(
-                "CV_MODEL_003",
+                "CV_MODEL_002",
                 f"Unexpected OpenVINO input tensor(s): {extra}",
             )
         missing = [name for name in self._input_names if name not in canonical_inputs]
         if missing:
             raise ov_error(
-                "CV_MODEL_003",
+                "CV_MODEL_002",
                 f"Missing required OpenVINO input tensor(s): {missing}",
             )
 
@@ -308,19 +389,25 @@ class OpenVinoMultiTensorRunner:
             arr = canonical_inputs[name]
             if not isinstance(arr, np.ndarray):
                 raise ov_error(
-                    "CV_MODEL_003",
+                    "CV_MODEL_002",
                     f"Input '{name}' must be numpy.ndarray, got {type(arr).__name__}",
                 )
             if arr.size == 0:
-                raise ov_error("CV_MODEL_003", f"Input '{name}' must be non-empty")
+                raise ov_error("CV_MODEL_002", f"Input '{name}' must be non-empty")
             target_dt = self._input_dtypes[name]
             if (
                 check_finite
                 and np.issubdtype(arr.dtype, np.floating)
                 and not np.isfinite(arr).all()
             ):
-                raise ov_error("CV_MODEL_003", f"Input '{name}' contains NaN or Inf values")
-            feed[self._input_ov_keys[name]] = np.ascontiguousarray(arr, dtype=target_dt)
+                raise ov_error("CV_MODEL_002", f"Input '{name}' contains NaN or Inf values")
+            try:
+                feed[self._input_ov_keys[name]] = np.ascontiguousarray(arr, dtype=target_dt)
+            except (TypeError, ValueError) as exc:
+                raise ov_error(
+                    "CV_MODEL_002",
+                    f"Input '{name}' with dtype {arr.dtype} cannot cast to {target_dt}: {exc}",
+                ) from exc
         return feed
 
     def infer(
@@ -328,7 +415,7 @@ class OpenVinoMultiTensorRunner:
     ) -> dict[str, np.ndarray]:
         """Run synchronous multi-input inference via OpenVINO CPU runtime."""
         with self._lock:
-            if self._closed:
+            if self._permanently_closed:
                 raise ov_error("CV_MODEL_002", "OpenVinoMultiTensorRunner is closed")
             if self._compiled is None or self._request is None:
                 self.load()
@@ -357,9 +444,8 @@ class OpenVinoMultiTensorRunner:
                 raise ov_error("CV_MODEL_002", f"OpenVINO infer failed: {exc}") from exc
 
     def unload(self) -> None:
-        """Release OpenVINO infer request and compiled model idempotently."""
+        """Release OpenVINO infer request and compiled model (can be re-loaded with load())."""
         with self._lock:
-            self._closed = True
             self._request = None
             self._compiled = None
             self._input_names = ()
@@ -371,8 +457,10 @@ class OpenVinoMultiTensorRunner:
             self._meta = None
 
     def close(self) -> None:
-        """Alias for unload() conforming to MultiTensorRunner.close()."""
-        self.unload()
+        """Permanently close the runner conforming to MultiTensorRunner.close()."""
+        with self._lock:
+            self._permanently_closed = True
+            self.unload()
 
 
 __all__ = ["OpenVinoMultiTensorRunner", "PerformanceHint"]

@@ -12,7 +12,12 @@ from typing import Any
 import cv2
 import numpy as np
 import onnx
-from cv_edge_sdk.inference.runner import build_sidecar_meta, sha256_file, write_sidecar_meta
+from cv_edge_sdk.inference.runner import (
+    build_sidecar_meta,
+    read_sidecar_meta,
+    sha256_file,
+    write_sidecar_meta,
+)
 from onnxruntime.quantization import (
     CalibrationDataReader,
     CalibrationMethod,
@@ -263,10 +268,19 @@ def main() -> None:
     if best_path is not None and best_path.exists():
         best_path.replace(args.out_onnx)
         src_sha = sha256_file(args.fp32_onnx)
+        fp32_meta = {}
+        with __import__("contextlib").suppress(Exception):
+            fp32_meta = dict(read_sidecar_meta(args.fp32_onnx))
+        param_count = fp32_meta.get("param_count")
+        resolved_params = (
+            int(param_count)
+            if isinstance(param_count, int) and not isinstance(param_count, bool)
+            else 92884224
+        )
         meta = build_sidecar_meta(
             precision="int8_static_qdq_cpu",
             onnx_sha256=sha256_file(args.out_onnx),
-            param_count=92884224,
+            param_count=resolved_params,
             imgsz_hw=(224, 224),
             input_name="images",
             output_names=("embeddings",),
@@ -289,6 +303,9 @@ def main() -> None:
             ov.save_model(ov_model, str(ir_xml))
             ir_meta = dict(meta)
             ir_meta["xml_sha256"] = sha256_file(ir_xml)
+            bin_path = ir_xml.with_suffix(".bin")
+            if bin_path.is_file():
+                ir_meta["bin_sha256"] = sha256_file(bin_path)
             write_sidecar_meta(ir_xml, ir_meta)
     elif args.out_onnx.exists():
         args.out_onnx.unlink()

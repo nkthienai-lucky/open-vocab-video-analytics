@@ -217,5 +217,33 @@
         "embeddings_indexed": 4
       }
     }
+  },
+  "owlvit_vision_backbone_isolated": {
+    "input_shape": [
+      1,
+      3,
+      768,
+      768
+    ],
+    "iters": 8,
+    "onnx_cpu": {
+      "ms_per_frame": 357.07,
+      "fps": 2.8
+    },
+    "openvino_cpu_latency_default": {
+      "ms_per_frame": 435.6,
+      "fps": 2.3,
+      "speedup_vs_onnx_cpu": 0.82
+    },
+    "openvino_cpu_latency_8t": {
+      "ms_per_frame": 459.23,
+      "fps": 2.18,
+      "speedup_vs_onnx_cpu": 0.78
+    },
+    "openvino_cpu_throughput": {
+      "ms_per_frame": 547.3,
+      "fps": 1.83,
+      "speedup_vs_onnx_cpu": 0.65
+    }
   }
 }

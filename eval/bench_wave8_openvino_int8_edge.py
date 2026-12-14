@@ -28,6 +28,7 @@ from ov_analytics.adapters.siglip2 import Siglip2Encoder  # noqa: E402
 from ov_analytics.index.semantic_store import SemanticVideoIndex  # noqa: E402
 from ov_analytics.pipeline import HotPathPipeline  # noqa: E402
 from ov_analytics.runtime import (  # noqa: E402
+    OnnxMultiTensorRunner,
     OpenVinoMultiTensorRunner,
     Siglip2EdgeVisionEncoder,
     StaticGpuProbe,
@@ -309,6 +310,65 @@ def _run_e2e_cpu_pair(
         vis.unload()
 
 
+def _bench_owlvit_vision_backbone_isolated(
+    onnx_path: Path,
+    ov_path: Path,
+    *,
+    iters: int = 8,
+) -> dict[str, Any]:
+    """Microbenchmark OWL-ViT vision backbone alone (onnx_cpu vs OpenVINO CPU hints)."""
+    dummy = np.random.default_rng(42).standard_normal((1, 3, 768, 768)).astype(np.float32)
+
+    ort_runner = OnnxMultiTensorRunner(
+        onnx_path, use_cuda=False, verify_sha256=True, strict_meta=True
+    )
+    try:
+        _ = ort_runner.infer({"pixel_values": dummy}, check_finite=False)
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            _ = ort_runner.infer({"pixel_values": dummy}, check_finite=False)
+        ort_ms = ((time.perf_counter() - t0) * 1000.0) / iters
+    finally:
+        ort_runner.close()
+
+    configs: list[tuple[str, str, int | None]] = [
+        ("openvino_cpu_latency_default", "LATENCY", None),
+        ("openvino_cpu_latency_8t", "LATENCY", 8),
+        ("openvino_cpu_throughput", "THROUGHPUT", None),
+    ]
+    out: dict[str, Any] = {
+        "input_shape": [1, 3, 768, 768],
+        "iters": iters,
+        "onnx_cpu": {
+            "ms_per_frame": round(ort_ms, 2),
+            "fps": round(1000.0 / max(1e-6, ort_ms), 2),
+        },
+    }
+    for label, hint, n_threads in configs:
+        ov_r = OpenVinoMultiTensorRunner(
+            ov_path,
+            performance_hint=hint,  # type: ignore[arg-type]
+            num_threads=n_threads,
+            verify_sha256=True,
+            strict_meta=True,
+        )
+        try:
+            ov_r.load()
+            _ = ov_r.infer({"pixel_values": dummy}, check_finite=False)
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                _ = ov_r.infer({"pixel_values": dummy}, check_finite=False)
+            ms = ((time.perf_counter() - t0) * 1000.0) / iters
+            out[label] = {
+                "ms_per_frame": round(ms, 2),
+                "fps": round(1000.0 / max(1e-6, ms), 2),
+                "speedup_vs_onnx_cpu": round(ort_ms / max(1e-6, ms), 2),
+            }
+        finally:
+            ov_r.close()
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Wave 8 Pure CPU Edge Benchmark")
     parser.add_argument(
@@ -322,20 +382,34 @@ def main() -> None:
         default=Path("eval/results/siglip2_int8_sweep.json"),
     )
     parser.add_argument("--cpu-frames", type=int, default=300)
+    parser.add_argument(
+        "--isolated-only",
+        action="store_true",
+        help="Run only zero-Torch isolated vision-backbone microbenchmark and merge into --out",
+    )
     args = parser.parse_args()
-
-    heldout_crops = _load_heldout_davis_crops(64, 64)
-    davis_car = _load_davis_frames("car-shadow", args.cpu_frames)
 
     ov_xml = Path("data/models/owlvit_base_patch32_vision.xml")
     ov_onnx = Path("data/models/owlvit_base_patch32_vision.onnx")
     ov_grounder_model = ov_xml if ov_xml.is_file() else ov_onnx
-    if not ov_grounder_model.is_file():
+    if not ov_grounder_model.is_file() or not ov_onnx.is_file():
         raise FileNotFoundError(
-            "Missing OWL-ViT OpenVINO model; run eval/export_owlvit_openvino.py first"
+            "Missing OWL-ViT ONNX/OpenVINO model; run eval/export_owlvit_openvino.py first"
         )
 
-    report: dict[str, Any] = {}
+    isolated = _bench_owlvit_vision_backbone_isolated(ov_onnx, ov_grounder_model)
+    if args.isolated_only:
+        report = json.loads(args.out.read_text(encoding="utf-8")) if args.out.is_file() else {}
+        report["owlvit_vision_backbone_isolated"] = isolated
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"owlvit_vision_backbone_isolated": isolated}, indent=2))
+        return
+
+    heldout_crops = _load_heldout_davis_crops(64, 64)
+    davis_car = _load_davis_frames("car-shadow", args.cpu_frames)
+
+    report = {"owlvit_vision_backbone_isolated": isolated}
     siglip_res, best_siglip_path, best_siglip_backend = _bench_siglip2_variants(
         heldout_crops,
         sweep_json=args.sweep_json,
