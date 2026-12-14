@@ -10,14 +10,15 @@ import numpy as np
 import pytest
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
 from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.tracking.types import TrackOutput
 
 from ov_analytics.adapters.owlv2 import filter_and_nms_detections
 from ov_analytics.adapters.protocols import SyntheticEmbeddingEncoder
-from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.pipeline.hot_path import HotPathPipeline
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
-from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig, open_vocab_tracker_preset
 
 
 def _make_track(
@@ -145,7 +146,7 @@ def test_open_vocab_preset_suppresses_blip_and_handles_label_oscillation(tmp_pat
         adaptive_keyframe_stride=False,
         motion_gate=MotionGateConfig(enabled=False),
     )
-    index = SemanticVideoIndex(tmp_path / "osc.db", embedding_dim=768, gallery_backend="numpy")
+    index = SemanticVideoIndex(tmp_path / "osc.db", embedding_dim=768, gallery_backend="python")
     pipeline = HotPathPipeline(
         cfg,
         grounder=_ScriptedGrounder(script),
@@ -208,7 +209,7 @@ def test_hot_path_cmc_and_adaptive_stride_on_panning_scene(tmp_path: Path) -> No
         enable_reid_recovery=False,
         motion_gate=MotionGateConfig(enabled=False),
     )
-    index = SemanticVideoIndex(tmp_path / "pan.db", embedding_dim=768, gallery_backend="numpy")
+    index = SemanticVideoIndex(tmp_path / "pan.db", embedding_dim=768, gallery_backend="python")
     pipeline = HotPathPipeline(
         cfg,
         grounder=_ScriptedGrounder(script),
@@ -347,7 +348,7 @@ def test_hot_path_reid_recovers_canonical_id_and_resets_cleanly(tmp_path: Path) 
         ),
         motion_gate=MotionGateConfig(enabled=False),
     )
-    index = SemanticVideoIndex(tmp_path / "reid.db", embedding_dim=768, gallery_backend="numpy")
+    index = SemanticVideoIndex(tmp_path / "reid.db", embedding_dim=768, gallery_backend="python")
     pipeline = HotPathPipeline(
         cfg,
         grounder=_ScriptedGrounder(script),
@@ -439,7 +440,7 @@ def test_hot_path_coasting_track_not_stolen_and_retains_alias(tmp_path: Path) ->
         ),
         motion_gate=MotionGateConfig(enabled=False),
     )
-    index = SemanticVideoIndex(tmp_path / "coast.db", embedding_dim=768, gallery_backend="numpy")
+    index = SemanticVideoIndex(tmp_path / "coast.db", embedding_dim=768, gallery_backend="python")
     pipeline = HotPathPipeline(
         cfg,
         grounder=_ScriptedGrounder(script),
@@ -517,3 +518,445 @@ def test_tracking_validators_reject_bool_and_non_finite() -> None:
         AppearanceReIdLinker(max_gap_frames=True)
     with pytest.raises(ValueError, match="max_center_dist_ratio"):
         AppearanceReIdLinker(max_center_dist_ratio=float("inf"))
+    with pytest.raises(ValueError, match="ambiguity_margin"):
+        AppearanceReIdLinker(ambiguity_margin=True)
+
+
+def test_filter_and_nms_nested_same_class_and_cross_class_scale_guard() -> None:
+    dets = [
+        # Full bus + nested half-bus duplicate (IoU=0.44, IoMin=1.0, area ratio=0.44).
+        OpenVocabDetection(
+            xyxy=(100.0, 100.0, 300.0, 260.0), conf=0.88, label="bus", prompt_index=0
+        ),
+        OpenVocabDetection(
+            xyxy=(110.0, 110.0, 230.0, 225.0), conf=0.60, label="bus", prompt_index=0
+        ),
+        # Co-located rider inside motorbike (IoMin=1.0>=0.75, area_ratio=2.11>1.8 -> kept),
+        # plus equal-scale synonym 'car' (IoMin=0.96>=0.75, area_ratio=1.04<=1.8 -> dropped).
+        OpenVocabDetection(
+            xyxy=(400.0, 120.0, 580.0, 360.0), conf=0.85, label="motorbike", prompt_index=1
+        ),
+        OpenVocabDetection(
+            xyxy=(430.0, 125.0, 535.0, 320.0), conf=0.80, label="person", prompt_index=2
+        ),
+        OpenVocabDetection(
+            xyxy=(402.0, 122.0, 578.0, 352.0), conf=0.78, label="car", prompt_index=3
+        ),
+    ]
+    kept = filter_and_nms_detections(dets, (640, 480))
+    assert [(d.label, round(d.conf, 2)) for d in kept] == [
+        ("bus", 0.88),
+        ("motorbike", 0.85),
+        ("person", 0.80),
+    ]
+
+
+def test_open_vocab_preset_and_batch_upsert_rollback(tmp_path: Path) -> None:
+    preset = open_vocab_tracker_preset()
+    assert preset.stage_order_mode == "p2_per_class_deferred"
+    assert preset.enable_oru is False
+
+    index = SemanticVideoIndex(tmp_path / "batch.db", embedding_dim=4, gallery_backend="python")
+    try:
+        good_emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        zero_emb = np.zeros(4, dtype=np.float32)
+        with pytest.raises(AppError, match="non-zero"):
+            index.upsert_observations_batch(
+                [
+                    ObservationBatchItem(
+                        track_id=1,
+                        cam_id="cam0",
+                        class_label="car",
+                        frame_idx=0,
+                        ts_ms=0,
+                        bbox_xyxy=(10.0, 10.0, 50.0, 50.0),
+                        conf=0.9,
+                        embedding=good_emb,
+                    ),
+                    ObservationBatchItem(
+                        track_id=2,
+                        cam_id="cam0",
+                        class_label="car",
+                        frame_idx=0,
+                        ts_ms=0,
+                        bbox_xyxy=(60.0, 10.0, 100.0, 50.0),
+                        conf=0.9,
+                        embedding=zero_emb,
+                    ),
+                ]
+            )
+        assert index.track_count() == 0
+        assert len(index) == 0
+
+        # Mid-transaction DB error after SQL write rolls back SQLite and keeps gallery empty.
+        orig_execute = index._db.execute
+        calls = {"n": 0}
+
+        def _fail_on_fourth(sql: str, params: tuple[object, ...] = ()) -> object:
+            calls["n"] += 1
+            if calls["n"] == 4:
+                raise RuntimeError("simulated mid-batch disk error")
+            return orig_execute(sql, params)
+
+        index._db.execute = _fail_on_fourth  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="simulated"):
+                index.upsert_observations_batch(
+                    [
+                        ObservationBatchItem(
+                            track_id=1,
+                            cam_id="cam0",
+                            class_label="car",
+                            frame_idx=0,
+                            ts_ms=0,
+                            bbox_xyxy=(10.0, 10.0, 50.0, 50.0),
+                            conf=0.9,
+                            embedding=good_emb,
+                        ),
+                        ObservationBatchItem(
+                            track_id=2,
+                            cam_id="cam0",
+                            class_label="car",
+                            frame_idx=0,
+                            ts_ms=0,
+                            bbox_xyxy=(60.0, 10.0, 100.0, 50.0),
+                            conf=0.9,
+                            embedding=good_emb,
+                        ),
+                    ]
+                )
+        finally:
+            index._db.execute = orig_execute  # type: ignore[method-assign]
+        assert index.track_count() == 0
+        assert len(index) == 0
+
+        uids = index.upsert_observations_batch(
+            [
+                ObservationBatchItem(
+                    track_id=1,
+                    cam_id="cam0",
+                    class_label="car",
+                    frame_idx=0,
+                    ts_ms=0,
+                    bbox_xyxy=(10.0, 10.0, 50.0, 50.0),
+                    conf=0.9,
+                    embedding=good_emb,
+                ),
+                ObservationBatchItem(
+                    track_id=2,
+                    cam_id="cam0",
+                    class_label="bus",
+                    frame_idx=0,
+                    ts_ms=0,
+                    bbox_xyxy=(60.0, 10.0, 100.0, 50.0),
+                    conf=0.85,
+                    embedding=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+                ),
+            ]
+        )
+        assert len(uids) == 2
+        assert index.track_count() == 2
+        assert len(index) == 2
+    finally:
+        index.close()
+
+
+def test_hot_path_reindex_cooldown_skips_redundant_encode(tmp_path: Path) -> None:
+    proto = np.zeros(768, dtype=np.float32)
+    proto[4] = 1.0
+
+    class _CountingEncoder(_ScriptedEncoder):
+        def __init__(self, key_to_vec: dict[int, np.ndarray]) -> None:
+            super().__init__(key_to_vec)
+            self.encode_calls = 0
+
+        def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
+            self.encode_calls += 1
+            return super().encode_crops(crops_bgr)
+
+    script = {
+        idx: [
+            OpenVocabDetection(
+                xyxy=(100.0, 100.0, 200.0, 200.0), conf=0.82, label="car", prompt_index=0
+            )
+        ]
+        for idx in range(7)
+    }
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-cd",
+        keyframe_interval=1,
+        reindex_cooldown_frames=5,
+        enable_cmc=False,
+        adaptive_keyframe_stride=False,
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    enc = _CountingEncoder({1: proto})
+    index = SemanticVideoIndex(tmp_path / "cd.db", embedding_dim=768, gallery_backend="python")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ScriptedGrounder(script),
+        encoder=enc,
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    try:
+        for idx in range(7):
+            f = np.full((320, 480, 3), 50, dtype=np.uint8)
+            f[0, 0, 0] = idx
+            res = pipeline.process_frame(
+                VideoFrame(frame_idx=idx, ts_ms=idx * 50, frame_bgr=f, cam_id="cam-cd"), ["car"]
+            )
+            assert [t.track_id for t in res.tracks] == [1]
+
+        # Encoded on frame 0 and 5 only; frames 1-4 and 6 skipped without losing Re-ID state.
+        assert enc.encode_calls == 2
+        assert index.track_count() == 1
+        assert pipeline._reid is not None
+        assert 1 in pipeline._reid._active
+        assert 1 not in pipeline._reid._lost
+    finally:
+        index.close()
+
+
+def test_reid_hungarian_class_gate_ambiguity_and_warp() -> None:
+    linker = AppearanceReIdLinker(
+        cos_threshold=0.78,
+        max_gap_frames=10,
+        max_center_dist_ratio=0.40,
+        ambiguity_margin=0.05,
+    )
+    e1 = np.zeros(768, dtype=np.float32)
+    e1[0] = 1.0
+    e_near = np.zeros(768, dtype=np.float32)
+    e_near[0] = 0.80
+    e_near[1] = 0.60
+
+    # Frame 0: track 1 (class 0) at (50, 50, 130, 150).
+    linker.resolve_and_update(
+        [_make_track(1, (50.0, 50.0, 130.0, 150.0), class_id=0)],
+        np.stack([e1]),
+        frame_idx=0,
+        frame_wh=(640, 480),
+    )
+    linker.resolve_and_update(
+        [], np.empty((0, 768), dtype=np.float32), frame_idx=1, frame_wh=(640, 480)
+    )
+
+    # Class mismatch (class_id=1) requires cos >= 0.86; 0.80 is rejected.
+    out_diff_cls = linker.resolve_and_update(
+        [_make_track(2, (55.0, 50.0, 135.0, 150.0), class_id=1)],
+        np.stack([e_near]),
+        frame_idx=2,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out_diff_cls] == [2]
+
+    # Warp lost boxes by +80px right and verify ambiguity rejection when two lost tracks tie.
+    linker.reset()
+    e_a = np.zeros(768, dtype=np.float32)
+    e_a[5] = 1.0
+    e_b = np.zeros(768, dtype=np.float32)
+    e_b[5] = 0.99
+    e_b[6] = float(np.sqrt(1.0 - 0.99**2))
+    linker.resolve_and_update(
+        [
+            _make_track(10, (40.0, 50.0, 120.0, 150.0)),
+            _make_track(11, (60.0, 50.0, 140.0, 150.0)),
+        ],
+        np.stack([e_a, e_b]),
+        frame_idx=0,
+        frame_wh=(640, 480),
+    )
+    linker.resolve_and_update(
+        [], np.empty((0, 768), dtype=np.float32), frame_idx=1, frame_wh=(640, 480)
+    )
+    warp = np.array([[1.0, 0.0, 80.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    linker.warp_lost_boxes(warp)
+    assert linker._lost[10].last_xyxy[0] == pytest.approx(120.0)
+
+    # Ambiguity margin rejects match because e_a vs e_b only differ by ~0.01 < 0.05.
+    out_amb = linker.resolve_and_update(
+        [_make_track(12, (125.0, 50.0, 205.0, 150.0))],
+        np.stack([e_a]),
+        frame_idx=2,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out_amb] == [12]
+
+
+def test_adaptive_stride_ignores_pending_tracks_on_static_scene(tmp_path: Path) -> None:
+    script = {
+        idx: [
+            OpenVocabDetection(
+                xyxy=(80.0, 80.0, 180.0, 180.0), conf=0.35, label="car", prompt_index=0
+            )
+        ]
+        for idx in range(7)
+    }
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-static",
+        keyframe_interval=5,
+        adaptive_keyframe_stride=True,
+        adaptive_min_stride=2,
+        enable_cmc=False,
+        enable_reid_recovery=False,
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    index = SemanticVideoIndex(tmp_path / "stat.db", embedding_dim=768, gallery_backend="python")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ScriptedGrounder(script),
+        encoder=SyntheticEmbeddingEncoder(dim=768),
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    try:
+        grounded_frames = []
+        for idx in range(7):
+            f = np.full((320, 480, 3), 50, dtype=np.uint8)
+            f[0, 0, 0] = idx
+            res = pipeline.process_frame(
+                VideoFrame(frame_idx=idx, ts_ms=idx * 50, frame_bgr=f, cam_id="cam-static"),
+                ["car"],
+            )
+            if res.ran_grounder:
+                grounded_frames.append(idx)
+        assert grounded_frames == [0, 5]
+    finally:
+        index.close()
+
+
+def test_wave1_remaining_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from ov_analytics.adapters.owlv2 import Owlv2Adapter
+    from ov_analytics.runtime.siglip2_edge import Siglip2EdgeVisionEncoder
+
+    # 1. Column ambiguity guard: 2 nearly identical unknowns competing for 1 lost track.
+    linker = AppearanceReIdLinker(
+        cos_threshold=0.78,
+        max_gap_frames=10,
+        ambiguity_margin=0.05,
+    )
+    e1 = np.zeros(768, dtype=np.float32)
+    e1[0] = 1.0
+    e_twin = np.zeros(768, dtype=np.float32)
+    e_twin[0] = 0.99
+    e_twin[1] = float(np.sqrt(1.0 - 0.99**2))
+    linker.resolve_and_update(
+        [_make_track(1, (80.0, 80.0, 160.0, 160.0))],
+        np.stack([e1]),
+        frame_idx=0,
+        frame_wh=(640, 480),
+    )
+    linker.resolve_and_update(
+        [], np.empty((0, 768), dtype=np.float32), frame_idx=1, frame_wh=(640, 480)
+    )
+    out_col_amb = linker.resolve_and_update(
+        [
+            _make_track(2, (82.0, 80.0, 162.0, 160.0)),
+            _make_track(3, (85.0, 80.0, 165.0, 160.0)),
+        ],
+        np.stack([e1, e_twin]),
+        frame_idx=2,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out_col_amb] == [2, 3]
+
+    # 2. Siglip2EdgeVisionEncoder delegates calibration to text_encoder.
+    text_stub = SimpleNamespace(logit_scale=112.5, logit_bias=-13.2)
+    edge_enc = Siglip2EdgeVisionEncoder(
+        tmp_path / "dummy.engine",
+        backend="trt_fp16",
+        text_encoder=text_stub,  # type: ignore[arg-type]
+    )
+    assert edge_enc.logit_scale == pytest.approx(112.5)
+    assert edge_enc.logit_bias == pytest.approx(-13.2)
+
+    # 3. HotPathPipeline clamps ground_threshold <= conf_low and skips CMC on static_skip.
+    seen_thresholds: list[float] = []
+
+    class _ThresholdSpyGrounder:
+        def ground(
+            self,
+            frame_bgr: np.ndarray,
+            prompts: Sequence[str],
+            *,
+            score_threshold: float = 0.25,
+        ) -> list[OpenVocabDetection]:
+            _ = frame_bgr, prompts
+            seen_thresholds.append(float(score_threshold))
+            return []
+
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-spy",
+        keyframe_interval=2,
+        motion_gate=MotionGateConfig(enabled=True, hold_frames=0, max_skip_frames=20),
+    )
+    index = SemanticVideoIndex(tmp_path / "spy.db", embedding_dim=768, gallery_backend="python")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ThresholdSpyGrounder(),
+        encoder=SyntheticEmbeddingEncoder(dim=768),
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    cmc_calls = {"n": 0}
+    assert pipeline._cmc is not None
+    orig_est = pipeline._cmc.estimate
+
+    def _spy_est(*args: object, **kwargs: object) -> np.ndarray:
+        cmc_calls["n"] += 1
+        return orig_est(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pipeline._cmc, "estimate", _spy_est)
+    try:
+        static_frame = np.full((240, 320, 3), 80, dtype=np.uint8)
+        for idx in range(4):
+            res = pipeline.process_frame(
+                VideoFrame(frame_idx=idx, ts_ms=idx * 50, frame_bgr=static_frame, cam_id="cam-spy"),
+                ["car"],
+                score_threshold=0.35,
+            )
+            if idx == 0:
+                assert seen_thresholds[-1] == pytest.approx(0.18)
+            else:
+                assert res.gate_reason == "static_skip"
+        assert cmc_calls["n"] == 1
+    finally:
+        index.close()
+
+    # 4. Owlv2Adapter._get_cached_text_features reuses cached prompt embeddings.
+    adapter = Owlv2Adapter(device="cpu")
+    txt_calls = {"n": 0}
+
+    class _DummyTensor:
+        def __init__(self, shape: tuple[int, ...], vals: np.ndarray | None = None) -> None:
+            self.shape = shape
+            self._vals = vals if vals is not None else np.ones(shape, dtype=np.float32)
+
+        def to(self, *_args: object, **_kwargs: object) -> _DummyTensor:
+            return self
+
+        def reshape(self, *shape: int) -> _DummyTensor:
+            return _DummyTensor(shape, self._vals.reshape(shape))
+
+        def __getitem__(self, idx: object) -> np.ndarray:
+            return self._vals[idx]
+
+    class _StubOwlv2Inner:
+        def get_text_features(self, **_kwargs: object) -> _DummyTensor:
+            txt_calls["n"] += 1
+            return _DummyTensor((2, 4))
+
+    adapter._model = SimpleNamespace(owlv2=_StubOwlv2Inner())
+    adapter._processor = lambda **_kwargs: {
+        "input_ids": _DummyTensor((2, 3), np.ones((2, 3), dtype=np.int64))
+    }
+    q1, _ = adapter._get_cached_text_features(["car", "bus"])
+    q2, _ = adapter._get_cached_text_features(["car", "bus"])
+    assert txt_calls["n"] == 1
+    assert q1 is q2

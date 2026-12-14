@@ -35,7 +35,7 @@ def preprocess_siglip2_crops(
     if target_h <= 0 or target_w <= 0:
         raise ValueError(f"size_hw must be positive, got {size_hw!r}")
 
-    batch = np.empty((len(crops_bgr), 3, target_h, target_w), dtype=np.float32)
+    buf = np.empty((len(crops_bgr), target_h, target_w, 3), dtype=np.uint8)
     for idx, crop in enumerate(crops_bgr):
         if (
             not isinstance(crop, np.ndarray)
@@ -56,15 +56,16 @@ def preprocess_siglip2_crops(
         src_h, src_w = int(crop.shape[0]), int(crop.shape[1])
         # INTER_AREA matches PIL anti-aliased downsampling; INTER_LINEAR for upsampling.
         interp = cv2.INTER_AREA if (src_h > target_h or src_w > target_w) else cv2.INTER_LINEAR
-        resized = (
-            crop
-            if (src_h == target_h and src_w == target_w)
-            else cv2.resize(crop, (target_w, target_h), interpolation=interp)
-        )
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-        normalized = rgb.astype(np.float32) / 127.5 - 1.0
-        batch[idx] = np.transpose(normalized, (2, 0, 1))
-    return np.ascontiguousarray(batch, dtype=np.float32)
+        if src_h == target_h and src_w == target_w:
+            buf[idx] = crop
+        else:
+            cv2.resize(crop, (target_w, target_h), dst=buf[idx], interpolation=interp)
+
+    # Single vectorized BGR->RGB swap, [-1, 1] normalization, and NHWC->NCHW transpose.
+    norm = buf[..., ::-1].astype(np.float32)
+    norm *= np.float32(1.0 / 127.5)
+    norm -= np.float32(1.0)
+    return np.ascontiguousarray(norm.transpose(0, 3, 1, 2), dtype=np.float32)
 
 
 class Siglip2EdgeVisionEncoder:
@@ -124,10 +125,14 @@ class Siglip2EdgeVisionEncoder:
 
     @property
     def logit_scale(self) -> float:
+        if self._text_encoder is not None and hasattr(self._text_encoder, "logit_scale"):
+            return float(self._text_encoder.logit_scale)
         return self._logit_scale
 
     @property
     def logit_bias(self) -> float:
+        if self._text_encoder is not None and hasattr(self._text_encoder, "logit_bias"):
+            return float(self._text_encoder.logit_bias)
         return self._logit_bias
 
     @property

@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 from cv_edge_sdk.tracking.types import TrackOutput
+from scipy.optimize import linear_sum_assignment
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -25,6 +26,32 @@ def _box_center_and_area(xyxy: tuple[float, float, float, float]) -> tuple[float
     return float(x1) + 0.5 * w, float(y1) + 0.5 * h, max(1.0, w * h)
 
 
+def _warp_xyxy(
+    xyxy: tuple[float, float, float, float],
+    affine_warp: np.ndarray,
+) -> tuple[float, float, float, float]:
+    x1, y1, x2, y2 = (float(v) for v in xyxy)
+    corners = np.array(
+        [
+            [x1, y1, 1.0],
+            [x2, y1, 1.0],
+            [x2, y2, 1.0],
+            [x1, y2, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    warped = corners @ affine_warp.T
+    nx1 = float(np.min(warped[:, 0]))
+    ny1 = float(np.min(warped[:, 1]))
+    nx2 = float(np.max(warped[:, 0]))
+    ny2 = float(np.max(warped[:, 1]))
+    if nx2 <= nx1:
+        nx2 = nx1 + 1.0
+    if ny2 <= ny1:
+        ny2 = ny1 + 1.0
+    return (nx1, ny1, nx2, ny2)
+
+
 @dataclass(slots=True)
 class TrackAppearanceEntry:
     """EMA appearance prototype and last spatiotemporal state for a canonical track ID."""
@@ -37,7 +64,7 @@ class TrackAppearanceEntry:
 
 
 class AppearanceReIdLinker:
-    """BoT-SORT-style visual Re-ID linker recovering canonical track IDs after short losses."""
+    """Hungarian visual Re-ID linker recovering canonical track IDs with CMC & class guards."""
 
     def __init__(
         self,
@@ -47,6 +74,8 @@ class AppearanceReIdLinker:
         max_center_dist_ratio: float = 0.40,
         ema_alpha: float = 0.30,
         max_area_ratio: float = 3.0,
+        max_lost_entries: int = 256,
+        ambiguity_margin: float = 0.04,
     ) -> None:
         if (
             isinstance(cos_threshold, bool)
@@ -84,12 +113,27 @@ class AppearanceReIdLinker:
             or max_area_ratio < 1.0
         ):
             raise ValueError(f"max_area_ratio must be finite >= 1.0, got {max_area_ratio!r}")
+        if (
+            isinstance(max_lost_entries, bool)
+            or not isinstance(max_lost_entries, int)
+            or max_lost_entries < 1
+        ):
+            raise ValueError(f"max_lost_entries must be strict int >= 1, got {max_lost_entries!r}")
+        if (
+            isinstance(ambiguity_margin, bool)
+            or not isinstance(ambiguity_margin, (int, float))
+            or not math.isfinite(ambiguity_margin)
+            or not (0.0 <= ambiguity_margin <= 1.0)
+        ):
+            raise ValueError(f"ambiguity_margin must be finite in [0, 1], got {ambiguity_margin!r}")
 
-        self.cos_threshold = cos_threshold
-        self.max_gap_frames = max_gap_frames
-        self.max_center_dist_ratio = max_center_dist_ratio
-        self.ema_alpha = ema_alpha
-        self.max_area_ratio = max_area_ratio
+        self.cos_threshold = float(cos_threshold)
+        self.max_gap_frames = int(max_gap_frames)
+        self.max_center_dist_ratio = float(max_center_dist_ratio)
+        self.ema_alpha = float(ema_alpha)
+        self.max_area_ratio = float(max_area_ratio)
+        self.max_lost_entries = int(max_lost_entries)
+        self.ambiguity_margin = float(ambiguity_margin)
 
         self._raw_to_canonical: dict[int, int] = {}
         self._active: dict[int, TrackAppearanceEntry] = {}
@@ -103,6 +147,10 @@ class AppearanceReIdLinker:
         self._lost.clear()
         self._max_seen_id = 0
 
+    def has_mapping(self, raw_track_id: int) -> bool:
+        """Return True if raw_track_id already maps to a canonical ID."""
+        return int(raw_track_id) in self._raw_to_canonical
+
     def canonical_id_for(self, raw_track_id: int) -> int:
         """Return canonical track_id for a raw tracker track_id (identity if unmapped)."""
         return self._raw_to_canonical.get(int(raw_track_id), int(raw_track_id))
@@ -115,6 +163,16 @@ class AppearanceReIdLinker:
             remapped.append(replace(trk, track_id=cid) if cid != trk.track_id else trk)
         return remapped
 
+    def warp_lost_boxes(self, affine_warp: np.ndarray | None) -> None:
+        """Transform stored lost-track bounding boxes by per-frame camera motion affine matrix."""
+        if affine_warp is None or not self._lost:
+            return
+        warp_arr = np.asarray(affine_warp, dtype=np.float64)
+        if warp_arr.shape != (2, 3) or not np.isfinite(warp_arr).all():
+            return
+        for entry in self._lost.values():
+            entry.last_xyxy = _warp_xyxy(entry.last_xyxy, warp_arr)
+
     def resolve_and_update(
         self,
         tracks: Sequence[TrackOutput],
@@ -123,6 +181,7 @@ class AppearanceReIdLinker:
         frame_idx: int,
         frame_wh: tuple[int, int],
         live_raw_ids: Sequence[int] = (),
+        unencoded_active_tracks: Sequence[TrackOutput] = (),
     ) -> list[TrackOutput]:
         """Link newly spawned tracks to recently lost visual prototypes and update EMAs."""
         if len(tracks) > 0:
@@ -135,14 +194,33 @@ class AppearanceReIdLinker:
             emb_arr = np.empty((0, 0), dtype=np.float32)
 
         diag = max(1.0, math.hypot(float(frame_wh[0]), float(frame_wh[1])))
-        max_dist_px = self.max_center_dist_ratio * diag
-
         live_cids: set[int] = {self.canonical_id_for(int(rid)) for rid in live_raw_ids}
         seen_cids: set[int] = set()
         unknown_indices: list[int] = []
         norm_embs: list[np.ndarray] = []
 
         new_active: dict[int, TrackAppearanceEntry] = {}
+
+        # Refresh known tracks whose encoding was skipped via cooldown so they stay active.
+        for trk in unencoded_active_tracks:
+            raw_id = int(trk.track_id)
+            self._max_seen_id = max(self._max_seen_id, raw_id)
+            mapped = self._raw_to_canonical.get(raw_id)
+            if mapped is None or mapped in seen_cids:
+                continue
+            prev = self._active.get(mapped)
+            if prev is None:
+                prev = self._lost.pop(mapped, None)
+            if prev is None:
+                continue
+            new_active[mapped] = TrackAppearanceEntry(
+                canonical_id=mapped,
+                ema_embedding=prev.ema_embedding,
+                last_xyxy=trk.xyxy,
+                last_frame_idx=frame_idx,
+                class_id=trk.class_id,
+            )
+            seen_cids.add(mapped)
 
         for idx, trk in enumerate(tracks):
             norm_emb = _l2_normalize(emb_arr[idx])
@@ -175,7 +253,7 @@ class AppearanceReIdLinker:
             )
             seen_cids.add(mapped)
 
-        # Move unseen active tracks to lost pool and evict expired lost tracks.
+        # Move unseen active tracks to lost pool and evict expired lost entries (keep coasting).
         for cid, entry in list(self._active.items()):
             if cid not in new_active:
                 self._lost[cid] = entry
@@ -186,39 +264,78 @@ class AppearanceReIdLinker:
             ):
                 self._lost.pop(cid, None)
 
-        # Build valid candidate recovery pairs between new tracks and eligible lost entries.
-        candidates: list[tuple[float, int, int]] = []
-        for idx in unknown_indices:
-            trk = tracks[idx]
-            emb = norm_embs[idx]
-            if float(np.linalg.norm(emb)) <= 0.0:
-                continue
-            cx, cy, area = _box_center_and_area(trk.xyxy)
-            for lost_cid, lost_entry in self._lost.items():
-                if lost_cid in live_cids or lost_cid in seen_cids:
-                    continue
-                if (frame_idx - lost_entry.last_frame_idx) > self.max_gap_frames:
-                    continue
-                if float(np.linalg.norm(lost_entry.ema_embedding)) <= 0.0:
-                    continue
-                lx, ly, larea = _box_center_and_area(lost_entry.last_xyxy)
-                if math.hypot(cx - lx, cy - ly) > max_dist_px:
-                    continue
-                area_ratio = max(area, larea) / max(1.0, min(area, larea))
-                if area_ratio > self.max_area_ratio:
-                    continue
-                cos_sim = float(np.dot(emb, lost_entry.ema_embedding))
-                if cos_sim >= self.cos_threshold:
-                    candidates.append((cos_sim, idx, lost_cid))
+        eligible_lost = [
+            (lost_cid, lost_entry)
+            for lost_cid, lost_entry in self._lost.items()
+            if (
+                lost_cid not in live_cids
+                and lost_cid not in seen_cids
+                and (frame_idx - lost_entry.last_frame_idx) <= self.max_gap_frames
+                and float(np.linalg.norm(lost_entry.ema_embedding)) > 0.0
+            )
+        ]
 
-        candidates.sort(key=lambda item: -item[0])
         matched_unknown: dict[int, int] = {}
-        used_lost: set[int] = set()
-        for _sim, idx, lost_cid in candidates:
-            if idx in matched_unknown or lost_cid in used_lost:
-                continue
-            matched_unknown[idx] = lost_cid
-            used_lost.add(lost_cid)
+        if unknown_indices and eligible_lost:
+            num_u = len(unknown_indices)
+            num_l = len(eligible_lost)
+            cost_mat = np.full((num_u, num_l), 1e6, dtype=np.float64)
+            sim_mat = np.full((num_u, num_l), -1.0, dtype=np.float64)
+            valid_mat = np.zeros((num_u, num_l), dtype=bool)
+
+            for u_pos, idx in enumerate(unknown_indices):
+                trk = tracks[idx]
+                emb = norm_embs[idx]
+                if float(np.linalg.norm(emb)) <= 0.0:
+                    continue
+                cx, cy, area = _box_center_and_area(trk.xyxy)
+                for l_pos, (_lost_cid, lost_entry) in enumerate(eligible_lost):
+                    gap = max(1, frame_idx - lost_entry.last_frame_idx)
+                    max_dist_px = min(
+                        self.max_center_dist_ratio * diag,
+                        (0.10 + 0.05 * gap) * diag,
+                    )
+                    lx, ly, larea = _box_center_and_area(lost_entry.last_xyxy)
+                    if math.hypot(cx - lx, cy - ly) > max_dist_px:
+                        continue
+                    area_ratio = max(area, larea) / max(1.0, min(area, larea))
+                    if area_ratio > self.max_area_ratio:
+                        continue
+                    cos_sim = float(np.dot(emb, lost_entry.ema_embedding))
+                    req_cos = (
+                        self.cos_threshold
+                        if trk.class_id == lost_entry.class_id
+                        else min(0.95, self.cos_threshold + 0.08)
+                    )
+                    if cos_sim >= req_cos:
+                        sim_mat[u_pos, l_pos] = cos_sim
+                        cost_mat[u_pos, l_pos] = -cos_sim
+                        valid_mat[u_pos, l_pos] = True
+
+            if bool(np.any(valid_mat)):
+                row_ind, col_ind = linear_sum_assignment(cost_mat)
+                for u_pos, l_pos in zip(row_ind, col_ind, strict=True):
+                    if not valid_mat[u_pos, l_pos]:
+                        continue
+                    assigned_sim = float(sim_mat[u_pos, l_pos])
+                    if self.ambiguity_margin > 0.0:
+                        row_comp = [
+                            float(sim_mat[u_pos, k])
+                            for k in range(num_l)
+                            if k != l_pos and valid_mat[u_pos, k]
+                        ]
+                        col_comp = [
+                            float(sim_mat[r, l_pos])
+                            for r in range(num_u)
+                            if r != u_pos and valid_mat[r, l_pos]
+                        ]
+                        competitors = row_comp + col_comp
+                        if (
+                            competitors
+                            and (assigned_sim - max(competitors)) < self.ambiguity_margin
+                        ):
+                            continue
+                    matched_unknown[unknown_indices[u_pos]] = eligible_lost[l_pos][0]
 
         for idx in unknown_indices:
             trk = tracks[idx]
@@ -249,6 +366,19 @@ class AppearanceReIdLinker:
                 last_frame_idx=frame_idx,
                 class_id=trk.class_id,
             )
+
+        if len(self._lost) > self.max_lost_entries:
+            evictable = sorted(
+                (
+                    (entry.last_frame_idx, cid)
+                    for cid, entry in self._lost.items()
+                    if cid not in live_cids
+                ),
+                key=lambda item: item[0],
+            )
+            excess = len(self._lost) - self.max_lost_entries
+            for _ts, cid in evictable[:excess]:
+                self._lost.pop(cid, None)
 
         self._active = new_active
         kept_cids = set(self._active.keys()) | set(self._lost.keys()) | live_cids

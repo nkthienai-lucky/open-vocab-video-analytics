@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import threading
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -78,6 +80,20 @@ CREATE TABLE IF NOT EXISTS vlm_verifications (
     created_ts_ms INTEGER NOT NULL
 );
 """
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationBatchItem:
+    """Validated observation payload for single-transaction batch indexing."""
+
+    track_id: int
+    cam_id: str
+    class_label: str
+    frame_idx: int
+    ts_ms: int
+    bbox_xyxy: tuple[float, float, float, float]
+    conf: float
+    embedding: np.ndarray
 
 
 class SemanticVideoIndex:
@@ -228,6 +244,12 @@ class SemanticVideoIndex:
                 "Embedding contains NaN or Inf values",
                 details={"expected_dim": self._dim},
             )
+        if float(np.linalg.norm(arr.astype(np.float64))) < 1e-12:
+            raise ov_error(
+                "CV_QUERY_002",
+                "Embedding norm must be non-zero",
+                details={"expected_dim": self._dim},
+            )
         return arr
 
     def upsert_observation(
@@ -243,20 +265,44 @@ class SemanticVideoIndex:
         embedding: np.ndarray,
     ) -> str:
         """Index a tracked observation into VectorGallery and SQLite WAL atomically."""
-        emb_arr = self._validate_embedding_shape(embedding)
-        track_uid = f"{cam_id}:{track_id}"
-        obs_uid = f"{cam_id}:{track_id}:{frame_idx}"
-        x1, y1, x2, y2 = bbox_xyxy
+        return self.upsert_observations_batch(
+            [
+                ObservationBatchItem(
+                    track_id=track_id,
+                    cam_id=cam_id,
+                    class_label=class_label,
+                    frame_idx=frame_idx,
+                    ts_ms=ts_ms,
+                    bbox_xyxy=bbox_xyxy,
+                    conf=conf,
+                    embedding=embedding,
+                )
+            ]
+        )[0]
 
-        # Lock order invariant: always acquire self._lock before self._db.transaction().
+    def upsert_observations_batch(self, items: Sequence[ObservationBatchItem]) -> list[str]:
+        """Atomically index multiple track observations in a single SQLite WAL transaction."""
+        if not items:
+            return []
+
+        validated: list[tuple[str, str, ObservationBatchItem, np.ndarray]] = []
+        for item in items:
+            emb_arr = self._validate_embedding_shape(item.embedding)
+            track_uid = f"{item.cam_id}:{item.track_id}"
+            obs_uid = f"{item.cam_id}:{item.track_id}:{item.frame_idx}"
+            validated.append((track_uid, obs_uid, item, emb_arr))
+
+        obs_uids: list[str] = []
         with self._lock, self._db.transaction():
-            exists = self._db.fetchone(
-                "SELECT 1 FROM observations WHERE uid = ?",
-                (obs_uid,),
-            )
-            inc_obs = 0 if exists is not None else 1
-            self._db.execute(
-                """
+            for track_uid, obs_uid, item, _emb_arr in validated:
+                exists = self._db.fetchone(
+                    "SELECT 1 FROM observations WHERE uid = ?",
+                    (obs_uid,),
+                )
+                inc_obs = 0 if exists is not None else 1
+                x1, y1, x2, y2 = item.bbox_xyxy
+                self._db.execute(
+                    """
                     INSERT INTO tracks (
                         track_uid, track_id, cam_id, class_label,
                         first_ts_ms, last_ts_ms, observation_count
@@ -267,46 +313,47 @@ class SemanticVideoIndex:
                         last_ts_ms = MAX(tracks.last_ts_ms, excluded.last_ts_ms),
                         observation_count = tracks.observation_count + ?
                     """,
-                (
-                    track_uid,
-                    int(track_id),
-                    cam_id,
-                    class_label,
-                    int(ts_ms),
-                    int(ts_ms),
-                    inc_obs,
-                ),
-            )
-            self._db.execute(
-                """
+                    (
+                        track_uid,
+                        int(item.track_id),
+                        item.cam_id,
+                        item.class_label,
+                        int(item.ts_ms),
+                        int(item.ts_ms),
+                        inc_obs,
+                    ),
+                )
+                self._db.execute(
+                    """
                     INSERT OR REPLACE INTO observations (
                         uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                (
-                    obs_uid,
-                    track_uid,
-                    int(frame_idx),
-                    int(ts_ms),
-                    float(x1),
-                    float(y1),
-                    float(x2),
-                    float(y2),
-                    float(conf),
-                ),
-            )
-            # Upsert gallery before exiting transaction so validation failure rolls back SQLite.
-            self._gallery.upsert(
-                uid=obs_uid,
-                global_id=str(track_id),
-                camera_id=cam_id,
-                class_label=class_label,
-                t_start_ms=int(ts_ms),
-                t_end_ms=int(ts_ms),
-                emb=emb_arr,
-                part_vis=(1.0, 1.0),
-            )
-        return obs_uid
+                    (
+                        obs_uid,
+                        track_uid,
+                        int(item.frame_idx),
+                        int(item.ts_ms),
+                        float(x1),
+                        float(y1),
+                        float(x2),
+                        float(y2),
+                        float(item.conf),
+                    ),
+                )
+            for _track_uid, obs_uid, item, emb_arr in validated:
+                self._gallery.upsert(
+                    uid=obs_uid,
+                    global_id=str(item.track_id),
+                    camera_id=item.cam_id,
+                    class_label=item.class_label,
+                    t_start_ms=int(item.ts_ms),
+                    t_end_ms=int(item.ts_ms),
+                    emb=emb_arr,
+                    part_vis=(1.0, 1.0),
+                )
+                obs_uids.append(obs_uid)
+        return obs_uids
 
     def query(
         self,

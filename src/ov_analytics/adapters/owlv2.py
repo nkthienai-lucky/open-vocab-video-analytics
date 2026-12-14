@@ -5,6 +5,8 @@ from __future__ import annotations
 import gc
 import inspect
 import math
+import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any
@@ -69,6 +71,9 @@ def _validate_nms_params(
     min_box_area_px: float,
     max_box_area_ratio: float,
     max_detections: int,
+    same_class_nested_iomin: float = 0.85,
+    same_class_nested_area_ratio: float = 0.65,
+    cross_class_area_ratio_max: float = 1.8,
 ) -> None:
     if (
         isinstance(iou_nms, bool)
@@ -108,25 +113,141 @@ def _validate_nms_params(
         or max_detections < 1
     ):
         raise ValueError(f"max_detections must be strict int >= 1, got {max_detections!r}")
+    if (
+        isinstance(same_class_nested_iomin, bool)
+        or not isinstance(same_class_nested_iomin, (int, float))
+        or not math.isfinite(same_class_nested_iomin)
+        or not (0.0 < same_class_nested_iomin <= 1.0)
+    ):
+        raise ValueError(
+            f"same_class_nested_iomin must be finite in (0, 1], got {same_class_nested_iomin!r}"
+        )
+    if (
+        isinstance(same_class_nested_area_ratio, bool)
+        or not isinstance(same_class_nested_area_ratio, (int, float))
+        or not math.isfinite(same_class_nested_area_ratio)
+        or not (0.0 <= same_class_nested_area_ratio <= 1.0)
+    ):
+        raise ValueError(
+            "same_class_nested_area_ratio must be finite in [0, 1], "
+            f"got {same_class_nested_area_ratio!r}"
+        )
+    if (
+        isinstance(cross_class_area_ratio_max, bool)
+        or not isinstance(cross_class_area_ratio_max, (int, float))
+        or not math.isfinite(cross_class_area_ratio_max)
+        or cross_class_area_ratio_max < 1.0
+    ):
+        raise ValueError(
+            f"cross_class_area_ratio_max must be finite >= 1.0, got {cross_class_area_ratio_max!r}"
+        )
+
+
+def _suppress_same_class_nested(
+    boxes: np.ndarray,
+    keep_indices: list[int],
+    *,
+    iomin_threshold: float,
+    max_small_to_large_ratio: float,
+) -> list[int]:
+    """Suppress lower-confidence part boxes nested inside a same-class container box."""
+    if max_small_to_large_ratio <= 0.0 or len(keep_indices) <= 1:
+        return keep_indices
+
+    surviving: list[int] = []
+    for cand in keep_indices:
+        cx1, cy1, cx2, cy2 = boxes[cand]
+        c_area = max(0.0, float(cx2 - cx1)) * max(0.0, float(cy2 - cy1))
+        if c_area <= 0.0:
+            continue
+        is_nested = False
+        for kept in surviving:
+            kx1, ky1, kx2, ky2 = boxes[kept]
+            k_area = max(0.0, float(kx2 - kx1)) * max(0.0, float(ky2 - ky1))
+            ix1 = max(float(cx1), float(kx1))
+            iy1 = max(float(cy1), float(ky1))
+            ix2 = min(float(cx2), float(kx2))
+            iy2 = min(float(cy2), float(ky2))
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            min_area = min(c_area, k_area)
+            max_area = max(c_area, k_area)
+            if (
+                min_area > 0.0
+                and (inter / min_area) >= iomin_threshold
+                and (min_area / max_area) <= max_small_to_large_ratio
+            ):
+                is_nested = True
+                break
+        if not is_nested:
+            surviving.append(cand)
+    return surviving
+
+
+def _cross_class_nms_indices(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    overlap_threshold: float,
+    area_ratio_max: float,
+) -> list[int]:
+    """Cross-class greedy NMS suppressing near-equal-scale synonym duplicates by IoMin."""
+    n = int(boxes.shape[0])
+    if n == 0:
+        return []
+    if overlap_threshold >= 1.0:
+        return list(range(n))
+
+    x1 = boxes[:, 0]
+    y1 = boxes[:, 1]
+    x2 = boxes[:, 2]
+    y2 = boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = np.argsort(-scores, kind="stable")
+
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        min_a = np.minimum(areas[i], areas[rest])
+        max_a = np.maximum(areas[i], areas[rest])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            iomin = np.where(min_a > 0.0, inter / min_a, 0.0)
+            area_ratio = np.where(min_a > 0.0, max_a / min_a, float("inf"))
+        suppress = (iomin >= overlap_threshold) & (area_ratio <= area_ratio_max)
+        order = rest[~suppress]
+    return keep
 
 
 def filter_and_nms_detections(
     detections: Sequence[OpenVocabDetection],
     frame_wh: tuple[int, int],
     *,
-    iou_nms: float = 0.50,
-    class_agnostic_nms_iou: float = 0.65,
+    iou_nms: float = 0.55,
+    class_agnostic_nms_iou: float = 0.75,
     min_box_area_px: float = 64.0,
     max_box_area_ratio: float = 0.92,
     max_detections: int = 40,
+    same_class_nested_iomin: float = 0.85,
+    same_class_nested_area_ratio: float = 0.65,
+    cross_class_area_ratio_max: float = 1.8,
 ) -> list[OpenVocabDetection]:
-    """Filter degenerate boxes and apply per-class + class-agnostic greedy NMS."""
+    """Filter degenerate boxes and apply per-class, nested IoMin, and cross-class NMS."""
     _validate_nms_params(
         iou_nms,
         class_agnostic_nms_iou,
         min_box_area_px,
         max_box_area_ratio,
         max_detections,
+        same_class_nested_iomin,
+        same_class_nested_area_ratio,
+        cross_class_area_ratio_max,
     )
     w, h = frame_wh
     if w <= 0 or h <= 0:
@@ -148,7 +269,7 @@ def filter_and_nms_detections(
 
     filtered.sort(key=lambda d: -d.conf)
 
-    # 1. Per-class NMS suppresses dense overlapping proposals of the same label.
+    # 1. Per-class IoU NMS + nested part-in-whole IoMin suppression.
     by_label: dict[str, list[int]] = {}
     for idx, det in enumerate(filtered):
         by_label.setdefault(det.label, []).append(idx)
@@ -158,17 +279,27 @@ def filter_and_nms_detections(
         boxes = np.asarray([filtered[i].xyxy for i in label_indices], dtype=np.float64)
         scores = np.asarray([filtered[i].conf for i in label_indices], dtype=np.float64)
         kept_local = _greedy_nms_indices(boxes, scores, iou_nms)
+        kept_local = _suppress_same_class_nested(
+            boxes,
+            kept_local,
+            iomin_threshold=same_class_nested_iomin,
+            max_small_to_large_ratio=same_class_nested_area_ratio,
+        )
         per_class_keep.extend(label_indices[k] for k in kept_local)
 
     per_class_keep.sort(key=lambda idx: -filtered[idx].conf)
     stage1 = [filtered[idx] for idx in per_class_keep]
 
-    # 2. Class-agnostic NMS deduplicates multi-label synonyms on the same object
-    #    while preserving small nested parts (e.g., helmet inside person has low IoU).
+    # 2. Cross-class NMS on near-equal-scale overlaps (preserves rider+bike / helmet+person).
     if class_agnostic_nms_iou < 1.0 and len(stage1) > 1:
         boxes_all = np.asarray([d.xyxy for d in stage1], dtype=np.float64)
         scores_all = np.asarray([d.conf for d in stage1], dtype=np.float64)
-        kept_global = _greedy_nms_indices(boxes_all, scores_all, class_agnostic_nms_iou)
+        kept_global = _cross_class_nms_indices(
+            boxes_all,
+            scores_all,
+            class_agnostic_nms_iou,
+            cross_class_area_ratio_max,
+        )
         stage2 = [stage1[k] for k in kept_global]
     else:
         stage2 = stage1
@@ -187,11 +318,14 @@ class Owlv2Adapter:
         max_prompts_per_call: int = 15,
         estimated_vram_mb: int = 800,
         governor: VramBudgetGovernor | None = None,
-        iou_nms: float = 0.50,
-        class_agnostic_nms_iou: float = 0.65,
+        iou_nms: float = 0.55,
+        class_agnostic_nms_iou: float = 0.75,
         min_box_area_px: float = 64.0,
         max_box_area_ratio: float = 0.92,
         max_detections: int = 40,
+        same_class_nested_iomin: float = 0.85,
+        same_class_nested_area_ratio: float = 0.65,
+        cross_class_area_ratio_max: float = 1.8,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -207,6 +341,9 @@ class Owlv2Adapter:
             min_box_area_px,
             max_box_area_ratio,
             max_detections,
+            same_class_nested_iomin,
+            same_class_nested_area_ratio,
+            cross_class_area_ratio_max,
         )
         self.model_id = model_id
         self.device = device
@@ -217,9 +354,18 @@ class Owlv2Adapter:
         self.min_box_area_px = min_box_area_px
         self.max_box_area_ratio = max_box_area_ratio
         self.max_detections = max_detections
+        self.same_class_nested_iomin = same_class_nested_iomin
+        self.same_class_nested_area_ratio = same_class_nested_area_ratio
+        self.cross_class_area_ratio_max = cross_class_area_ratio_max
         self._governor = governor
+        self._lock = threading.RLock()
         self._processor: Any = None
         self._model: Any = None
+        self._post_fn: Any = None
+        self._post_has_text_labels = False
+        self._image_embedder_has_interp = False
+        self._model_dtype: Any = None
+        self._text_cache: OrderedDict[tuple[str, ...], tuple[Any, Any]] = OrderedDict()
         self._last_peak_vram_mb: float | None = None
 
         if self._governor is not None:
@@ -231,62 +377,134 @@ class Owlv2Adapter:
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None and self._processor is not None
+        with self._lock:
+            return self._model is not None and self._processor is not None
 
     @property
     def last_peak_vram_mb(self) -> float | None:
         return self._last_peak_vram_mb
 
     def load(self) -> None:
-        """Lazily load OWLv2 weights onto target device."""
-        if self.is_loaded:
-            return
-        try:
-            import torch
-            from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
-
-            target_device = (
-                self.device
-                if (self.device.startswith("cuda") and torch.cuda.is_available())
-                else "cpu"
-            )
-            self.device = target_device
+        """Lazily load OWLv2 weights onto target device in optimal native dtype."""
+        with self._lock:
+            if self.is_loaded:
+                return
             try:
-                processor = AutoProcessor.from_pretrained(self.model_id, local_files_only=True)
-                model = AutoModelForZeroShotObjectDetection.from_pretrained(
-                    self.model_id,
-                    local_files_only=True,
+                import torch
+                from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+
+                has_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
+                target_device = self.device if has_cuda else "cpu"
+                self.device = target_device
+                if has_cuda:
+                    major, _minor = torch.cuda.get_device_capability(target_device)
+                    target_dtype = torch.bfloat16 if major >= 8 else torch.float16
+                else:
+                    target_dtype = torch.float32
+
+                from_pretrained_params = inspect.signature(
+                    AutoModelForZeroShotObjectDetection.from_pretrained
+                ).parameters
+                dtype_kw: dict[str, Any] = (
+                    {"dtype": target_dtype}
+                    if "dtype" in from_pretrained_params
+                    else {"torch_dtype": target_dtype}
                 )
-            except OSError:
-                processor = AutoProcessor.from_pretrained(self.model_id)
-                model = AutoModelForZeroShotObjectDetection.from_pretrained(self.model_id)
-            model.to(target_device)
-            model.eval()
-            self._processor = processor
-            self._model = model
-        except Exception as exc:
-            if _is_cuda_oom(exc):
-                if self._governor is not None:
-                    self._governor.record_oom_shedding(exc)
-                self.unload()
-                raise ov_error("CV_VRAM_002", f"CUDA OOM loading {self.model_id}: {exc}") from exc
-            raise ov_error(
-                "CV_GROUND_001",
-                f"Failed to load OWLv2 '{self.model_id}': {exc}",
-            ) from exc
+                try:
+                    processor = AutoProcessor.from_pretrained(self.model_id, local_files_only=True)
+                    model = AutoModelForZeroShotObjectDetection.from_pretrained(
+                        self.model_id,
+                        local_files_only=True,
+                        **dtype_kw,
+                    )
+                except OSError:
+                    processor = AutoProcessor.from_pretrained(self.model_id)
+                    model = AutoModelForZeroShotObjectDetection.from_pretrained(
+                        self.model_id,
+                        **dtype_kw,
+                    )
+                model.to(target_device, dtype=target_dtype)
+                model.eval()
+                post_fn = getattr(processor, "post_process_grounded_object_detection", None)
+                if post_fn is None:
+                    post_fn = processor.post_process_object_detection
+                self._post_fn = post_fn
+                self._post_has_text_labels = "text_labels" in inspect.signature(post_fn).parameters
+                if hasattr(model, "image_embedder"):
+                    self._image_embedder_has_interp = (
+                        "interpolate_pos_encoding"
+                        in inspect.signature(model.image_embedder).parameters
+                    )
+                else:
+                    self._image_embedder_has_interp = False
+                self._processor = processor
+                self._model = model
+                self._model_dtype = target_dtype
+                self._text_cache.clear()
+            except Exception as exc:
+                if _is_cuda_oom(exc):
+                    if self._governor is not None:
+                        self._governor.record_oom_shedding(exc)
+                    self.unload()
+                    raise ov_error(
+                        "CV_VRAM_002", f"CUDA OOM loading {self.model_id}: {exc}"
+                    ) from exc
+                raise ov_error(
+                    "CV_GROUND_001",
+                    f"Failed to load OWLv2 '{self.model_id}': {exc}",
+                ) from exc
 
     def unload(self) -> None:
-        """Release model weights and clear CUDA cache."""
-        self._model = None
-        self._processor = None
-        gc.collect()
-        try:
-            import torch
+        """Release model weights, clear cached prompt embeddings, and clear CUDA cache."""
+        with self._lock:
+            self._model = None
+            self._processor = None
+            self._post_fn = None
+            self._post_has_text_labels = False
+            self._image_embedder_has_interp = False
+            self._model_dtype = None
+            self._text_cache.clear()
+            gc.collect()
+            try:
+                import torch
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def _get_cached_text_features(self, chunk: Sequence[str]) -> tuple[Any, Any]:
+        key = tuple(chunk)
+        cached = self._text_cache.get(key)
+        if cached is not None:
+            self._text_cache.move_to_end(key)
+            return cached
+
+        text_inputs = self._processor(text=[list(chunk)], return_tensors="pt")
+        input_ids = text_inputs["input_ids"].to(self.device)
+        attn_mask = text_inputs.get("attention_mask")
+        if attn_mask is not None:
+            attn_mask = attn_mask.to(self.device)
+        raw_embeds = self._model.owlv2.get_text_features(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+        )
+        if hasattr(raw_embeds, "pooler_output") and raw_embeds.pooler_output is not None:
+            query_embeds = raw_embeds.pooler_output
+        elif isinstance(raw_embeds, tuple):
+            query_embeds = raw_embeds[0]
+        else:
+            query_embeds = raw_embeds
+        query_embeds = query_embeds.reshape(1, len(chunk), query_embeds.shape[-1])
+        if self._model_dtype is not None:
+            query_embeds = query_embeds.to(dtype=self._model_dtype)
+        reshaped_ids = input_ids.reshape(1, len(chunk), input_ids.shape[-1])
+        query_mask = reshaped_ids[..., 0] > 0
+
+        self._text_cache[key] = (query_embeds, query_mask)
+        while len(self._text_cache) > 64:
+            self._text_cache.popitem(last=False)
+        return query_embeds, query_mask
 
     def _validate_inputs(
         self,
@@ -330,45 +548,112 @@ class Owlv2Adapter:
             else nullcontext()
         )
         try:
-            with lease_ctx:
+            with lease_ctx, self._lock:
                 self.load()
                 import torch
                 from PIL import Image
 
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                 pil_img = Image.fromarray(rgb)
-                use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
-                if use_cuda_bf16:
+                use_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
+                if use_cuda:
                     torch.cuda.reset_peak_memory_stats(self.device)
 
-                post_fn = getattr(self._processor, "post_process_grounded_object_detection", None)
+                post_fn = self._post_fn
+                has_text_labels = self._post_has_text_labels
                 if post_fn is None:
-                    post_fn = self._processor.post_process_object_detection
-                sig_params = inspect.signature(post_fn).parameters
+                    post_fn = getattr(
+                        self._processor, "post_process_grounded_object_detection", None
+                    )
+                    if post_fn is None:
+                        post_fn = self._processor.post_process_object_detection
+                    has_text_labels = "text_labels" in inspect.signature(post_fn).parameters
+                    self._post_fn = post_fn
+                    self._post_has_text_labels = has_text_labels
+
+                supports_decoupled = (
+                    hasattr(self._model, "image_embedder")
+                    and hasattr(self._model, "owlv2")
+                    and hasattr(self._model.owlv2, "get_text_features")
+                    and hasattr(self._model, "class_predictor")
+                    and hasattr(self._model, "box_predictor")
+                )
 
                 with torch.inference_mode():
-                    amp_ctx = (
-                        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-                        if use_cuda_bf16
-                        else nullcontext()
-                    )
                     target_sizes = torch.tensor([[h, w]], device=self.device)
+                    if supports_decoupled:
+                        from transformers.models.owlv2.modeling_owlv2 import (
+                            Owlv2ObjectDetectionOutput,
+                        )
+
+                        img_inputs = self._processor(images=pil_img, return_tensors="pt")
+                        pixel_values = img_inputs["pixel_values"].to(
+                            self.device,
+                            dtype=self._model_dtype
+                            if self._model_dtype is not None
+                            else img_inputs["pixel_values"].dtype,
+                        )
+                        expected_sz = getattr(
+                            getattr(getattr(self._model, "config", None), "vision_config", None),
+                            "image_size",
+                            None,
+                        )
+                        interp_pos = isinstance(expected_sz, int) and (
+                            pixel_values.shape[-2] != expected_sz
+                            or pixel_values.shape[-1] != expected_sz
+                        )
+                        img_out = (
+                            self._model.image_embedder(
+                                pixel_values=pixel_values,
+                                interpolate_pos_encoding=interp_pos,
+                            )
+                            if self._image_embedder_has_interp
+                            else self._model.image_embedder(pixel_values=pixel_values)
+                        )
+                        feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
+                        batch_size, nh, nw, hidden_dim = feature_map.shape
+                        image_feats = torch.reshape(feature_map, (batch_size, nh * nw, hidden_dim))
+                        pred_boxes = self._model.box_predictor(image_feats, feature_map, interp_pos)
+                    else:
+                        image_feats = None
+                        pred_boxes = None
+
                     for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
                         chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
-                        inputs = self._processor(
-                            text=[chunk],
-                            images=pil_img,
-                            return_tensors="pt",
-                        )
-                        moved = {k: v.to(self.device) for k, v in inputs.items()}
-                        with amp_ctx:
+                        if (
+                            supports_decoupled
+                            and image_feats is not None
+                            and pred_boxes is not None
+                        ):
+                            query_embeds, query_mask = self._get_cached_text_features(chunk)
+                            pred_logits, _ = self._model.class_predictor(
+                                image_feats, query_embeds, query_mask
+                            )
+                            outputs: Any = Owlv2ObjectDetectionOutput(
+                                pred_boxes=pred_boxes,
+                                logits=pred_logits,
+                            )
+                        else:
+                            inputs = self._processor(
+                                text=[chunk],
+                                images=pil_img,
+                                return_tensors="pt",
+                            )
+                            moved = {
+                                k: (
+                                    v.to(self.device, dtype=self._model_dtype)
+                                    if self._model_dtype is not None and v.is_floating_point()
+                                    else v.to(self.device)
+                                )
+                                for k, v in inputs.items()
+                            }
                             outputs = self._model(**moved)
 
                         post_kwargs: dict[str, Any] = {
                             "threshold": float(score_threshold),
                             "target_sizes": target_sizes,
                         }
-                        if "text_labels" in sig_params:
+                        if has_text_labels:
                             post_kwargs["text_labels"] = [chunk]
 
                         results = post_fn(outputs=outputs, **post_kwargs)
@@ -411,7 +696,7 @@ class Owlv2Adapter:
                                     prompt_index=chunk_start + local_idx,
                                 )
                             )
-                if use_cuda_bf16:
+                if use_cuda:
                     self._last_peak_vram_mb = float(
                         torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
                     )
@@ -433,4 +718,7 @@ class Owlv2Adapter:
             min_box_area_px=self.min_box_area_px,
             max_box_area_ratio=self.max_box_area_ratio,
             max_detections=self.max_detections,
+            same_class_nested_iomin=self.same_class_nested_iomin,
+            same_class_nested_area_ratio=self.same_class_nested_area_ratio,
+            cross_class_area_ratio_max=self.cross_class_area_ratio_max,
         )
