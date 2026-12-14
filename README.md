@@ -2,7 +2,7 @@
 
 **Project 3 (`AI-Engineer-CV`) — Multimodal Open-Vocabulary Video Analytics, Video Mask Tracking & Small VLM Distillation trên RTX 5060 8GB VRAM**
 
-> **Trạng thái hiện tại:** `M0–M6 + Edge Optimization Waves 1–3 & Production Release` (`43ba1b5` + `Wave 3 Soak/Observability`: **85 CPU unit/integration tests** + **`bluenviron/mediamtx:1.12.2` RTSP TCP `900` frames** `854×480` trên `RTX 5060`: **`53.16 FPS`** pipeline compute / `18.811 ms`, **`29.12 FPS`** stream wall, **`3226 MiB`** peak NVML `<= 6656 MiB`, `OWLv2 TRT FP16` `23.7 FPS`, `/readyz` + `/metrics` Prometheus + `ops/demo_server.py` + `ops/docker-compose.yml`, `0` `CV_VRAM_001/002`).  
+> **Trạng thái hiện tại:** `M0–M6 + Edge Optimization Waves 1–3 & Production Release` (`43ba1b5` + `Wave 3 Soak/Observability`: **87 CPU unit/integration tests** + **`bluenviron/mediamtx:1.12.2` RTSP TCP `900` frames** `854×480` trên `RTX 5060`: **`53.16 FPS`** pipeline compute / `18.811 ms`, **`29.12 FPS`** stream wall, **`3226 MiB`** peak NVML `<= 6656 MiB`, `OWLv2 TRT FP16` `23.7 FPS`, `/readyz` + `/metrics` Prometheus + `ops/demo_server.py` + `ops/docker-compose.yml`, `0` `CV_VRAM_001/002`).  
 > **Nền tảng tái sử dụng:** Xây dựng trực tiếp trên [**`cv-edge-sdk v0.1.0`**](https://github.com/nkthienai-lucky/cv-edge-sdk) (`ba592bca457641d4506b2970bba999a5e4f8d105`) và tuân thủ [`AI-Engineer-CV-Roadmap/CONVENTIONS.md`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap/blob/main/CONVENTIONS.md).
 
 ---
@@ -84,7 +84,7 @@ flowchart LR
 
 ## 3. Vận hành Production & Demo (`ops/`)
 
-- **Kiểm chứng CI/CPU (`./ops/verify.sh`):** chạy `ruff format`, `ruff check` (`TID251`), `mypy --strict` (`32` source files), và `pytest tests/unit tests/integration` (`85 passed`).
+- **Kiểm chứng CI/CPU (`./ops/verify.sh`):** chạy `ruff format`, `ruff check` (`TID251`), `mypy --strict` (`32` source files), và `pytest tests/unit tests/integration` (`87 passed`).
 - **Hạ tầng Docker (`MediaMTX` + `Prometheus` + `Grafana`):**
   ```bash
   docker compose -f ops/docker-compose.yml up -d
