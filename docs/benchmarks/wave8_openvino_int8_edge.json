@@ -1,0 +1,249 @@
+{
+  "cpu_siglip2_micro": {
+    "onnx_cpu_fp32": {
+      "model_path": "data/models/siglip2_vision.onnx",
+      "backend": "onnx_cpu",
+      "size_mb": 354.55,
+      "crops": 64,
+      "total_ms": 9128.76,
+      "ms_per_crop": 142.637,
+      "fps": 7.01
+    },
+    "openvino_cpu_fp32": {
+      "model_path": "data/models/siglip2_vision.onnx",
+      "backend": "openvino_cpu",
+      "size_mb": 354.55,
+      "crops": 64,
+      "total_ms": 7691.88,
+      "ms_per_crop": 120.186,
+      "fps": 8.32,
+      "parity_vs_fp32": {
+        "mean_cosine": 1.0,
+        "min_cosine": 1.0,
+        "passed_0_985_gate": true
+      }
+    },
+    "static_ptq_sweep": {
+      "fp32_onnx_size_mb": 354.55,
+      "fp32_onnx_cpu": {
+        "total_ms": 11613.67,
+        "ms_per_crop": 181.464,
+        "fps": 5.51
+      },
+      "fp32_openvino_cpu": {
+        "total_ms": 9273.47,
+        "ms_per_crop": 144.898,
+        "fps": 6.9
+      },
+      "selected_static_int8_config": null,
+      "saved_path": null,
+      "candidates": [
+        {
+          "config": "qdq_percentile_excl_norm_head",
+          "size_mb": 112.24,
+          "excluded_nodes": 169,
+          "onnx_cpu": {
+            "total_ms": 9105.38,
+            "ms_per_crop": 142.272,
+            "fps": 7.03,
+            "mean_cosine": 0.64616,
+            "min_cosine": 0.603024,
+            "passed_gate": false
+          },
+          "openvino_cpu": {
+            "total_ms": 10182.13,
+            "ms_per_crop": 159.096,
+            "fps": 6.29,
+            "mean_cosine": 0.647862,
+            "min_cosine": 0.607813,
+            "passed_gate": false
+          }
+        },
+        {
+          "config": "qdq_minmax_excl_norm_head",
+          "size_mb": 112.24,
+          "excluded_nodes": 169,
+          "onnx_cpu": {
+            "total_ms": 7896.07,
+            "ms_per_crop": 123.376,
+            "fps": 8.11,
+            "mean_cosine": 0.641888,
+            "min_cosine": 0.592133,
+            "passed_gate": false
+          },
+          "openvino_cpu": {
+            "total_ms": 8578.22,
+            "ms_per_crop": 134.035,
+            "fps": 7.46,
+            "mean_cosine": 0.643053,
+            "min_cosine": 0.600135,
+            "passed_gate": false
+          }
+        },
+        {
+          "config": "qdq_qint8_excl_norm_tail",
+          "size_mb": 152.64,
+          "excluded_nodes": 307,
+          "onnx_cpu": {
+            "total_ms": 8739.44,
+            "ms_per_crop": 136.554,
+            "fps": 7.32,
+            "mean_cosine": 0.64014,
+            "min_cosine": 0.591301,
+            "passed_gate": false
+          },
+          "openvino_cpu": {
+            "total_ms": 8137.93,
+            "ms_per_crop": 127.155,
+            "fps": 7.86,
+            "mean_cosine": 0.641666,
+            "min_cosine": 0.586158,
+            "passed_gate": false
+          }
+        },
+        {
+          "config": "qdq_layers_0_to_7_only",
+          "size_mb": 193.04,
+          "excluded_nodes": 445,
+          "onnx_cpu": {
+            "total_ms": 8944.3,
+            "ms_per_crop": 139.755,
+            "fps": 7.16,
+            "mean_cosine": 0.634654,
+            "min_cosine": 0.58413,
+            "passed_gate": false
+          },
+          "openvino_cpu": {
+            "total_ms": 9517.88,
+            "ms_per_crop": 148.717,
+            "fps": 6.72,
+            "mean_cosine": 0.638482,
+            "min_cosine": 0.585001,
+            "passed_gate": false
+          }
+        }
+      ]
+    },
+    "selected_for_e2e": {
+      "model_path": "data/models/siglip2_vision.onnx",
+      "backend": "openvino_cpu",
+      "total_ms": 7691.88
+    }
+  },
+  "edge_grounder_keyframe_micro": {
+    "frames": 12,
+    "pytorch_cpu_slow_baseline": {
+      "ms_per_keyframe": 493.23,
+      "keyframe_fps": 2.03
+    },
+    "pytorch_cpu_fast_cached_prompts": {
+      "ms_per_keyframe": 434.54,
+      "keyframe_fps": 2.3,
+      "speedup_vs_baseline": 1.14,
+      "parity_vs_baseline": {
+        "mean_top1_iou": 0.9942,
+        "min_top1_iou": 0.9754,
+        "mean_best_same_class_iou": 0.9942
+      }
+    },
+    "openvino_cpu_vision_cached_prompts": {
+      "vision_model": "data/models/owlvit_base_patch32_vision.xml",
+      "ms_per_keyframe": 430.31,
+      "keyframe_fps": 2.32,
+      "speedup_vs_baseline": 1.15,
+      "parity_vs_baseline": {
+        "mean_top1_iou": 0.9937,
+        "min_top1_iou": 0.9734,
+        "mean_best_same_class_iou": 0.9937
+      }
+    }
+  },
+  "cpu_edge_e2e_comparison": {
+    "wave7_pytorch_grounder_fp32_siglip": {
+      "encoder_model": "data/models/siglip2_vision.onnx",
+      "encoder_backend": "openvino_cpu",
+      "gpu_vram_mb": 0,
+      "unpaced": {
+        "frames_measured": 299,
+        "elapsed_sec": 1.877,
+        "wall_fps": 159.31,
+        "compute_fps": 159.59,
+        "fps": 159.31,
+        "mean_ms": 6.266,
+        "p95_ms": 8.521,
+        "p99_ms": 11.655,
+        "ground_updates": 2,
+        "embeddings_indexed": 0
+      },
+      "realtime_30fps_paced": {
+        "frames_measured": 149,
+        "elapsed_sec": 4.975,
+        "wall_fps": 29.95,
+        "compute_fps": 69.41,
+        "fps": 29.95,
+        "mean_ms": 14.406,
+        "p95_ms": 12.333,
+        "p99_ms": 227.507,
+        "ground_updates": 8,
+        "embeddings_indexed": 4
+      }
+    },
+    "wave8_openvino_grounder_best_siglip": {
+      "encoder_model": "data/models/siglip2_vision.onnx",
+      "encoder_backend": "openvino_cpu",
+      "gpu_vram_mb": 0,
+      "unpaced": {
+        "frames_measured": 299,
+        "elapsed_sec": 1.51,
+        "wall_fps": 198.06,
+        "compute_fps": 198.47,
+        "fps": 198.06,
+        "mean_ms": 5.039,
+        "p95_ms": 7.545,
+        "p99_ms": 12.322,
+        "ground_updates": 2,
+        "embeddings_indexed": 0
+      },
+      "realtime_30fps_paced": {
+        "frames_measured": 149,
+        "elapsed_sec": 5.253,
+        "wall_fps": 28.37,
+        "compute_fps": 60.8,
+        "fps": 28.37,
+        "mean_ms": 16.448,
+        "p95_ms": 11.541,
+        "p99_ms": 608.169,
+        "ground_updates": 8,
+        "embeddings_indexed": 4
+      }
+    }
+  },
+  "owlvit_vision_backbone_isolated": {
+    "input_shape": [
+      1,
+      3,
+      768,
+      768
+    ],
+    "iters": 8,
+    "onnx_cpu": {
+      "ms_per_frame": 357.07,
+      "fps": 2.8
+    },
+    "openvino_cpu_latency_default": {
+      "ms_per_frame": 435.6,
+      "fps": 2.3,
+      "speedup_vs_onnx_cpu": 0.82
+    },
+    "openvino_cpu_latency_8t": {
+      "ms_per_frame": 459.23,
+      "fps": 2.18,
+      "speedup_vs_onnx_cpu": 0.78
+    },
+    "openvino_cpu_throughput": {
+      "ms_per_frame": 547.3,
+      "fps": 1.83,
+      "speedup_vs_onnx_cpu": 0.65
+    }
+  }
+}
