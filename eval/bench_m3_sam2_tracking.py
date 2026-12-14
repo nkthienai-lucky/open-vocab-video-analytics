@@ -46,27 +46,48 @@ def _read_png_index_mask(png_path: Path) -> np.ndarray:
     height = 0
     bit_depth = 0
     color_type = 0
+    comp = 0
+    filt = 0
+    interlace = 0
+    saw_ihdr = False
     idat_chunks: list[bytes] = []
 
     while pos < len(raw):
+        if pos + 8 > len(raw):
+            raise ValueError(f"Truncated PNG chunk header in {png_path}")
         length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        if pos + 12 + length > len(raw):
+            raise ValueError(f"Truncated PNG chunk payload in {png_path}")
         ctype = raw[pos + 4 : pos + 8]
         cdata = raw[pos + 8 : pos + 8 + length]
         pos += 12 + length
         if ctype == b"IHDR":
-            width, height, bit_depth, color_type, _, _, _ = struct.unpack(">IIBBBBB", cdata)
+            if len(cdata) != 13:
+                raise ValueError(f"Invalid IHDR length {len(cdata)} in {png_path}")
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", cdata
+            )
+            saw_ihdr = True
         elif ctype == b"IDAT":
             idat_chunks.append(cdata)
         elif ctype == b"IEND":
             break
 
-    if bit_depth != 8 or color_type not in (0, 3):
+    if not saw_ihdr or width <= 0 or height <= 0:
+        raise ValueError(f"Invalid or missing PNG IHDR ({width}x{height}) in {png_path}")
+    if bit_depth != 8 or color_type not in (0, 3) or comp != 0 or filt != 0 or interlace != 0:
         raise ValueError(
-            f"Unsupported DAVIS PNG format (depth={bit_depth}, type={color_type}): {png_path}"
+            "Unsupported DAVIS PNG format "
+            f"(depth={bit_depth}, type={color_type}, comp={comp}, "
+            f"filt={filt}, interlace={interlace}): {png_path}"
         )
 
     decompressed = zlib.decompress(b"".join(idat_chunks))
     stride = width + 1
+    if len(decompressed) != height * stride:
+        raise ValueError(
+            f"Unexpected PNG scanline length {len(decompressed)} != {height * stride} in {png_path}"
+        )
     out = np.zeros((height, width), dtype=np.uint8)
     prev_row = bytearray(width)
 
@@ -132,6 +153,7 @@ def _bench_davis_2017_val(
     obj_jf_means: list[float] = []
     total_frames_eval = 0
     total_elapsed_sec = 0.0
+    tracker_elapsed_sec = 0.0
     peak_torch_mb = 0.0
     peak_nvml_mb = probe.used_vram_mb()
 
@@ -166,7 +188,12 @@ def _bench_davis_2017_val(
         assert frame0 is not None
         sid = f"davis:{seq}"
         t0 = time.perf_counter()
+        t_trk = time.perf_counter()
         _ = adapter.start_session(sid, frame0, prompts, frame_idx=0, ts_ms=0)
+        tracker_elapsed_sec += time.perf_counter() - t_trk
+        peak_nvml_mb = max(peak_nvml_mb, probe.used_vram_mb())
+        if adapter.last_peak_vram_mb is not None:
+            peak_torch_mb = max(peak_torch_mb, adapter.last_peak_vram_mb)
 
         per_obj_j: dict[int, list[float]] = {oid: [] for oid in prompts}
         per_obj_f: dict[int, list[float]] = {oid: [] for oid in prompts}
@@ -174,7 +201,9 @@ def _bench_davis_2017_val(
         for fidx in range(1, len(img_files)):
             frame = cv2.imread(str(img_files[fidx]))
             assert frame is not None
+            t_trk = time.perf_counter()
             recs = adapter.propagate_frame(sid, frame, frame_idx=fidx, ts_ms=fidx * 40)
+            tracker_elapsed_sec += time.perf_counter() - t_trk
             peak_nvml_mb = max(peak_nvml_mb, probe.used_vram_mb())
             if adapter.last_peak_vram_mb is not None:
                 peak_torch_mb = max(peak_torch_mb, adapter.last_peak_vram_mb)
@@ -210,6 +239,7 @@ def _bench_davis_2017_val(
         "f_mean": round(float(np.mean(obj_f_means)), 4),
         "j_and_f_mean": round(float(np.mean(obj_jf_means)), 4),
         "fps": round(total_frames_eval / max(total_elapsed_sec, 1e-6), 2),
+        "tracker_fps": round(total_frames_eval / max(tracker_elapsed_sec, 1e-6), 2),
         "peak_torch_vram_mb": round(peak_torch_mb, 1),
         "peak_nvml_vram_mb": int(peak_nvml_mb),
     }
@@ -236,7 +266,9 @@ def _bench_long_stream_soak(
         return frame
 
     t0 = time.perf_counter()
+    tracker_elapsed_sec = 0.0
     f0 = _make_frame(0)
+    t_trk = time.perf_counter()
     _ = adapter.start_session(
         sid,
         f0,
@@ -244,9 +276,16 @@ def _bench_long_stream_soak(
         frame_idx=0,
         ts_ms=0,
     )
+    tracker_elapsed_sec += time.perf_counter() - t_trk
+    peak_nvml_mb = max(peak_nvml_mb, probe.used_vram_mb())
+    if adapter.last_peak_vram_mb is not None:
+        peak_torch_mb = max(peak_torch_mb, adapter.last_peak_vram_mb)
+
     for idx in range(1, num_frames):
         fr = _make_frame(idx)
+        t_trk = time.perf_counter()
         _ = adapter.propagate_frame(sid, fr, frame_idx=idx, ts_ms=idx * 33)
+        tracker_elapsed_sec += time.perf_counter() - t_trk
         nvml_now = probe.used_vram_mb()
         torch_now = adapter.last_peak_vram_mb or 0.0
         peak_nvml_mb = max(peak_nvml_mb, nvml_now)
@@ -266,6 +305,7 @@ def _bench_long_stream_soak(
         "num_frames": num_frames,
         "final_memory_slots": final_slots,
         "fps": round(num_frames / max(elapsed_sec, 1e-6), 2),
+        "tracker_fps": round(num_frames / max(tracker_elapsed_sec, 1e-6), 2),
         "peak_torch_vram_mb": round(peak_torch_mb, 1),
         "peak_nvml_vram_mb": int(peak_nvml_mb),
         "vram_trace": vram_trace,

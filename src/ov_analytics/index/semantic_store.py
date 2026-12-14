@@ -173,6 +173,10 @@ class SemanticVideoIndex:
         record: TrackMaskRecord,
     ) -> str:
         """Persist a TrackMaskRecord (MaskRLE + J/F metadata) into SQLite WAL."""
+        if not isinstance(event_id, str):
+            raise TypeError(f"event_id must be str, got {type(event_id).__name__}")
+        if not isinstance(cam_id, str):
+            raise TypeError(f"cam_id must be str, got {type(cam_id).__name__}")
         clean_event = event_id.strip()
         clean_cam = cam_id.strip()
         if not clean_event:

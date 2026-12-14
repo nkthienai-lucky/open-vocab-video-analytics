@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import gc
+import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import cv2
@@ -25,6 +26,7 @@ from ov_analytics.schemas import (
 )
 
 DEFAULT_SAM2_MODEL = "facebook/sam2.1-hiera-tiny"
+_logger = logging.getLogger(__name__)
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -41,8 +43,18 @@ def _validate_non_bool_int(val: Any, name: str, *, non_negative: bool = False) -
 
 
 def _validate_frame_bgr(frame_bgr: np.ndarray) -> tuple[int, int]:
-    if frame_bgr.ndim != 3 or frame_bgr.shape[0] <= 0 or frame_bgr.shape[1] <= 0:
-        raise ov_error("CV_MASK_001", f"Invalid frame_bgr shape: {frame_bgr.shape}")
+    if (
+        frame_bgr.ndim != 3
+        or frame_bgr.shape[0] <= 0
+        or frame_bgr.shape[1] <= 0
+        or frame_bgr.shape[2] != 3
+        or frame_bgr.dtype != np.uint8
+    ):
+        raise ov_error(
+            "CV_MASK_001",
+            f"Invalid frame_bgr (expected HxWx3 uint8): "
+            f"shape={frame_bgr.shape}, dtype={frame_bgr.dtype}",
+        )
     return int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
 
 
@@ -102,7 +114,6 @@ class _SessionState:
     last_frame_idx: int
     frame_hw: tuple[int, int]
     eviction_count: int = 0
-    seen_frames: set[int] = field(default_factory=set)
 
 
 class Sam2VideoTrackerAdapter:
@@ -128,6 +139,13 @@ class Sam2VideoTrackerAdapter:
         self._max_recent_frames = max_recent_frames
         self._max_total_entries = max_total_entries
         self._pin_first_seed = pin_first_seed
+        # Eagerly validate BoundedMemoryBankPolicy configuration before any VRAM lease.
+        BoundedMemoryBankPolicy(
+            max_pinned_seed_frames=max_pinned_seed_frames,
+            max_recent_frames=max_recent_frames,
+            max_total_entries=max_total_entries,
+            pin_first_seed=pin_first_seed,
+        )
         self._grounder = grounder
         self._governor = governor
 
@@ -198,7 +216,19 @@ class Sam2VideoTrackerAdapter:
             ) from exc
 
     def unload(self) -> None:
-        """Clear all active sessions, model weights, and CUDA cache."""
+        """Clear active sessions, model weights, and CUDA cache.
+
+        Note: If VramBudgetGovernor sheds tier "mask" while tracking is active,
+        all active SAM 2.1 sessions are cleared. Calling ``propagate_frame`` next
+        raises ``CV_MASK_001``, whereas ``track_mask`` will re-seed a fresh session
+        on the next incoming frame using the caller's prompt.
+        """
+        cleared = len(self._sessions)
+        if cleared:
+            _logger.warning(
+                "Sam2VideoTrackerAdapter.unload cleared %d active session(s)",
+                cleared,
+            )
         self._sessions.clear()
         self._model = None
         self._processor = None
@@ -400,8 +430,15 @@ class Sam2VideoTrackerAdapter:
                         input_labels=lbls_payload,
                         original_size=(h, w),
                     )
+                # Match canonical object order to session registration order (boxes before points).
+                session_obj_ids = getattr(session, "obj_ids", None)
+                ordered_obj_ids: tuple[int, ...] = (
+                    tuple(int(oid) for oid in session_obj_ids)
+                    if session_obj_ids
+                    else (tuple(box_ids) + tuple(pt_ids))
+                )
                 # Ensure all prompted objects stay in obj_with_new_inputs when mixing boxes+points.
-                session.obj_with_new_inputs = list(obj_ids)
+                session.obj_with_new_inputs = list(ordered_obj_ids)
 
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                 pil_img = Image.fromarray(rgb)
@@ -439,16 +476,15 @@ class Sam2VideoTrackerAdapter:
                 self._sessions[session_id] = _SessionState(
                     session=session,
                     policy=policy,
-                    obj_ids=obj_ids,
+                    obj_ids=ordered_obj_ids,
                     labels=labels,
                     last_frame_idx=clean_fidx,
                     frame_hw=(h, w),
                     eviction_count=len(adm.evicted_frames),
-                    seen_frames={clean_fidx},
                 )
                 return self._masks_to_records(
                     logits,
-                    obj_ids=obj_ids,
+                    obj_ids=ordered_obj_ids,
                     labels=labels,
                     frame_idx=clean_fidx,
                     ts_ms=clean_ts,
@@ -536,7 +572,6 @@ class Sam2VideoTrackerAdapter:
                 )
                 state.last_frame_idx = clean_fidx
                 state.eviction_count += len(adm.evicted_frames)
-                state.seen_frames.add(clean_fidx)
 
                 return self._masks_to_records(
                     logits,
@@ -571,7 +606,11 @@ class Sam2VideoTrackerAdapter:
         ts_ms: int,
         track_id: int,
     ) -> TrackMaskRecord:
-        """BaseVideoMaskTracker entrypoint: start on first frame, propagate on subsequent frames."""
+        """BaseVideoMaskTracker entrypoint: start or propagate a single-track session.
+
+        If Tier 3 shedding cleared active sessions via ``unload()``, the next call
+        automatically re-seeds ``track:<track_id>`` on the provided frame/prompt.
+        """
         clean_tid = _validate_non_bool_int(track_id, "track_id")
         sid = f"track:{clean_tid}"
         if sid not in self._sessions:
