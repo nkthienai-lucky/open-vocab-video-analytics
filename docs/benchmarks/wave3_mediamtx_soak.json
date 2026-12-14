@@ -1,0 +1,50 @@
+{
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "hard_ceiling_mb": 6656,
+    "baseline_nvml_vram_mb": 523,
+    "early_nvml_mean_mb": 1518.0,
+    "late_nvml_mean_mb": 1740.0,
+    "nvml_drift_mb": 222.0,
+    "peak_nvml_vram_mb": 3226
+  },
+  "mediamtx_rtsp": {
+    "image": "bluenviron/mediamtx:1.12.2",
+    "transport": "tcp",
+    "resolution": "854x480",
+    "target_frames": 900,
+    "frames_processed": 900,
+    "keyframe_ground_calls": 193,
+    "motion_skips": 0,
+    "embeddings_indexed": 52,
+    "tracker_backend": "rust",
+    "tier1_cold_load_ms": 1596.97,
+    "stream_wall_fps": 29.12,
+    "pipeline_compute_fps": 53.16,
+    "mean_compute_ms": 18.811,
+    "reconnect_count": 0,
+    "last_error": null
+  },
+  "wave1_to_3_checks": {
+    "readyz_200": true,
+    "prometheus_metrics_200": true,
+    "dedup_query_ms": 321.366,
+    "dedup_matches_count": 3,
+    "dedup_unique_tracks": 3,
+    "retention_cap": 500,
+    "observations_after_soak": 52,
+    "sam2_occlusion_mem_before": 2,
+    "sam2_occlusion_mem_after": 2,
+    "mask_event_uid": "w3-mask-001",
+    "mask_was_shed_by_vlm": true,
+    "prune_older_than_wal": {
+      "gallery": 52,
+      "observations": 52,
+      "tracks": 11,
+      "mask_events": 1,
+      "vlm_verifications": 1
+    },
+    "cv_vram_001_events": 0,
+    "cv_vram_002_events": 0
+  }
+}

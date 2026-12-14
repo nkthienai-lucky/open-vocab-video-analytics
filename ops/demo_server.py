@@ -1,0 +1,1072 @@
+"""Official interactive RTX 5060 3-Tier Open-Vocab Video Analytics demo server."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
+from typing import Annotated, Any
+
+import cv2
+import numpy as np
+import uvicorn
+from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource
+from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.runtime.live_hub import LiveFrameHub
+from fastapi import Body, HTTPException
+from fastapi.responses import HTMLResponse, Response
+
+from ov_analytics.adapters import (
+    BaseEmbeddingEncoder,
+    Owlv2Adapter,
+    Sam2VideoTrackerAdapter,
+    Siglip2Encoder,
+    SmolVLM2Adapter,
+)
+from ov_analytics.api import RtspStreamManager, ServiceState, create_app
+from ov_analytics.index import SemanticVideoIndex
+from ov_analytics.masks import decode_mask_rle
+from ov_analytics.pipeline import AsyncVlmWorker, HotPathFrameResult, HotPathPipeline
+from ov_analytics.runtime import (
+    NvmlGpuProbe,
+    Siglip2EdgeVisionEncoder,
+    TrtMultiTensorRunner,
+    VramBudgetGovernor,
+)
+from ov_analytics.schemas import BoxPromptSpec, PipelineConfig, TrackMaskRecord
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DAVIS_ROOT = PROJECT_ROOT / "data/raw/davis2017/DAVIS"
+SIGLIP2_ENGINE_PATH = PROJECT_ROOT / "data/models/siglip2_vision_fp16.engine"
+OWLV2_ENGINE_PATH = PROJECT_ROOT / "data/models/owlv2_vision_fp16.engine"
+DEFAULT_VN_TRAFFIC_SRC = (
+    PROJECT_ROOT.parent / "smart-traffic-vn/runs/demo/clip_dense_105650_58s_83s.mp4"
+)
+
+_PALETTE = [
+    (0, 230, 118),
+    (255, 193, 7),
+    (64, 196, 255),
+    (255, 82, 82),
+    (224, 64, 251),
+]
+
+SCENARIOS: dict[str, dict[str, Any]] = {
+    "vn_traffic": {
+        "title": "1. Giao thông VN",
+        "prompts": ["motorbike", "car", "person", "helmet"],
+        "queries": [
+            ("Xe máy trên đường", "a motorbike riding on the street"),
+            ("Người đội mũ bảo hiểm", "a person riding a motorbike wearing a helmet"),
+            ("Ô tô lưu thông", "a car driving on the road"),
+            ("Đường phố đông đúc", "busy street traffic with motorbikes"),
+        ],
+        "vlm_question": "Are motorbikes or cars visible moving on the street in this clip?",
+        "davis_seq": "scooter-black",
+    },
+    "horse_jump": {
+        "title": "2. Nhảy ngựa (Horse Jump)",
+        "prompts": ["horse", "person", "helmet", "saddle"],
+        "queries": [
+            ("Ngựa nhảy rào", "a horse jumping over an obstacle"),
+            ("Người cưỡi ngựa", "a person riding a horse outdoors"),
+            ("Mũ bảo hiểm cưỡi ngựa", "an equestrian rider wearing a helmet"),
+            ("Sân thi đấu ngoài trời", "equestrian show jumping in an arena"),
+        ],
+        "vlm_question": "Is a person riding a horse outdoors in this clip?",
+        "davis_seq": "horsejump-high",
+    },
+    "hockey": {
+        "title": "3. Khúc côn cầu patin (Roller Hockey)",
+        "prompts": ["person", "hockey stick", "roller skates", "helmet"],
+        "queries": [
+            ("Vận động viên patin", "a person wearing inline roller skates holding a hockey stick"),
+            ("Gậy khúc côn cầu", "a player holding a hockey stick outdoors"),
+            ("Khung thành nhỏ", "a small hockey goal net on pavement"),
+            ("Sân trượt ngoài trời", "a roller hockey player practicing on an outdoor court"),
+        ],
+        "vlm_question": (
+            "Is a person wearing inline skates playing roller hockey outdoors in this clip?"
+        ),
+        "davis_seq": "hockey",
+    },
+    "cows": {
+        "title": "4. Đàn bò (Wildlife)",
+        "prompts": ["cow", "cattle", "animal"],
+        "queries": [
+            ("Bò ngoài đồng cỏ", "a cow walking on green grass outdoors"),
+            ("Đàn gia súc", "cattle grazing in a pasture"),
+            ("Động vật bốn chân", "a brown and white animal standing on grass"),
+            ("Cảnh đồng quê", "cows outdoors on a sunny field"),
+        ],
+        "vlm_question": "Are cows standing or walking on green grass in this clip?",
+        "davis_seq": "cows",
+    },
+    "city_bus": {
+        "title": "5. Xe buýt đô thị (City Bus)",
+        "prompts": ["bus", "car", "person", "truck"],
+        "queries": [
+            ("Xe buýt đô thị", "a city bus driving along a street"),
+            ("Phương tiện công cộng", "a large passenger bus on the road"),
+            ("Xe cộ thành phố", "urban street vehicles driving past buildings"),
+            ("Giao thông ngã tư", "a bus moving through a city street"),
+        ],
+        "vlm_question": "Is a city bus driving along a street in this clip?",
+        "davis_seq": "bus",
+    },
+}
+
+
+def _encode_jpg_b64(img_bgr: np.ndarray, quality: int = 85) -> str:
+    ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        raise RuntimeError("JPEG encode failed")
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def _build_davis_single_seq_mp4(seq: str, out_mp4: Path, *, repeat: int = 2) -> Path:
+    seq_dir = DAVIS_ROOT / "JPEGImages/480p" / seq
+    imgs = sorted(seq_dir.glob("*.jpg"))
+    if not imgs:
+        raise FileNotFoundError(f"Missing DAVIS sequence frames in {seq_dir}")
+    picked = imgs * max(1, repeat)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise RuntimeError("ffmpeg binary not found")
+    proc = subprocess.Popen(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            "854x480",
+            "-r",
+            "18",
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(out_mp4),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdin is not None
+    for p in picked:
+        img = cv2.imread(str(p))
+        if img is None:
+            continue
+        if img.shape[:2] != (480, 854):
+            img = cv2.resize(img, (854, 480), interpolation=cv2.INTER_AREA)
+        proc.stdin.write(img.tobytes())
+    proc.stdin.close()
+    if proc.wait(timeout=60) != 0:
+        raise RuntimeError(f"ffmpeg clip build failed for {out_mp4}")
+    return out_mp4
+
+
+def _build_vn_traffic_mp4(
+    vn_src: Path,
+    out_mp4: Path,
+    *,
+    num_frames: int = 240,
+) -> Path:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if vn_src.is_file() and ffmpeg_bin is not None:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(vn_src),
+                "-vf",
+                (
+                    "scale=854:480:force_original_aspect_ratio=decrease,"
+                    "pad=854:480:(ow-iw)/2:(oh-ih)/2"
+                ),
+                "-r",
+                "20",
+                "-frames:v",
+                str(num_frames),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                str(out_mp4),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 10_000:
+            return out_mp4
+    return _build_davis_single_seq_mp4(str(SCENARIOS["vn_traffic"]["davis_seq"]), out_mp4)
+
+
+class SwitchableLoopingSource:
+    """Thread-safe VideoSourceProtocol resetting tracker cleanly on wrap & clip switch."""
+
+    def __init__(
+        self,
+        initial_mp4: Path,
+        *,
+        cam_id: str,
+        frame_interval_sec: float = 0.055,
+        on_clip_reset: Callable[[], None] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._mp4_path = initial_mp4
+        self._cam_id = cam_id
+        self._frame_interval_sec = frame_interval_sec
+        self._on_clip_reset = on_clip_reset
+        self._inner: OpenCvVideoSource | None = None
+        self._global_idx = 0
+
+    @property
+    def width(self) -> int:
+        with self._lock:
+            return self._inner.width if self._inner is not None else 854
+
+    @property
+    def height(self) -> int:
+        with self._lock:
+            return self._inner.height if self._inner is not None else 480
+
+    @property
+    def fps(self) -> float:
+        return 1.0 / max(self._frame_interval_sec, 1e-3)
+
+    @property
+    def active_kind(self) -> str:
+        return "opencv_switch_loop"
+
+    def switch_clip(self, new_mp4: Path) -> None:
+        with self._lock:
+            self._mp4_path = new_mp4
+            if self._inner is not None:
+                self._inner.close()
+                src = OpenCvVideoSource(new_mp4, cam_id=self._cam_id)
+                src.open()
+                self._inner = src
+            if self._on_clip_reset is not None:
+                self._on_clip_reset()
+
+    def open(self) -> None:
+        with self._lock:
+            self.close()
+            src = OpenCvVideoSource(self._mp4_path, cam_id=self._cam_id)
+            src.open()
+            self._inner = src
+
+    def read(self) -> VideoFrame | None:
+        with self._lock:
+            if self._inner is None:
+                return None
+            frame = self._inner.read()
+            if frame is None:
+                self._inner.open()
+                if self._on_clip_reset is not None:
+                    self._on_clip_reset()
+                frame = self._inner.read()
+                if frame is None:
+                    return None
+            idx = self._global_idx
+            self._global_idx += 1
+        time.sleep(self._frame_interval_sec)
+        return VideoFrame(
+            frame_idx=idx,
+            ts_ms=int(idx * self._frame_interval_sec * 1000.0),
+            frame_bgr=frame.frame_bgr,
+            cam_id=self._cam_id,
+        )
+
+    def __iter__(self) -> Iterator[VideoFrame]:
+        while True:
+            frame = self.read()
+            if frame is None:
+                break
+            yield frame
+
+    def close(self) -> None:
+        with self._lock:
+            if self._inner is not None:
+                self._inner.close()
+                self._inner = None
+
+    def __enter__(self) -> SwitchableLoopingSource:
+        self.open()
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
+
+
+class AnnotatedDemoHotPathPipeline(HotPathPipeline):
+    """HotPathPipeline subclass drawing tracked boxes + HUD onto LiveFrameHub & caching crops."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["publish_jpeg"] = False
+        super().__init__(*args, **kwargs)
+        self._demo_lock = threading.RLock()
+        self._crops: OrderedDict[tuple[int, int], bytes] = OrderedDict()
+        self._latest_frame: np.ndarray | None = None
+        self._latest_boxes: list[tuple[int, str, tuple[float, float, float, float], float]] = []
+
+    def reset_for_scene(self) -> None:
+        with self._demo_lock:
+            self._latest_boxes = []
+            self._latest_frame = None
+
+    def process_frame(
+        self,
+        frame: VideoFrame,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.22,
+    ) -> HotPathFrameResult:
+        res = super().process_frame(frame, prompts, score_threshold=score_threshold)
+        vis = frame.frame_bgr.copy()
+        h, w = vis.shape[:2]
+
+        active_boxes: list[tuple[int, str, tuple[float, float, float, float], float]] = []
+        for trk in res.tracks:
+            label = self._labels.label_for(trk.class_id)
+            x1 = max(0, min(w - 1, int(round(trk.xyxy[0]))))
+            y1 = max(0, min(h - 1, int(round(trk.xyxy[1]))))
+            x2 = max(1, min(w, int(round(trk.xyxy[2]))))
+            y2 = max(1, min(h, int(round(trk.xyxy[3]))))
+            color = _PALETTE[trk.track_id % len(_PALETTE)]
+            cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
+            tag = f"#{trk.track_id} {label} {trk.conf:.2f}"
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)
+            ty = max(th + 8, y1)
+            cv2.rectangle(vis, (x1, ty - th - 8), (x1 + tw + 10, ty), color, -1)
+            cv2.putText(
+                vis,
+                tag,
+                (x1 + 5, ty - 5),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (10, 15, 25),
+                2,
+                cv2.LINE_AA,
+            )
+            active_boxes.append((trk.track_id, label, trk.xyxy, trk.conf))
+
+            if res.ran_grounder and trk.time_since_update == 0 and (x2 - x1) > 4 and (y2 - y1) > 4:
+                crop = frame.frame_bgr[y1:y2, x1:x2]
+                ok_c, buf_c = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                if ok_c:
+                    with self._demo_lock:
+                        self._crops[(trk.track_id, frame.ts_ms)] = buf_c.tobytes()
+                        while len(self._crops) > 12000:
+                            self._crops.popitem(last=False)
+
+        with self._demo_lock:
+            self._latest_frame = frame.frame_bgr.copy()
+            if active_boxes:
+                self._latest_boxes = active_boxes
+
+        mode = (
+            "KEYFRAME: OWLv2+NMS + SigLIP2 TRT+ReID"
+            if res.ran_grounder
+            else "FAST TRACKER (Rust+CMC)"
+        )
+        hud = f"Tier 1 [{mode}] | frame #{res.frame_idx} | boxes: {len(res.tracks)}"
+        cv2.rectangle(vis, (8, 8), (620, 38), (11, 16, 32), -1)
+        cv2.putText(
+            vis,
+            hud,
+            (16, 29),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            (43, 212, 158) if res.ran_grounder else (147, 197, 253),
+            2,
+            cv2.LINE_AA,
+        )
+
+        ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        jpeg_bytes = buf.tobytes() if ok else None
+        self._live_hub.publish(
+            {
+                "cam_id": self.config.cam_id,
+                "frame_idx": frame.frame_idx,
+                "ts_ms": frame.ts_ms,
+                "track_count": len(res.tracks),
+                "gate_reason": res.gate_reason,
+                "ran_grounder": res.ran_grounder,
+            },
+            jpeg_bytes=jpeg_bytes,
+        )
+        return res
+
+    def get_crop_jpeg(self, track_id: int, ts_ms: int) -> bytes | None:
+        with self._demo_lock:
+            exact = self._crops.get((track_id, ts_ms))
+            if exact is not None:
+                return exact
+            for (tid, _ts), jpg in reversed(self._crops.items()):
+                if tid == track_id:
+                    return jpg
+            return None
+
+    def latest_frame_and_box(
+        self,
+    ) -> tuple[np.ndarray, tuple[int, str, tuple[float, float, float, float]]] | None:
+        with self._demo_lock:
+            if self._latest_frame is None:
+                return None
+            frame_copy = self._latest_frame.copy()
+            h, w = frame_copy.shape[:2]
+            if self._latest_boxes:
+
+                def _fg_score(
+                    item: tuple[int, str, tuple[float, float, float, float], float],
+                ) -> float:
+                    bx1, by1, bx2, by2 = item[2]
+                    area = max(1.0, float(bx2 - bx1) * float(by2 - by1))
+                    return float(item[3] * (area**0.5))
+
+                best = max(self._latest_boxes, key=_fg_score)
+                return frame_copy, (best[0], best[1], best[2])
+            return frame_copy, (1, "object", (w * 0.25, h * 0.2, w * 0.75, h * 0.85))
+
+
+_DASHBOARD_HTML = """<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Open-Vocab Video Analytics — RTX 5060 Verified Demo</title>
+  <style>
+    :root {
+      --bg: #0a0f1e; --panel: #131b31; --panel2: #0e1528; --border: #263357;
+      --text: #eef3ff; --muted: #93a6d8; --blue: #4f8cff;
+      --green: #2bd49e; --cyan: #22d3ee; --red: #f87171;
+    }
+    * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 14px 20px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; gap: 10px; margin-bottom: 10px;
+    }
+    h1 { font-size: 19px; margin: 0; }
+    .sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+    .pill {
+      background: rgba(43,212,158,0.14); color: var(--green);
+      border: 1px solid rgba(43,212,158,0.35);
+      padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .scene-bar {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;
+      background: var(--panel); border: 1px solid var(--border);
+      padding: 10px 12px; border-radius: 12px; align-items: center;
+    }
+    .scene-btn {
+      background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+      padding: 7px 13px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+    }
+    .scene-btn:hover { color: #fff; border-color: var(--blue); }
+    .scene-btn.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+    .grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; align-items: start; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px;
+    }
+    .card h2 { margin: 0 0 4px 0; font-size: 15px; color: #fff; }
+    .desc { margin: 0 0 10px 0; font-size: 12.5px; color: var(--muted); line-height: 1.4; }
+    img.stream {
+      width: 100%; border-radius: 8px; border: 1px solid var(--border);
+      background: #000; min-height: 270px; object-fit: contain; display: block;
+    }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }
+    .stat {
+      background: var(--panel2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px;
+    }
+    .stat .k { font-size: 11px; color: var(--muted); }
+    .stat .v { font-size: 16px; font-weight: 700; margin-top: 2px; }
+    .row { display: flex; gap: 8px; margin-bottom: 8px; }
+    input {
+      flex: 1; background: var(--panel2); border: 1px solid var(--border);
+      color: var(--text); padding: 8px 10px; border-radius: 8px; font-size: 13px;
+    }
+    button {
+      background: var(--blue); color: #fff; border: none; border-radius: 8px;
+      padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 13px;
+    }
+    button.tier2 { background: #0891b2; }
+    button.tier3 { background: #7c3aed; }
+    button:hover { filter: brightness(1.1); }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .chip {
+      background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+      padding: 4px 9px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
+    }
+    .chip:hover { color: #fff; border-color: var(--blue); }
+    .matches {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+      gap: 8px; margin-top: 8px;
+    }
+    .mcard {
+      background: var(--panel2); border: 1px solid var(--border);
+      border-radius: 8px; overflow: hidden; font-size: 11.5px;
+    }
+    .mcard img { width: 100%; height: 92px; object-fit: cover; display: block; background: #000; }
+    .mcard .meta { padding: 6px 8px; }
+    .vlm-frames { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 8px 0; }
+    .vlm-frames img {
+      width: 100%; height: 64px; object-fit: cover;
+      border-radius: 6px; border: 1px solid var(--border);
+    }
+    .badge-yes {
+      display:inline-block; background: rgba(43,212,158,0.18); color: var(--green);
+      border: 1px solid var(--green); padding: 2px 8px; border-radius: 6px; font-weight: 700;
+    }
+    .badge-no {
+      display:inline-block; background: rgba(248,113,113,0.18); color: var(--red);
+      border: 1px solid var(--red); padding: 2px 8px; border-radius: 6px; font-weight: 700;
+    }
+    .outbox {
+      background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; font-size: 12.5px; line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Open-Vocab Video Analytics — RTX 5060 (8GB VRAM) Multi-Scenario Demo</h1>
+      <div class="sub">
+        5 kịch bản đơn cảnh: Tier 1 (Nhãn mở + Tìm kiếm) → Tier 2 (SAM 2.1 Mask) →
+        Tier 3 (SmolVLM2 + Tự nhả VRAM)
+      </div>
+    </div>
+    <span class="pill" id="vramGovBadge">VramBudgetGovernor · Ceiling 6656 MiB</span>
+  </header>
+
+  <div class="scene-bar">
+    <span style="font-size:12.5px;color:var(--muted);margin-right:4px;">Chọn kịch bản demo:</span>
+    <div id="sceneButtons" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
+  </div>
+
+  <div class="grid">
+    <div style="display:flex; flex-direction:column; gap:14px;">
+      <div class="card">
+        <h2>Video Live (<span id="activeSceneTitle">...</span>)</h2>
+        <div class="desc">
+          <b>OWLv2 (TRT FP16) + NMS</b> detect thích ứng;
+          <b>SparseFlowCMC + Rust UnifiedTracker</b> bám mượt khi lia máy;
+          <b>SigLIP 2 (TRT 10.16 FP16)</b> lập chỉ mục &amp; Re-ID khôi phục ID.
+        </div>
+        <img
+          id="liveImg"
+          class="stream"
+          src="/api/v1/live/mjpeg"
+          alt="Live Annotated MJPEG Stream"
+        />
+        <div class="stats">
+          <div class="stat"><div class="k">Compute FPS</div><div class="v" id="stFps">--</div></div>
+          <div class="stat">
+            <div class="k">VRAM NVML / 6656 MiB</div><div class="v" id="stVram">--</div>
+          </div>
+          <div class="stat">
+            <div class="k">Tracks / Vector Obs</div><div class="v" id="stObs">--</div>
+          </div>
+          <div class="stat">
+            <div class="k">Ground / Frames</div><div class="v" id="stFrames">--</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Tier 2: Cắt mặt nạ từng pixel (SAM 2.1 Hiera-Tiny)</h2>
+        <div class="desc">
+          Chọn đối tượng chính trên cảnh hiện tại để cắt mặt nạ — tự động được
+          <code>VramBudgetGovernor</code> giải phóng khi Tier 3 VLM chạy.
+        </div>
+        <div class="row">
+          <button id="btnSeg" class="tier2" onclick="runSegment()">
+            Segment đối tượng hiện tại (SAM 2.1)
+          </button>
+        </div>
+        <div id="segResult" class="outbox">
+          Chuyển cảnh xong bấm nút để cắt mặt nạ trên cảnh đó.
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:14px;">
+      <div class="card">
+        <h2>Đổi bộ nhãn phát hiện tự do (Open-Vocab Prompts)</h2>
+        <div class="row">
+          <input id="promptsInput" value="" />
+          <button id="btnPrompts" onclick="updatePrompts()">Cập nhật nhãn</button>
+        </div>
+        <div id="promptStatus" style="font-size:12px;color:var(--green);">Đang tải...</div>
+      </div>
+
+      <div class="card">
+        <h2>Tìm kiếm cảnh bằng ngôn ngữ tự nhiên (SigLIP 2 + Rust SIMD)</h2>
+        <div class="desc">
+          Bấm gợi ý theo từng kịch bản hoặc gõ mô tả để lấy tối đa 4 track độc lập khớp nhất:
+        </div>
+        <div id="queryChips" class="chips"></div>
+        <div class="row">
+          <input id="queryInput" value="" />
+          <button id="btnQuery" onclick="runQuery()">Tìm kiếm</button>
+        </div>
+        <div id="queryResults" class="outbox">Chọn gợi ý hoặc bấm Tìm kiếm...</div>
+      </div>
+
+      <div class="card">
+        <h2>Tier 3: VLM kiểm chứng sự kiện &amp; Tự động Shed VRAM (SmolVLM2 4-bit)</h2>
+        <div class="row">
+          <input id="vlmQuestion" value="" />
+          <button id="btnVlm" class="tier3" onclick="triggerVlm()">Kiểm chứng Clip (VLM)</button>
+        </div>
+        <div id="vlmResult" class="outbox">
+          Bấm nút để gửi 4 frame trải đều tới SmolVLM2 4-bit NF4...
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let SCENES = {};
+    let CURRENT_SCENE = '';
+
+    async function loadMeta() {
+      const meta = await fetch('/api/demo/scenarios').then(r => r.json());
+      SCENES = meta.scenarios;
+      CURRENT_SCENE = meta.active;
+      renderSceneUI();
+    }
+
+    function renderSceneUI() {
+      const bar = document.getElementById('sceneButtons');
+      bar.innerHTML = Object.entries(SCENES).map(([sid, s]) =>
+        `<button class="scene-btn ${sid === CURRENT_SCENE ? 'active' : ''}" ` +
+        `id="btn-scene-${sid}" onclick="switchScene('${sid}')">${s.title}</button>`
+      ).join('');
+      const s = SCENES[CURRENT_SCENE];
+      if (!s) return;
+      document.getElementById('activeSceneTitle').textContent = s.title;
+      document.getElementById('promptsInput').value = s.prompts.join(', ');
+      document.getElementById('promptStatus').textContent =
+        'Đang nhận diện: ' + s.prompts.join(', ');
+      document.getElementById('vlmQuestion').value = s.vlm_question;
+      document.getElementById('queryChips').innerHTML = s.queries.map(([lbl, q]) =>
+        `<span class="chip" ` +
+        `onclick="quickQuery(${JSON.stringify(q).replace(/"/g, '&quot;')})">${lbl}</span>`
+      ).join('');
+      document.getElementById('queryInput').value = s.queries[0][1];
+    }
+
+    async function switchScene(sid) {
+      const res = await fetch('/api/demo/scene/' + encodeURIComponent(sid), { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) return;
+      CURRENT_SCENE = data.active;
+      renderSceneUI();
+      document.getElementById('queryResults').textContent =
+        'Đã chuyển sang ' + SCENES[CURRENT_SCENE].title + ' — đợi 1–2 giây rồi bấm Tìm kiếm!';
+      document.getElementById('segResult').textContent =
+        'Đã chuyển cảnh. Bấm Segment để cắt mặt nạ đối tượng mới.';
+      document.getElementById('vlmResult').textContent =
+        'Đã cập nhật câu hỏi theo cảnh mới. Bấm Kiểm chứng Clip.';
+    }
+
+    async function refreshTelemetry() {
+      try {
+        const [hz, st, gov] = await Promise.all([
+          fetch('/healthz').then(r => r.json()),
+          fetch('/api/v1/stream/status').then(r => r.json()),
+          fetch('/api/demo/governor').then(r => r.json()),
+        ]);
+        document.getElementById('stFps').textContent = (st.pipeline_compute_fps || 0).toFixed(1);
+        document.getElementById('stVram').textContent = (hz.vram_used_mb ?? '?') + ' MiB';
+        document.getElementById('stObs').textContent = hz.tracks + ' / ' + hz.observations;
+        document.getElementById('stFrames').textContent =
+          st.keyframe_ground_calls + ' / ' + st.frames_processed;
+        document.getElementById('vramGovBadge').textContent =
+          `Governor: ${gov.state} · Resident hot=${gov.hot_mb} mask=${gov.mask_mb} ` +
+          `vlm=${gov.vlm_mb} MiB / 6656`;
+      } catch (e) {}
+    }
+
+    async function updatePrompts() {
+      const raw = document.getElementById('promptsInput').value
+        .split(',').map(s => s.trim()).filter(Boolean);
+      const res = await fetch('/api/v1/stream/prompts', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({prompts: raw})
+      });
+      const data = await res.json();
+      document.getElementById('promptStatus').textContent = res.ok
+        ? 'Đang nhận diện: ' + data.prompts.join(', ')
+        : 'Lỗi: ' + JSON.stringify(data);
+    }
+
+    function quickQuery(text) {
+      document.getElementById('queryInput').value = text;
+      runQuery();
+    }
+
+    async function runQuery() {
+      const q = document.getElementById('queryInput').value;
+      const box = document.getElementById('queryResults');
+      box.textContent = 'Đang truy vấn VectorGallery (Rust SIMD)...';
+      const res = await fetch('/api/v1/query', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({query_text: q, top_k: 4, deduplicate_tracks: true})
+      });
+      const data = await res.json();
+      if (!res.ok) { box.textContent = JSON.stringify(data); return; }
+      if (!data.matches.length) {
+        box.textContent = 'Chưa có track phù hợp trong chỉ mục.'; return;
+      }
+      const deduped = data.matches.slice(0, 4);
+      box.innerHTML = `<div class="matches">` + deduped.map(m => `
+        <div class="mcard">
+          <img src="/api/demo/crop/${m.track_id}/${m.t_start_ms}" alt="${m.class_label}" />
+          <div class="meta">
+            <div><b>#${m.track_id} ${m.class_label}</b></div>
+            <div style="color:var(--green)">Score: <b>${m.calibrated_score.toFixed(4)}</b></div>
+            <div style="color:var(--muted)">cos=${m.raw_cosine.toFixed(3)} · ${m.t_start_ms}ms</div>
+          </div>
+        </div>`).join('') + `</div>`;
+    }
+
+    async function runSegment() {
+      const box = document.getElementById('segResult');
+      box.textContent = 'Đang chạy SAM 2.1 Hiera-Tiny trên RTX 5060...';
+      const res = await fetch('/api/demo/segment', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) { box.textContent = JSON.stringify(data); return; }
+      box.innerHTML = `
+        <div style="margin-bottom:8px;">
+          <b>Track #${data.track_id} (${data.label})</b> · Diện tích mặt nạ:
+          <b>${data.mask_area_px} px</b> · SAM 2.1 Resident: <b>${data.mask_tier_mb} MiB</b> ·
+          NVML: <b>${data.vram_used_mb} MiB</b>
+        </div>
+        <img class="stream" style="min-height:180px;"
+          src="data:image/jpeg;base64,${data.overlay_jpg_b64}" alt="SAM 2.1 Mask" />
+      `;
+      refreshTelemetry();
+    }
+
+    async function triggerVlm() {
+      const q = document.getElementById('vlmQuestion').value;
+      const out = document.getElementById('vlmResult');
+      out.textContent = 'Đang gửi 4 frame tới SmolVLM2-2.2B 4-bit NF4...';
+      const res = await fetch('/api/demo/verify', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({question: q})
+      });
+      const data = await res.json();
+      if (!res.ok) { out.textContent = JSON.stringify(data); return; }
+      const r = data.result;
+      const badge = r.verified
+        ? '<span class="badge-yes">YES (XÁC NHẬN)</span>'
+        : '<span class="badge-no">NO (PHỦ NHẬN)</span>';
+      out.innerHTML = `
+        <div style="margin-bottom:6px;">${badge} &nbsp; Confidence:
+          <b>${(r.confidence * 100).toFixed(1)}%</b> · Độ trễ: <b>${data.latency_ms} ms</b></div>
+        <div style="color:var(--muted);margin-bottom:6px;">${r.reasoning}</div>
+        <div style="color:var(--cyan);margin-bottom:6px;">Governor Shed Check:
+          Tier 2 (SAM 2.1) was resident=<b>${data.mask_was_resident_before}</b> →
+          shed after VLM=<b>${data.mask_was_shed}</b> (mask=${data.mask_tier_after_mb} MiB)</div>
+        <div class="vlm-frames">
+          ${data.frames_b64.map(b => `<img src="data:image/jpeg;base64,${b}" />`).join('')}
+        </div>
+      `;
+      refreshTelemetry();
+    }
+
+    loadMeta();
+    setInterval(refreshTelemetry, 900);
+    refreshTelemetry();
+  </script>
+</body>
+</html>
+"""
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Official 3-Tier Open-Vocab Demo Server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8088)
+    parser.add_argument("--no-trt-owlv2", action="store_true")
+    parser.add_argument("--no-trt-siglip2", action="store_true")
+    parser.add_argument("--vn-traffic-src", type=Path, default=DEFAULT_VN_TRAFFIC_SRC)
+    args = parser.parse_args()
+
+    tmp_dir_obj = tempfile.TemporaryDirectory(prefix="ov_demo_")
+    tmp_dir = Path(tmp_dir_obj.name)
+
+    clip_paths: dict[str, Path] = {
+        "vn_traffic": _build_vn_traffic_mp4(args.vn_traffic_src, tmp_dir / "vn_traffic.mp4")
+    }
+    for sid in ("horse_jump", "hockey", "cows", "city_bus"):
+        clip_paths[sid] = _build_davis_single_seq_mp4(
+            str(SCENARIOS[sid]["davis_seq"]),
+            tmp_dir / f"{sid}.mp4",
+        )
+
+    active_scene = {"id": "vn_traffic"}
+    scene_lock = threading.RLock()
+
+    cfg = PipelineConfig.for_open_vocab(cam_id="ov_demo_cam0", keyframe_interval=5)
+    probe = NvmlGpuProbe(device_index=0)
+    gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
+    index = SemanticVideoIndex(
+        tmp_dir / "demo.sqlite3",
+        max_entries=10_000,
+        retention_max_observations=5000,
+    )
+    hub = LiveFrameHub()
+
+    text_encoder = Siglip2Encoder(device="cpu", batch_size=8, estimated_vram_mb=0)
+    text_encoder.load()
+    index.set_calibration(text_encoder.logit_scale, text_encoder.logit_bias)
+
+    owl_runner: TrtMultiTensorRunner | None = None
+    if not args.no_trt_owlv2 and OWLV2_ENGINE_PATH.is_file():
+        owl_runner = TrtMultiTensorRunner(
+            OWLV2_ENGINE_PATH,
+            backend_name="trt_fp16",
+            verify_sha256=True,
+            strict_meta=True,
+        )
+    grounder = Owlv2Adapter(estimated_vram_mb=800, governor=gov, vision_runner=owl_runner)
+
+    vision_encoder: BaseEmbeddingEncoder
+    if not args.no_trt_siglip2 and SIGLIP2_ENGINE_PATH.is_file():
+        edge_encoder = Siglip2EdgeVisionEncoder(
+            SIGLIP2_ENGINE_PATH,
+            backend="trt_fp16",
+            require_cuda=True,
+            batch_size=8,
+            verify_sha256=True,
+            strict_meta=True,
+            estimated_vram_mb=1200,
+            text_encoder=text_encoder,
+            governor=gov,
+        )
+        edge_encoder.load()
+        vision_encoder = edge_encoder
+    else:
+        gpu_siglip = Siglip2Encoder(batch_size=8, estimated_vram_mb=1200, governor=gov)
+        gpu_siglip.load()
+        vision_encoder = gpu_siglip
+    grounder.load()
+
+    pipeline = AnnotatedDemoHotPathPipeline(
+        cfg,
+        grounder=grounder,
+        encoder=vision_encoder,
+        index=index,
+        governor=gov,
+        live_hub=hub,
+        tracker_backend="auto",
+    )
+    source = SwitchableLoopingSource(
+        clip_paths["vn_traffic"],
+        cam_id=cfg.cam_id,
+        frame_interval_sec=0.055,
+        on_clip_reset=pipeline.reset_tracking,
+    )
+    stream_mgr = RtspStreamManager(
+        source,
+        pipeline,
+        source_uri="demo://multi-scenario",
+        prompts=SCENARIOS["vn_traffic"]["prompts"],
+        score_threshold=0.22,
+        max_buffered_frames=32,
+        auto_reconnect=True,
+    )
+
+    sam2 = Sam2VideoTrackerAdapter(estimated_vram_mb=1800, governor=gov)
+    vlm = SmolVLM2Adapter(
+        estimated_vram_mb=3500,
+        response_format="vqa_yesno",
+        max_frames=4,
+        max_image_size=384,
+        max_new_tokens=16,
+        governor=gov,
+    )
+    vlm.load()
+    vlm_worker = AsyncVlmWorker(vlm, index=index, overflow_policy="drop_oldest")
+    vlm_worker.start()
+
+    state = ServiceState(
+        cam_id=cfg.cam_id,
+        index=index,
+        text_encoder=text_encoder,
+        live_hub=hub,
+        stream_manager=stream_mgr,
+        vlm_worker=vlm_worker,
+        governor=gov,
+        probe=probe,
+        manage_lifecycle=True,
+    )
+    app = create_app(state)
+
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard() -> str:
+        return _DASHBOARD_HTML
+
+    @app.get("/api/demo/scenarios")
+    def demo_scenarios() -> dict[str, Any]:
+        with scene_lock:
+            return {"active": active_scene["id"], "scenarios": SCENARIOS}
+
+    @app.post("/api/demo/scene/{scene_id}")
+    def demo_switch_scene(scene_id: str) -> dict[str, Any]:
+        if scene_id not in SCENARIOS:
+            raise HTTPException(status_code=404, detail=f"Unknown scene '{scene_id}'")
+        with scene_lock:
+            active_scene["id"] = scene_id
+            pipeline.reset_for_scene()
+            source.switch_clip(clip_paths[scene_id])
+            stream_mgr.update_prompts(
+                SCENARIOS[scene_id]["prompts"],
+                score_threshold=0.22,
+                reset_tracking=True,
+            )
+            return {"active": scene_id, "scenario": SCENARIOS[scene_id]}
+
+    @app.get("/api/demo/governor")
+    def demo_governor() -> dict[str, Any]:
+        return {
+            "state": gov.state,
+            "hot_mb": gov.resident_mb_for("hot"),
+            "mask_mb": gov.resident_mb_for("mask"),
+            "vlm_mb": gov.resident_mb_for("vlm"),
+        }
+
+    @app.get("/api/demo/crop/{track_id}/{ts_ms}")
+    def demo_crop(track_id: int, ts_ms: int) -> Response:
+        jpg = pipeline.get_crop_jpeg(track_id, ts_ms)
+        if jpg is None:
+            raise HTTPException(status_code=404, detail="Crop thumbnail not cached")
+        return Response(content=jpg, media_type="image/jpeg")
+
+    @app.post("/api/demo/segment")
+    def demo_segment() -> dict[str, Any]:
+        snap = pipeline.latest_frame_and_box()
+        if snap is None:
+            raise HTTPException(status_code=400, detail="Stream not warmed up yet")
+        frame_bgr, (tid, label, xyxy) = snap
+        sess_id = f"demo-seg-{int(time.time() * 1000)}"
+        mask_rec = sam2.start_session(
+            sess_id,
+            frame_bgr,
+            {tid: BoxPromptSpec(xyxy=xyxy, label=label)},
+            frame_idx=0,
+            ts_ms=0,
+        )[tid]
+        index.record_mask_event(
+            event_id=sess_id,
+            cam_id=cfg.cam_id,
+            record=TrackMaskRecord(
+                track_id=tid,
+                frame_idx=0,
+                ts_ms=0,
+                class_label=label,
+                mask_rle=mask_rec.mask_rle,
+            ),
+        )
+        mask_bin = decode_mask_rle(mask_rec.mask_rle) > 0
+        overlay = frame_bgr.copy()
+        tint = np.zeros_like(overlay)
+        tint[:, :] = (238, 211, 34)
+        overlay[mask_bin] = cv2.addWeighted(overlay[mask_bin], 0.45, tint[mask_bin], 0.55, 0)
+        contours, _ = cv2.findContours(
+            mask_bin.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        cv2.drawContours(overlay, contours, -1, (0, 255, 255), 2)
+        x1, y1, x2, y2 = (int(round(v)) for v in xyxy)
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 255, 255), 2)
+        cv2.putText(
+            overlay,
+            f"SAM 2.1 Mask #{tid} {label} ({int(mask_bin.sum())} px)",
+            (14, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.70,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        return {
+            "event_id": sess_id,
+            "track_id": tid,
+            "label": label,
+            "mask_area_px": int(mask_bin.sum()),
+            "mask_tier_mb": gov.resident_mb_for("mask"),
+            "vram_used_mb": probe.used_vram_mb(),
+            "overlay_jpg_b64": _encode_jpg_b64(overlay),
+        }
+
+    @app.post("/api/demo/verify")
+    def demo_verify(
+        payload: Annotated[dict[str, Any] | None, Body()] = None,
+    ) -> dict[str, Any]:
+        body = payload or {}
+        question = str(body.get("question", "Is an object visible in this clip?")).strip()
+        frames = stream_mgr.latest_clip_frames(max_frames=4)
+        if not frames:
+            raise HTTPException(status_code=400, detail="No frames buffered yet")
+        was_mask_resident = sam2.is_loaded and gov.resident_mb_for("mask") > 0
+        eid = f"demo-vlm-{int(time.time() * 1000)}"
+        t0 = time.perf_counter()
+        out = vlm_worker.submit(eid, frames, question).result(timeout=90.0)
+        lat_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "event_id": eid,
+            "result": out.model_dump(),
+            "latency_ms": lat_ms,
+            "mask_was_resident_before": was_mask_resident,
+            "mask_was_shed": was_mask_resident and (not sam2.is_loaded),
+            "mask_tier_after_mb": gov.resident_mb_for("mask"),
+            "frames_b64": [_encode_jpg_b64(f, quality=75) for f in frames],
+        }
+
+    stream_mgr.start()
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    finally:
+        stream_mgr.stop()
+        vlm_worker.stop()
+        sam2.unload()
+        grounder.unload()
+        if owl_runner is not None:
+            owl_runner.close()
+        if hasattr(vision_encoder, "unload"):
+            vision_encoder.unload()
+        text_encoder.unload()
+        index.close()
+        tmp_dir_obj.cleanup()
+
+
+if __name__ == "__main__":
+    main()
