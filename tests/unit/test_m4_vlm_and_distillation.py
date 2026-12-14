@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 import threading
-import time
 import types
 from contextlib import nullcontext
 from pathlib import Path
@@ -154,6 +154,18 @@ def test_smolvlm2_protocol_license_privacy_and_vram_gates() -> None:
         allow_non_commercial_teacher=True,
     )
     assert "Qwen" in allowed_nc.model_id
+
+    # Invalid quantization / device / estimated_vram_mb rejected cleanly in __init__.
+    with pytest.raises(AppError) as exc_q:
+        SmolVLM2Adapter(quantization="int8")  # type: ignore[arg-type]
+    assert exc_q.value.code_str == "CV_VLM_001"
+    with pytest.raises(AppError) as exc_dev:
+        SmolVLM2Adapter(device="   ")
+    assert exc_dev.value.code_str == "CV_VLM_001"
+    with pytest.raises(ValueError):
+        SmolVLM2Adapter(estimated_vram_mb=-1)
+    with pytest.raises(ValueError):
+        SmolVLM2Adapter(estimated_vram_mb=True)  # type: ignore[arg-type]
 
     # PRIVACY_MODE=strict blocks remote/cloud VLM endpoints (CV_VLM_004).
     with pytest.raises(AppError) as exc_priv:
@@ -320,6 +332,47 @@ def test_smolvlm2_verify_event_multi_image_shedding_and_oom(
         yn_adapter.verify_event("ev-yn-3", frames[:2], "something")
     assert exc_bad_yn.value.code_str == "CV_VLM_003"
 
+    # max_frames == 1 on multi-frame clips must not ZeroDivisionError.
+    one_frame_adapter = SmolVLM2Adapter(device="cpu", response_format="vqa_yesno", max_frames=1)
+    one_frame_proc = _FakeVlmProcessor(["Yes."])
+    one_frame_adapter._processor = one_frame_proc
+    one_frame_adapter._model = _FakeVlmModel()
+    one_frame_out = one_frame_adapter.verify_event("ev-1f", frames[:4], "bicycles")
+    assert one_frame_out.verified is True
+    assert one_frame_proc.calls[1]["num_images"] == 1
+
+    # NaN logits & non-leading prefix text fall back cleanly to decoded verdict.
+    nan_proc = _FakeVlmProcessor(["No.", "Answer: No"])
+    nan_proc.tokenizer = _FakeTokenizer()  # type: ignore[attr-defined]
+    yn_adapter._processor = nan_proc
+    yn_adapter._model = _FakeLogitModel(
+        np.array([0.0, float("nan"), 1.0, 2.0, 0.5], dtype=np.float32),
+        np.array([[1, 2, 3, 3]], dtype=np.int64),
+    )
+    nan_no = yn_adapter.verify_event("ev-nan", frames[:2], "cat")
+    assert nan_no.verified is False
+    assert nan_no.confidence == pytest.approx(0.85)
+
+    yn_adapter._model = _FakeLogitModel(
+        np.array([0.0, 9.0, 9.0, 0.1, 0.1], dtype=np.float32),
+        np.array([[1, 2, 3, 3]], dtype=np.int64),
+    )
+    prefix_no = yn_adapter.verify_event("ev-prefix", frames[:2], "cat")
+    assert prefix_no.verified is False
+    assert prefix_no.confidence == pytest.approx(0.85)
+
+    # Fenced JSON under _JSON_PREFILL must not get double-prefixed with '{"reasoning": "'.
+    fence_proc = _FakeVlmProcessor(
+        [
+            '```json\n{"verified": true, "confidence": 0.9, '
+            '"reasoning": "fenced", "detected_attributes": []}\n```'
+        ]
+    )
+    adapter._processor = fence_proc
+    adapter._model = _FakeVlmModel()
+    fence_out = adapter.verify_event("ev-fence", frames[:2], "fenced")
+    assert fence_out.verified is True and fence_out.reasoning == "fenced"
+
     # CUDA OOM triggers record_oom_shedding -> SHEDDING + CV_VRAM_002.
     adapter._model = _FakeVlmModel(raise_exc=RuntimeError("CUDA out of memory during generate"))
     with pytest.raises(AppError) as exc_oom:
@@ -330,6 +383,7 @@ def test_smolvlm2_verify_event_multi_image_shedding_and_oom(
 
 
 def test_async_vlm_worker_sqlite_roundtrip_backpressure_and_stop(tmp_path: Path) -> None:
+    started = threading.Event()
     gate = threading.Event()
 
     class _SlowVlm:
@@ -339,6 +393,7 @@ def test_async_vlm_worker_sqlite_roundtrip_backpressure_and_stop(tmp_path: Path)
             frames_bgr: Any,
             question: str,
         ) -> VlmVerificationOutput:
+            started.set()
             gate.wait(timeout=2.0)
             return VlmVerificationOutput(
                 event_id=event_id,
@@ -360,7 +415,7 @@ def test_async_vlm_worker_sqlite_roundtrip_backpressure_and_stop(tmp_path: Path)
     try:
         # 1st task picked up by worker (blocks on gate), 2nd occupies queue(maxsize=1), 3rd drops!
         f1 = worker.submit("ev-1", frames, "q1")
-        time.sleep(0.05)
+        assert started.wait(timeout=1.0)
         f2 = worker.submit("ev-2", frames, "q2")
         with pytest.raises(AppError) as exc_full:
             worker.submit("ev-3", frames, "q3")
@@ -380,12 +435,34 @@ def test_async_vlm_worker_sqlite_roundtrip_backpressure_and_stop(tmp_path: Path)
         assert isinstance(fetched.verified, bool)
         assert fetched.detected_attributes == ("confirmed",)
         assert idx.get_vlm_verification("missing") is None
+
+        # Corrupted SQLite rows fail cleanly with CV_VLM_003.
+        with idx._lock, idx._db.transaction():
+            idx._db.execute(
+                "INSERT INTO vlm_verifications "
+                "(event_id, verified, confidence, reasoning, attrs_json, created_ts_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("ev-corrupt-ver", 2, 0.9, "bad", "[]", 1),
+            )
+            idx._db.execute(
+                "INSERT INTO vlm_verifications "
+                "(event_id, verified, confidence, reasoning, attrs_json, created_ts_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("ev-corrupt-attrs", 1, 0.9, "bad", "{not json", 1),
+            )
+        with pytest.raises(AppError) as exc_cv1:
+            idx.get_vlm_verification("ev-corrupt-ver")
+        assert exc_cv1.value.code_str == "CV_VLM_003"
+        with pytest.raises(AppError) as exc_cv2:
+            idx.get_vlm_verification("ev-corrupt-attrs")
+        assert exc_cv2.value.code_str == "CV_VLM_003"
     finally:
         worker.stop()
         idx.close()
 
 
-def test_async_vlm_worker_stop_fails_unstarted_futures_without_hanging() -> None:
+def test_async_vlm_worker_stop_fails_unstarted_futures_and_retries_vram() -> None:
+    started = threading.Event()
     blocker = threading.Event()
 
     class _BlockingVlm:
@@ -395,6 +472,7 @@ def test_async_vlm_worker_stop_fails_unstarted_futures_without_hanging() -> None
             frames_bgr: Any,
             question: str,
         ) -> VlmVerificationOutput:
+            started.set()
             blocker.wait(timeout=5.0)
             return VlmVerificationOutput(
                 event_id=event_id,
@@ -407,15 +485,98 @@ def test_async_vlm_worker_stop_fails_unstarted_futures_without_hanging() -> None
     frames = [np.zeros((16, 16, 3), dtype=np.uint8)]
     worker.start()
     f1 = worker.submit("ev-run", frames, "q1")
-    time.sleep(0.05)
+    assert started.wait(timeout=1.0)
     f2 = worker.submit("ev-queued", frames, "q2")
 
-    worker.stop(timeout_sec=0.1)
+    worker.stop(timeout_sec=0.05)
     with pytest.raises(AppError) as exc_leftover:
         f2.result(timeout=1.0)
     assert exc_leftover.value.code_str == "CV_VLM_002"
+    # Restart while old thread is still alive must fail cleanly instead of double-spawning.
+    with pytest.raises(AppError) as exc_alive:
+        worker.start()
+    assert exc_alive.value.code_str == "CV_VLM_002"
+
     blocker.set()
     f1.result(timeout=2.0)
+
+    # CV_VRAM_001 transient retry succeeds on 2nd attempt.
+    attempts = {"n": 0}
+
+    class _FlakyVramVlm:
+        def verify_event(
+            self,
+            event_id: str,
+            frames_bgr: Any,
+            question: str,
+        ) -> VlmVerificationOutput:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise AppError("CV_VRAM_001", "Transient VRAM hold")
+            return VlmVerificationOutput(
+                event_id=event_id,
+                verified=True,
+                confidence=0.9,
+                reasoning="recovered",
+            )
+
+    with AsyncVlmWorker(
+        _FlakyVramVlm(),
+        vram_retry_attempts=1,
+        vram_retry_delay_sec=0.0,
+    ) as retry_worker:
+        res = retry_worker.submit("ev-retry", frames, "q").result(timeout=2.0)
+        assert res.verified is True and attempts["n"] == 2
+
+
+def test_smolvlm2_load_fallback_and_load_oom(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_torch_and_pil(monkeypatch)
+    seen_local_only: list[bool] = []
+
+    class _LoadedModel:
+        def to(self, _dev: str) -> _LoadedModel:
+            return self
+
+        def eval(self) -> None:
+            return None
+
+    class _FakeAutoProc:
+        @staticmethod
+        def from_pretrained(_mid: str, *, local_files_only: bool = False) -> Any:
+            seen_local_only.append(local_files_only)
+            if local_files_only:
+                raise OSError("not in cache")
+            return _FakeVlmProcessor(["Yes."])
+
+    class _FakeAutoModel:
+        @staticmethod
+        def from_pretrained(_mid: str, **_kwargs: Any) -> _LoadedModel:
+            return _LoadedModel()
+
+    fake_tf = types.ModuleType("transformers")
+    fake_tf.AutoProcessor = _FakeAutoProc  # type: ignore[attr-defined]
+    fake_tf.AutoModelForImageTextToText = _FakeAutoModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    adapter = SmolVLM2Adapter(device="cpu", quantization="fp32")
+    adapter.load()
+    assert seen_local_only == [True, False]
+    assert adapter.active_quantization == "fp32"
+    assert adapter._processor.image_processor.do_image_splitting is False
+
+    # Load-time CUDA OOM emits CV_VRAM_002 + SHEDDING.
+    class _OomAutoModel:
+        @staticmethod
+        def from_pretrained(_mid: str, **_kwargs: Any) -> Any:
+            raise RuntimeError("CUDA out of memory while loading weights")
+
+    fake_tf.AutoModelForImageTextToText = _OomAutoModel  # type: ignore[attr-defined]
+    gov = VramBudgetGovernor(VramBudgetConfig())
+    oom_adapter = SmolVLM2Adapter(device="cpu", governor=gov)
+    with pytest.raises(AppError) as exc_oom:
+        oom_adapter.load()
+    assert exc_oom.value.code_str == "CV_VRAM_002"
+    assert gov.state == "SHEDDING"
 
 
 def test_distillation_trainer_student_save_load_and_metrics(tmp_path: Path) -> None:
@@ -473,6 +634,43 @@ def test_distillation_trainer_student_save_load_and_metrics(tmp_path: Path) -> N
     assert feat_one.shape == (6,)
     assert math.isclose(float(feat_one[3]), 0.0)
     assert np.all(np.isfinite(feat_one))
+
+    # Version / feature_dim / NaN guards on DistilledEventStudent.
+    bad_payload = json.loads(model_path.read_text())
+    bad_payload["version"] = 99
+    bad_path = tmp_path / "bad_student.json"
+    bad_path.write_text(json.dumps(bad_payload))
+    with pytest.raises(ValueError, match="version"):
+        DistilledEventStudent.load(bad_path)
+
+    with pytest.raises(ValueError, match="finite"):
+        DistilledEventStudent(
+            weights=np.full(6, float("nan")),
+            bias=0.0,
+            feature_mean=np.zeros(6),
+            feature_std=np.ones(6),
+            threshold=0.5,
+            logit_scale=10.0,
+            logit_bias=-2.0,
+        )
+
+    # Single-class & zero-variance feature fit must remain finite without throwing.
+    single_cls = [
+        DistillationSample(
+            event_id=f"sc-{i}",
+            frame_embs=np.ones((2, 64), dtype=np.float64),
+            query_emb=q,
+            teacher_output=VlmVerificationOutput(
+                event_id=f"sc-{i}",
+                verified=True,
+                confidence=0.9,
+                reasoning="same",
+            ),
+        )
+        for i in range(4)
+    ]
+    sc_student = trainer.fit(single_cls)
+    assert math.isfinite(sc_student.predict_proba(single_cls[0].frame_embs, q))
 
     # Zero-denominator event metric edge cases.
     all_tn = compute_event_metrics([False, False], [False, False])

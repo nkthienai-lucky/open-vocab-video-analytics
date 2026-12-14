@@ -5,16 +5,17 @@
     "hard_ceiling_mb": 6656
   },
   "vram_governor_soak": {
+    "governor_soak_ceiling_mb": 3500,
     "sam2_loaded_before_vlm": true,
     "mask_resident_mb_before_vlm": 1600,
     "sam2_loaded_during_vlm": false,
     "mask_resident_mb_during_vlm": 0,
     "peak_siglip_torch_mb": 1462.9,
-    "peak_siglip_nvml_mb": 4764,
+    "peak_siglip_nvml_mb": 1951,
     "peak_vlm_torch_mb": 1588.5,
-    "baseline_external_nvml_mb": 3069,
-    "peak_nvml_vram_mb": 4842,
-    "peak_delta_nvml_mb": 1773,
+    "baseline_external_nvml_mb": 256,
+    "peak_nvml_vram_mb": 2290,
+    "peak_delta_nvml_mb": 2034,
     "within_managed_ceiling": true,
     "within_physical_ceiling": true,
     "within_hard_ceiling_nvml": true
@@ -22,15 +23,15 @@
   "siglip2_calibration": {
     "logit_scale": 112.6689,
     "logit_bias": -16.7717,
-    "encode_ms_per_clip": 460.061
+    "encode_ms_per_clip": 565.523
   },
   "ablation_eval_45_clips": {
     "baseline_siglip2_threshold": {
       "runtime": "CPU score over SigLIP2 BF16 clip embeddings",
       "threshold": 0.05,
-      "mean_verify_latency_ms": 0.0086,
+      "mean_verify_latency_ms": 0.0088,
       "peak_torch_vram_mb": 1462.9,
-      "peak_nvml_vram_mb": 4764,
+      "peak_nvml_vram_mb": 1951,
       "tp": 8,
       "fp": 0,
       "tn": 30,
@@ -43,27 +44,27 @@
     "async_smolvlm2_teacher": {
       "model_id": "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
       "quantization": "nf4_4bit",
-      "mean_verify_latency_ms": 642.21,
+      "mean_verify_latency_ms": 547.86,
       "worker_completed": 90,
       "worker_failed": 0,
       "eval_parse_failures": 0,
       "eval_runtime_errors": 0,
       "sqlite_vlm_rows": 90,
       "peak_torch_vram_mb": 1588.5,
-      "peak_nvml_vram_mb": 4842,
+      "peak_nvml_vram_mb": 2290,
       "tp": 12,
-      "fp": 1,
-      "tn": 29,
+      "fp": 0,
+      "tn": 30,
       "fn": 3,
-      "precision": 0.9231,
+      "precision": 1.0,
       "recall": 0.8,
-      "event_f1": 0.8571,
-      "false_alarm_rate": 0.0333
+      "event_f1": 0.8889,
+      "false_alarm_rate": 0.0
     },
     "distilled_student_cpu": {
       "runtime": "CPU logistic student (0 MiB extra VRAM)",
-      "threshold": 0.5,
-      "mean_verify_latency_ms": 0.0931,
+      "threshold": 0.425,
+      "mean_verify_latency_ms": 0.0879,
       "peak_extra_vram_mb": 0,
       "tp": 13,
       "fp": 0,

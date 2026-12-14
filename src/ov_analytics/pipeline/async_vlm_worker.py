@@ -50,6 +50,8 @@ class AsyncVlmWorker:
             raise ValueError(f"vram_retry_attempts must be >= 0, got {vram_retry_attempts!r}")
         if isinstance(vram_retry_delay_sec, bool) or vram_retry_delay_sec < 0.0:
             raise ValueError(f"vram_retry_delay_sec must be >= 0.0, got {vram_retry_delay_sec!r}")
+        if not callable(created_ts_fn):
+            raise TypeError("created_ts_fn must be callable")
 
         self._vlm = vlm
         self._index = index
@@ -119,6 +121,11 @@ class AsyncVlmWorker:
         with self._state_lock:
             if self._running:
                 return
+            if self._thread is not None and self._thread.is_alive():
+                raise ov_error(
+                    "CV_VLM_002",
+                    "Previous AsyncVlmWorker thread is still shutting down; retry after completion",
+                )
             self._stopping = False
             self._running = True
             self._done_event.clear()
@@ -140,7 +147,7 @@ class AsyncVlmWorker:
             raise ValueError("event_id must be a non-blank string")
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be a non-blank string")
-        if not frames_bgr:
+        if len(frames_bgr) == 0:
             raise ValueError("frames_bgr must not be empty")
 
         fut: Future[VlmVerificationOutput] = Future()
@@ -181,12 +188,12 @@ class AsyncVlmWorker:
     def _run_loop(self) -> None:
         try:
             while True:
+                with self._state_lock:
+                    if self._stopping:
+                        return
                 try:
                     task = self._queue.get(timeout=0.05)
                 except queue.Empty:
-                    with self._state_lock:
-                        if self._stopping:
-                            return
                     continue
 
                 t0 = time.perf_counter()

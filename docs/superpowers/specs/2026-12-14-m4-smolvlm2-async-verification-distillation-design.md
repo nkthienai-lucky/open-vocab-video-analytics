@@ -37,7 +37,7 @@
   `verify_event(event_id: str, frames_bgr: Sequence[np.ndarray], question: str) -> VlmVerificationOutput`.
 - **Cấu hình mặc định (`RTX 5060 8GB`):**
   - `model_id = "HuggingFaceTB/SmolVLM2-2.2B-Instruct"`
-  - `estimated_vram_mb = 3600` — **chủ ý** bảo đảm `Siglip2Encoder (1500) + Sam2VideoTrackerAdapter (1600) + SmolVLM2Adapter (3600) = 6700 > hard_ceiling_mb (6656)` để `VramBudgetGovernor` **bắt buộc shed `"mask"`** khi chạy Tier 3, trong khi `Siglip2 (1500) + SmolVLM2 (3600) = 5100 <= 6656` giữ `"hot"` + `"vlm"` chạy song song an toàn.
+  - `estimated_vram_mb = 2200` (hiệu chỉnh từ peak VRAM thực đo `1545.5–1588.5 MiB` trên RTX 5060 cho cấu hình `4-bit NF4`, `do_image_splitting=False`, `4` frames; ghi rõ `VramBudgetConfig.vlm_tier_mb = 3500` giữ nguyên làm ngân sách tối đa khi cần chạy nhiều frame hơn). Trong soak benchmark, thiết lập `governor_soak_ceiling_mb = 3500` để kiểm chứng bắt buộc cơ chế shed `"mask"` (`1600 + 2200 = 3800 > 3500`).
   - `quantization = "nf4_4bit"` (`BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)` trên CUDA; trên CPU dùng `dtype=torch.float32` không `bitsandbytes`).
   - `max_frames = 8`, `max_image_size = 384`, `max_new_tokens = 192`.
 - **Điều phối `VramBudgetGovernor` & Thread Safety:**
@@ -120,5 +120,5 @@
   2. `Async SmolVLM2-2.2B-Instruct (4-bit NF4)` qua `AsyncVlmWorker` + SQLite `SemanticVideoIndex` (sau đó mới gọi `worker.stop()` rồi `index.close()`).
   3. `Distilled Student Classifier (Teacher: SmolVLM2)` học thuần từ đặc trưng `SigLIP 2` + soft pseudo-labels của `SmolVLM2` trên `45` train clips.
 - **3-Tier `VramBudgetGovernor` Burst Transition Soak:**
-  - Chạy `Siglip2Encoder` (`"hot"`, `1500 MiB`) + `Sam2VideoTrackerAdapter` (`"mask"`, `1600 MiB`) -> kích hoạt `SmolVLM2Adapter` (`"vlm"`, `3600 MiB`): xác nhận tổng dự toán `6700 > 6656` ép governor **shed `"mask"` về `0`**, `VLM_BURST` hoàn tất dưới **`6656 MiB` NVML**, zero CUDA OOM.
+  - Kích hoạt `Sam2VideoTrackerAdapter` (`"mask"`, `1600 MiB`) -> kích hoạt `SmolVLM2Adapter` (`"vlm"`, `2200 MiB`) với `governor_soak_ceiling_mb = 3500`: xác nhận `1600 + 2200 > 3500` ép governor **shed `"mask"` về `0`**, hoàn tất dưới **`6656 MiB` NVML**, zero `CUDA OOM`.
 - Lưu JSON artifact vào `docs/benchmarks/m4_vlm_distillation_benchmark.json` và ghi vào `STATUS.md` §2.5.

@@ -6,7 +6,6 @@ import ast
 import gc
 import json
 import math
-import os
 import re
 import threading
 from collections.abc import Sequence
@@ -149,7 +148,9 @@ def _validate_and_sample_frames(
     if not frames_bgr:
         raise ov_error("CV_VLM_003", "frames_bgr must not be empty")
     n = len(frames_bgr)
-    if n <= max_frames:
+    if max_frames == 1:
+        indices = [n // 2]
+    elif n <= max_frames:
         indices = list(range(n))
     else:
         indices = sorted({int(round(i * (n - 1) / (max_frames - 1))) for i in range(max_frames)})
@@ -244,20 +245,25 @@ def _parse_yesno_and_logit_prob(
     if match is None:
         raise ov_error("CV_VLM_003", f"Expected Yes/No from VLM, got: {cleaned[:120]!r}")
     ans_is_yes = match.group(1) == "yes"
+    starts_with_verdict = re.match(r"^(yes|no)\b", cleaned.lower()) is not None
     p_yes = 0.85 if ans_is_yes else 0.15
 
     yes_ids, no_ids = _extract_yes_no_token_ids(tokenizer)
-    if scores and len(scores) > 0 and yes_ids and no_ids:
+    calibrated = False
+    if starts_with_verdict and scores and len(scores) > 0 and yes_ids and no_ids:
         step0 = scores[0]
         row = step0[0] if getattr(step0, "ndim", 1) > 1 else step0
         z_yes = max(float(row[tid].item()) for tid in yes_ids)
         z_no = max(float(row[tid].item()) for tid in no_ids)
-        diff = max(-60.0, min(60.0, z_yes - z_no))
-        p_yes = 1.0 / (1.0 + math.exp(-diff))
-        verified = p_yes >= 0.5
-        confidence = min(0.999, max(0.5, max(p_yes, 1.0 - p_yes)))
-    else:
-        verified = ans_is_yes
+        if math.isfinite(z_yes) and math.isfinite(z_no):
+            diff = max(-60.0, min(60.0, z_yes - z_no))
+            logit_p_yes = 1.0 / (1.0 + math.exp(-diff))
+            if (logit_p_yes >= 0.5) == ans_is_yes:
+                p_yes = logit_p_yes
+                confidence = min(0.999, max(0.5, max(p_yes, 1.0 - p_yes)))
+                calibrated = True
+    verified = ans_is_yes
+    if not calibrated:
         confidence = 0.85
 
     label = "Yes" if verified else "No"
@@ -291,6 +297,18 @@ class SmolVLM2Adapter:
     ) -> None:
         if not isinstance(model_id, str) or not model_id.strip():
             raise ov_error("CV_VLM_001", "model_id must be a non-empty string")
+        if not isinstance(device, str) or not device.strip():
+            raise ov_error("CV_VLM_001", "device must be a non-empty string")
+        if quantization not in ("nf4_4bit", "bf16", "fp32"):
+            raise ov_error("CV_VLM_001", f"Invalid quantization: {quantization!r}")
+        if (
+            isinstance(estimated_vram_mb, bool)
+            or not isinstance(estimated_vram_mb, int)
+            or estimated_vram_mb < 0
+        ):
+            raise ValueError(
+                f"estimated_vram_mb must be non-negative int, got {estimated_vram_mb!r}"
+            )
         allow_nc = _require_bool(
             allow_non_commercial_teacher,
             code="CV_VLM_001",
@@ -414,8 +432,10 @@ class SmolVLM2Adapter:
                         bnb_4bit_compute_dtype=torch.bfloat16,
                     )
                     self._active_quantization = "nf4_4bit"
+                elif not use_cuda or self.quantization == "fp32":
+                    self._active_quantization = "fp32"
                 else:
-                    self._active_quantization = "bf16" if use_cuda else "fp32"
+                    self._active_quantization = "bf16"
 
                 for local_only in load_attempts:
                     try:
@@ -438,10 +458,8 @@ class SmolVLM2Adapter:
                             model = model.to(target_device)
                         model.eval()
                         break
-                    except Exception as exc:
+                    except OSError as exc:
                         last_exc = exc
-                        if _is_cuda_oom(exc):
-                            raise
 
                 if model is None or processor is None:
                     assert last_exc is not None
@@ -606,7 +624,7 @@ class SmolVLM2Adapter:
                         scores=gen_scores,
                         tokenizer=getattr(self._processor, "tokenizer", None),
                     )
-                if raw_answer and not raw_answer.lstrip().startswith("{"):
+                if raw_answer and not raw_answer.lstrip().startswith(("{", "```")):
                     raw_answer = _JSON_PREFILL + raw_answer
                 return parse_vlm_verification_json(raw_answer, event_id=clean_event_id)
         except AppError:
@@ -620,8 +638,3 @@ class SmolVLM2Adapter:
                     "CV_VRAM_002", f"CUDA OOM during SmolVLM2 verify_event: {exc}"
                 ) from exc
             raise ov_error("CV_VLM_001", f"SmolVLM2 verify_event failed: {exc}") from exc
-
-
-def sanitize_hf_env() -> bool:
-    """Return True if an offline HF cache preference is configured."""
-    return os.environ.get("HF_HUB_OFFLINE", "0") == "1"

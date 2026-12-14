@@ -413,13 +413,28 @@ class SemanticVideoIndex:
         if row is None:
             return None
         raw_verified = row[1]
-        if raw_verified not in (0, 1):
+        if (
+            isinstance(raw_verified, bool)
+            or not isinstance(raw_verified, int)
+            or raw_verified not in (0, 1)
+        ):
             raise ov_error(
                 "CV_VLM_003",
                 f"Corrupted SQLite verified value {raw_verified!r} for event_id={clean_id}",
             )
-        attrs_loaded = json.loads(str(row[4]))
-        attrs = tuple(str(item) for item in attrs_loaded) if isinstance(attrs_loaded, list) else ()
+        try:
+            attrs_loaded = json.loads(str(row[4]))
+        except json.JSONDecodeError as exc:
+            raise ov_error(
+                "CV_VLM_003",
+                f"Corrupted SQLite attrs_json for event_id={clean_id}: {exc}",
+            ) from exc
+        if not isinstance(attrs_loaded, list):
+            raise ov_error(
+                "CV_VLM_003",
+                f"Expected JSON list in attrs_json for event_id={clean_id}",
+            )
+        attrs = tuple(str(item) for item in attrs_loaded)
         return VlmVerificationOutput(
             event_id=str(row[0]),
             verified=bool(raw_verified),

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.optimize import minimize
+from scipy.special import expit
 
 from ov_analytics.index.semantic_store import calibrated_sigmoid_score
 from ov_analytics.schemas import VlmVerificationOutput
@@ -158,8 +159,18 @@ class DistilledEventStudent:
         sd = np.asarray(feature_std, dtype=np.float64).reshape(-1)
         if w.shape != (FEATURE_DIM,) or mu.shape != (FEATURE_DIM,) or sd.shape != (FEATURE_DIM,):
             raise ValueError(f"Student arrays must have shape ({FEATURE_DIM},)")
-        if not math.isfinite(bias) or not math.isfinite(threshold) or temperature <= 0.0:
-            raise ValueError("Non-finite bias/threshold or non-positive temperature")
+        if not np.all(np.isfinite(w)) or not np.all(np.isfinite(mu)) or not np.all(np.isfinite(sd)):
+            raise ValueError("Student weight/scaling arrays must be finite")
+        if (
+            not math.isfinite(bias)
+            or not math.isfinite(threshold)
+            or not math.isfinite(logit_scale)
+            or logit_scale <= 0.0
+            or not math.isfinite(logit_bias)
+            or not math.isfinite(temperature)
+            or temperature <= 0.0
+        ):
+            raise ValueError("Non-finite student parameters or invalid logit_scale/temperature")
 
         self.weights = w
         self.bias = float(bias)
@@ -181,6 +192,8 @@ class DistilledEventStudent:
 
     def predict_proba_from_features(self, features: np.ndarray) -> float:
         x = np.asarray(features, dtype=np.float64).reshape(-1)
+        if x.shape != (FEATURE_DIM,) or not np.all(np.isfinite(x)):
+            raise ValueError(f"features must be finite shape ({FEATURE_DIM},), got {x.shape}")
         z_norm = (x - self.feature_mean) / self.feature_std
         logit = (float(np.dot(self.weights, z_norm)) + self.bias) / self.temperature
         logit = max(-60.0, min(60.0, logit))
@@ -209,6 +222,12 @@ class DistilledEventStudent:
     @classmethod
     def load(cls, path: Path | str) -> DistilledEventStudent:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        if payload.get("version") != 1:
+            raise ValueError(f"Unsupported student artifact version: {payload.get('version')!r}")
+        if payload.get("feature_dim") != FEATURE_DIM:
+            raise ValueError(
+                f"Unsupported student feature_dim {payload.get('feature_dim')!r} != {FEATURE_DIM}"
+            )
         return cls(
             weights=np.asarray(payload["weights"], dtype=np.float64),
             bias=float(payload["bias"]),
@@ -277,12 +296,11 @@ class DistillationTrainer:
             w = params[:FEATURE_DIM]
             b = float(params[FEATURE_DIM])
             logits = (x_norm @ w + b) * inv_t
-            clipped_logits = np.clip(logits, -60.0, 60.0)
-            # Numerically stable BCE with soft targets: logaddexp(0, z) - y * z
-            bce = float(np.mean(np.logaddexp(0.0, clipped_logits) - soft_targets * clipped_logits))
+            # Exact numerically stable BCE with soft targets: logaddexp(0, z) - y * z
+            bce = float(np.mean(np.logaddexp(0.0, logits) - soft_targets * logits))
             loss = bce + 0.5 * self.l2_reg * float(np.dot(w, w))
 
-            probs = 1.0 / (1.0 + np.exp(-clipped_logits))
+            probs = np.asarray(expit(logits), dtype=np.float64)
             diff = (probs - soft_targets) * inv_t / n_samples
             grad_w = x_norm.T @ diff + self.l2_reg * w
             grad_b = float(np.sum(diff))

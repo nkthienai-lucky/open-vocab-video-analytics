@@ -68,11 +68,12 @@ def _sample_sequence_frames(seq_dir: Path, num_frames: int = 6) -> list[np.ndarr
     if not img_files:
         raise FileNotFoundError(f"No JPG frames found under {seq_dir}")
     n = len(img_files)
-    indices = (
-        list(range(n))
-        if n <= num_frames
-        else sorted({int(round(i * (n - 1) / (num_frames - 1))) for i in range(num_frames)})
-    )
+    if num_frames == 1:
+        indices = [n // 2]
+    elif n <= num_frames:
+        indices = list(range(n))
+    else:
+        indices = sorted({int(round(i * (n - 1) / (num_frames - 1))) for i in range(num_frames)})
     frames: list[np.ndarray] = []
     for idx in indices:
         img = cv2.imread(str(img_files[idx]))
@@ -101,10 +102,17 @@ def _build_split_queries(
                 "ground_truth": True,
             }
         )
-        # Pick 2 negatives strictly outside seq's super-group (avoid human overlap).
+        # Symmetric human/vehicle super-group exclusions to prevent any label overlap.
         excluded = {group}
-        if group.startswith("human_"):
-            excluded.update({"human_motion", "human_activity", "air_water_sports", "two_wheelers"})
+        human_related = {"human_motion", "human_activity", "air_water_sports", "two_wheelers"}
+        if group in human_related:
+            excluded.update(human_related)
+        if seq == "soapbox":
+            excluded.update(human_related)
+        if group == "human_activity":
+            excluded.add(
+                "cars"
+            )  # Avoid matching loading ("people near a vehicle") onto soapbox/cars.
         neg_candidates = [
             other
             for other in sorted(_SEQUENCE_CATALOG)
@@ -379,6 +387,7 @@ def main() -> None:
             "hard_ceiling_mb": 6656,
         },
         "vram_governor_soak": {
+            "governor_soak_ceiling_mb": 3500,
             "sam2_loaded_before_vlm": sam2_loaded_before_vlm,
             "mask_resident_mb_before_vlm": mask_resident_before_vlm,
             "sam2_loaded_during_vlm": sam2_loaded_during_vlm,
