@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -13,12 +14,14 @@ from cv_edge_sdk.ingest.motion_gate import MotionGate
 from cv_edge_sdk.ingest.protocol import VideoFrame, VideoSourceProtocol
 from cv_edge_sdk.observability.logging import StructuredLogger, get_logger
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
+from cv_edge_sdk.tracking.cmc import SparseFlowCMC
 from cv_edge_sdk.tracking.tracker import UnifiedTracker
 from cv_edge_sdk.tracking.types import RawDetection, TrackOutput
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder, BaseOpenVocabGrounder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
 from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
 from ov_analytics.runtime.vram_governor import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
 
@@ -108,6 +111,19 @@ class HotPathPipeline:
         self._max_raw_track_id = 0
 
         self._motion_gate = MotionGate(config.motion_gate)
+        self._cmc = SparseFlowCMC(config.cmc) if config.enable_cmc else None
+        self._reid = (
+            AppearanceReIdLinker(
+                cos_threshold=config.reid_cos_threshold,
+                max_gap_frames=config.reid_max_gap_frames,
+                max_center_dist_ratio=config.reid_max_center_dist_ratio,
+                ema_alpha=config.reid_ema_alpha,
+            )
+            if config.enable_reid_recovery
+            else None
+        )
+        self._last_foreground_boxes: list[tuple[float, float, float, float]] = []
+        self._frames_since_ground = config.keyframe_interval
         self._tracker = UnifiedTracker(
             config.tracker,
             backend=self._tracker_backend,
@@ -116,9 +132,15 @@ class HotPathPipeline:
         self._labels = DynamicLabelRegistry()
 
     def reset_tracking(self) -> None:
-        """Atomically reset MotionGate, UnifiedTracker, and label registry across scene cuts."""
+        """Atomically reset MotionGate, CMC, Re-ID linker, tracker, and labels."""
         with self._lock:
             self._motion_gate.reset()
+            if self._cmc is not None:
+                self._cmc.reset()
+            if self._reid is not None:
+                self._reid.reset()
+            self._last_foreground_boxes = []
+            self._frames_since_ground = self.config.keyframe_interval
             self._tracker.reset()
             self._labels = DynamicLabelRegistry()
             self._track_id_offset += self._max_raw_track_id
@@ -188,7 +210,29 @@ class HotPathPipeline:
 
         with self._lock:
             gate_decision = self._motion_gate.evaluate(frame.frame_bgr)
-            is_keyframe = (frame.frame_idx % self.config.keyframe_interval) == 0
+            affine_warp: np.ndarray | None = None
+            if self._cmc is not None:
+                affine_warp = self._cmc.estimate(
+                    frame.frame_bgr,
+                    mask_boxes=self._last_foreground_boxes,
+                    frame_id=frame.frame_idx,
+                    ts_ms=frame.ts_ms,
+                )
+
+            effective_stride = self.config.keyframe_interval
+            if self.config.adaptive_keyframe_stride:
+                shift_px = (
+                    math.hypot(float(affine_warp[0, 2]), float(affine_warp[1, 2]))
+                    if affine_warp is not None
+                    else 0.0
+                )
+                if self._tracker.pending_track_count > 0 or shift_px > 0.02 * float(max(w, h)):
+                    effective_stride = min(
+                        self.config.keyframe_interval,
+                        self.config.adaptive_min_stride,
+                    )
+
+            is_keyframe = (self._frames_since_ground + 1) >= effective_stride
             should_ground = gate_decision.reason in ("warmup", "periodic_refresh") or (
                 gate_decision.should_run_detector and is_keyframe
             )
@@ -198,14 +242,17 @@ class HotPathPipeline:
             raw_tracks: list[TrackOutput]
 
             if not should_ground:
+                self._frames_since_ground += 1
                 raw_tracks = self._tracker.predict_only(
                     frame.frame_idx,
                     frame.ts_ms,
                     frame_wh=(w, h),
                     is_stride_skip=True,
+                    affine_warp=affine_warp,
                 )
             else:
                 ran_grounder = True
+                self._frames_since_ground = 0
                 with self._governor.acquire_tier("hot"):
                     detections = self._grounder.ground(
                         frame.frame_bgr,
@@ -225,7 +272,12 @@ class HotPathPipeline:
                     frame.frame_idx,
                     frame.ts_ms,
                     frame_wh=(w, h),
+                    affine_warp=affine_warp,
                 )
+
+            self._last_foreground_boxes = [
+                trk.xyxy for trk in raw_tracks if trk.time_since_update <= 2
+            ]
 
             if raw_tracks:
                 self._max_raw_track_id = max(
@@ -246,6 +298,17 @@ class HotPathPipeline:
                 if crops:
                     with self._governor.acquire_tier("hot"):
                         embeddings = self._encoder.encode_crops(crops)
+                    if self._reid is not None:
+                        valid_tracks = self._reid.resolve_and_update(
+                            valid_tracks,
+                            embeddings,
+                            frame_idx=frame.frame_idx,
+                            frame_wh=(w, h),
+                            live_raw_ids=[
+                                trk.track_id for trk in tracks if trk.time_since_update > 0
+                            ],
+                        )
+                        tracks = self._reid.remap_tracks(tracks)
                     for trk, emb in zip(valid_tracks, embeddings, strict=True):
                         self._index.upsert_observation(
                             track_id=trk.track_id,
@@ -258,6 +321,17 @@ class HotPathPipeline:
                             embedding=emb,
                         )
                         indexed_count += 1
+                elif self._reid is not None:
+                    self._reid.resolve_and_update(
+                        [],
+                        np.empty((0, self.config.embedding_dim), dtype=np.float32),
+                        frame_idx=frame.frame_idx,
+                        frame_wh=(w, h),
+                        live_raw_ids=[trk.track_id for trk in tracks],
+                    )
+                    tracks = self._reid.remap_tracks(tracks)
+            elif self._reid is not None:
+                tracks = self._reid.remap_tracks(tracks)
 
             jpeg_bytes: bytes | None = None
             if self._publish_jpeg:

@@ -1,0 +1,399 @@
+"""Unit and integration-style tests for P0-P2 tracking upgrades (NMS, CMC, Re-ID)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import cv2
+import numpy as np
+from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
+from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.tracking.types import TrackOutput
+
+from ov_analytics.adapters.owlv2 import filter_and_nms_detections
+from ov_analytics.adapters.protocols import SyntheticEmbeddingEncoder
+from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.pipeline.hot_path import HotPathPipeline
+from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
+
+
+def _make_track(
+    track_id: int,
+    xyxy: tuple[float, float, float, float],
+    *,
+    class_id: int = 0,
+    conf: float = 0.85,
+) -> TrackOutput:
+    return TrackOutput(
+        track_id=track_id,
+        xyxy=xyxy,
+        conf=conf,
+        class_id=class_id,
+        age_frames=3,
+        time_since_update=0,
+        hits=3,
+        foot_xy=(0.5 * (xyxy[0] + xyxy[2]), xyxy[3]),
+        is_occluded=False,
+    )
+
+
+def test_filter_and_nms_detections_suppresses_duplicates_keeps_nested() -> None:
+    dets = [
+        # Two overlapping 'car' boxes -> only 0.90 survives.
+        OpenVocabDetection(
+            xyxy=(100.0, 100.0, 220.0, 200.0), conf=0.90, label="car", prompt_index=0
+        ),
+        OpenVocabDetection(
+            xyxy=(104.0, 102.0, 218.0, 198.0), conf=0.72, label="car", prompt_index=0
+        ),
+        # Cross-class duplicate 'truck' on nearly the exact same region -> suppressed.
+        OpenVocabDetection(
+            xyxy=(102.0, 100.0, 222.0, 202.0), conf=0.65, label="truck", prompt_index=1
+        ),
+        # Large 'person' + nested 'helmet' (low IoU) -> both preserved.
+        OpenVocabDetection(
+            xyxy=(300.0, 80.0, 420.0, 340.0), conf=0.88, label="person", prompt_index=2
+        ),
+        OpenVocabDetection(
+            xyxy=(335.0, 85.0, 385.0, 125.0), conf=0.80, label="helmet", prompt_index=3
+        ),
+        # Degenerate tiny box (< 64 px) -> rejected.
+        OpenVocabDetection(xyxy=(10.0, 10.0, 15.0, 15.0), conf=0.99, label="car", prompt_index=0),
+        # Full-frame box (> 92% of 640x480) -> rejected.
+        OpenVocabDetection(xyxy=(0.0, 0.0, 635.0, 475.0), conf=0.95, label="car", prompt_index=0),
+    ]
+
+    kept = filter_and_nms_detections(dets, (640, 480), max_detections=5)
+    labels = [(d.label, round(d.conf, 2)) for d in kept]
+    assert labels == [("car", 0.90), ("person", 0.88), ("helmet", 0.80)]
+
+    capped = filter_and_nms_detections(dets, (640, 480), max_detections=2)
+    assert len(capped) == 2
+
+
+class _ScriptedGrounder:
+    def __init__(self, script: dict[int, list[OpenVocabDetection]]) -> None:
+        self._script = script
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        _ = frame_bgr, prompts, score_threshold
+        # Match against caller-specified frame step encoded in top-left pixel marker.
+        key = int(frame_bgr[0, 0, 0])
+        return list(self._script.get(key, []))
+
+
+class _ScriptedEncoder:
+    dim = 768
+
+    def __init__(self, key_to_vec: dict[int, np.ndarray]) -> None:
+        self._key_to_vec = key_to_vec
+
+    def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
+        out = np.zeros((len(crops_bgr), self.dim), dtype=np.float32)
+        for idx, crop in enumerate(crops_bgr):
+            # Pick prototype using mean blue channel bucket written on crop.
+            code = int(round(float(np.mean(crop[:, :, 0])) / 50.0))
+            vec = self._key_to_vec.get(code)
+            if vec is None:
+                vec = np.ones(self.dim, dtype=np.float32)
+            out[idx] = vec / np.linalg.norm(vec)
+        return out
+
+    def encode_text(self, texts: Sequence[str]) -> np.ndarray:
+        return np.ones((len(texts), self.dim), dtype=np.float32) / np.sqrt(self.dim)
+
+
+def test_open_vocab_preset_suppresses_blip_and_handles_label_oscillation(tmp_path: Path) -> None:
+    script = {
+        # Frame 0: single-frame false blip below instant_confirm_conf (0.55) -> never confirmed.
+        0: [
+            OpenVocabDetection(
+                xyxy=(20.0, 20.0, 80.0, 80.0), conf=0.35, label="cow", prompt_index=0
+            )
+        ],
+        # Frames 2, 4, 6: oscillating label between 'cow' and 'cattle' on same box -> 1 track ID.
+        2: [
+            OpenVocabDetection(
+                xyxy=(150.0, 120.0, 260.0, 240.0), conf=0.62, label="cow", prompt_index=0
+            )
+        ],
+        4: [
+            OpenVocabDetection(
+                xyxy=(156.0, 122.0, 266.0, 242.0), conf=0.58, label="cattle", prompt_index=1
+            )
+        ],
+        6: [
+            OpenVocabDetection(
+                xyxy=(160.0, 124.0, 270.0, 244.0), conf=0.64, label="cow", prompt_index=0
+            )
+        ],
+    }
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-osc",
+        keyframe_interval=2,
+        enable_cmc=False,
+        enable_reid_recovery=False,
+        adaptive_keyframe_stride=False,
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    index = SemanticVideoIndex(tmp_path / "osc.db", embedding_dim=768, gallery_backend="numpy")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ScriptedGrounder(script),
+        encoder=SyntheticEmbeddingEncoder(dim=768),
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    try:
+        for idx in range(7):
+            frame_bgr = np.full((320, 480, 3), 60, dtype=np.uint8)
+            frame_bgr[0, 0, 0] = idx
+            res = pipeline.process_frame(
+                VideoFrame(frame_idx=idx, ts_ms=idx * 50, frame_bgr=frame_bgr, cam_id="cam-osc"),
+                ["cow", "cattle"],
+                score_threshold=0.22,
+            )
+            if idx == 0:
+                assert res.tracks == ()
+        assert index.track_count() == 1
+    finally:
+        index.close()
+
+
+def test_hot_path_cmc_and_adaptive_stride_on_panning_scene(tmp_path: Path) -> None:
+    rng = np.random.default_rng(42)
+    world_w, world_h = 800, 320
+    view_w = 480
+    canvas = np.full((world_h, world_w, 3), 40, dtype=np.uint8)
+    # Paint static textured background features so Lucas-Kanade CMC tracks camera pan accurately.
+    for _ in range(180):
+        cx = int(rng.integers(15, world_w - 15))
+        cy = int(rng.integers(15, world_h - 15))
+        r = int(rng.integers(3, 8))
+        color = tuple(int(v) for v in rng.integers(90, 245, size=3))
+        cv2.circle(canvas, (cx, cy), r, color, -1)
+
+    # Target sits fixed in world coordinates while camera pans right by +14 px/frame.
+    world_box = (320.0, 90.0, 420.0, 210.0)
+    script: dict[int, list[OpenVocabDetection]] = {}
+    for fidx in range(12):
+        pan_x = fidx * 14
+        x1 = world_box[0] - pan_x
+        x2 = world_box[2] - pan_x
+        script[fidx] = [
+            OpenVocabDetection(
+                xyxy=(x1, world_box[1], x2, world_box[3]),
+                conf=0.72,
+                label="horse",
+                prompt_index=0,
+            )
+        ]
+
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-pan",
+        keyframe_interval=5,
+        adaptive_keyframe_stride=True,
+        adaptive_min_stride=2,
+        enable_cmc=True,
+        enable_reid_recovery=False,
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    index = SemanticVideoIndex(tmp_path / "pan.db", embedding_dim=768, gallery_backend="numpy")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ScriptedGrounder(script),
+        encoder=SyntheticEmbeddingEncoder(dim=768),
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    try:
+        grounded = 0
+        for fidx in range(12):
+            pan_x = fidx * 14
+            crop_view = canvas[:, pan_x : pan_x + view_w].copy()
+            # Draw foreground red block in world coords; encode step index at (0,0).
+            bx1 = int(world_box[0] - pan_x)
+            bx2 = int(world_box[2] - pan_x)
+            crop_view[int(world_box[1]) : int(world_box[3]), bx1:bx2] = (30, 30, 220)
+            crop_view[0, 0, 0] = fidx
+            res = pipeline.process_frame(
+                VideoFrame(frame_idx=fidx, ts_ms=fidx * 50, frame_bgr=crop_view, cam_id="cam-pan"),
+                ["horse"],
+                score_threshold=0.22,
+            )
+            if res.ran_grounder:
+                grounded += 1
+
+        # Adaptive stride drops from 5 down to <=2 under strong pan; CMC preserves 1 track ID.
+        assert grounded >= 5
+        assert index.track_count() == 1
+    finally:
+        index.close()
+
+
+def test_appearance_reid_linker_recovery_guards_and_reset() -> None:
+    linker = AppearanceReIdLinker(cos_threshold=0.78, max_gap_frames=20, max_center_dist_ratio=0.40)
+    e1 = np.zeros(768, dtype=np.float32)
+    e1[0] = 1.0
+    e2 = np.zeros(768, dtype=np.float32)
+    e2[1] = 1.0
+
+    # Frame 0: track 1 and track 2 appear.
+    out0 = linker.resolve_and_update(
+        [_make_track(1, (50.0, 50.0, 130.0, 150.0)), _make_track(2, (350.0, 50.0, 430.0, 150.0))],
+        np.stack([e1, e2]),
+        frame_idx=0,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out0] == [1, 2]
+
+    # Frame 5: track 1 disappears.
+    linker.resolve_and_update(
+        [_make_track(2, (355.0, 50.0, 435.0, 150.0))],
+        np.stack([e2]),
+        frame_idx=5,
+        frame_wh=(640, 480),
+    )
+
+    # Frame 10: two new candidates compete for lost track 1:
+    # raw 3 has 0.99 cosine close to lost 1; raw 4 has dissimilar embedding e3.
+    e_close = np.zeros(768, dtype=np.float32)
+    e_close[0] = 0.99
+    e_close[2] = 0.14
+    e3 = np.zeros(768, dtype=np.float32)
+    e3[3] = 1.0
+    out10 = linker.resolve_and_update(
+        [
+            _make_track(2, (360.0, 50.0, 440.0, 150.0)),
+            _make_track(3, (70.0, 55.0, 150.0, 155.0)),
+            _make_track(4, (200.0, 200.0, 280.0, 300.0)),
+        ],
+        np.stack([e2, e_close, e3]),
+        frame_idx=10,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out10] == [2, 1, 4]
+
+    # Excessive spatial jump rejects even an identical embedding.
+    linker.resolve_and_update(
+        [_make_track(2, (360.0, 50.0, 440.0, 150.0))],
+        np.stack([e2]),
+        frame_idx=15,
+        frame_wh=(640, 480),
+    )
+    out20 = linker.resolve_and_update(
+        [_make_track(2, (360.0, 50.0, 440.0, 150.0)), _make_track(5, (520.0, 360.0, 600.0, 460.0))],
+        np.stack([e2, e1]),
+        frame_idx=20,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out20] == [2, 5]
+
+    linker.reset()
+    out_after_reset = linker.resolve_and_update(
+        [_make_track(9, (70.0, 55.0, 150.0, 155.0))],
+        np.stack([e1]),
+        frame_idx=22,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out_after_reset] == [9]
+
+
+def test_hot_path_reid_recovers_canonical_id_and_resets_cleanly(tmp_path: Path) -> None:
+    proto1 = np.zeros(768, dtype=np.float32)
+    proto1[10] = 1.0
+    proto2 = np.zeros(768, dtype=np.float32)
+    proto2[20] = 1.0
+
+    script = {
+        # Frame 0: car at left.
+        0: [
+            OpenVocabDetection(
+                xyxy=(40.0, 100.0, 140.0, 200.0), conf=0.80, label="car", prompt_index=0
+            )
+        ],
+        # Frame 1-2: missed occlusion (tracker buffer = 1 so track expires before frame 3).
+        # Frame 3: re-appears shifted 140 px (zero IoU overlap, within 0.40 * diag).
+        3: [
+            OpenVocabDetection(
+                xyxy=(180.0, 100.0, 280.0, 200.0), conf=0.82, label="car", prompt_index=0
+            )
+        ],
+        # Frame 5 (post reset): different object at same spot -> must not link to pre-reset track.
+        5: [
+            OpenVocabDetection(
+                xyxy=(180.0, 100.0, 280.0, 200.0), conf=0.82, label="car", prompt_index=0
+            )
+        ],
+    }
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-reid",
+        keyframe_interval=1,
+        adaptive_keyframe_stride=False,
+        enable_cmc=False,
+        enable_reid_recovery=True,
+        reid_cos_threshold=0.80,
+        tracker=PipelineConfig.for_open_vocab("x").tracker.model_copy(
+            update={"lost_track_buffer_frames": 1, "min_lost_buffer_frames": 1}
+        ),
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    index = SemanticVideoIndex(tmp_path / "reid.db", embedding_dim=768, gallery_backend="numpy")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ScriptedGrounder(script),
+        encoder=_ScriptedEncoder({1: proto1, 2: proto2}),
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    try:
+        frame0 = np.full((320, 480, 3), 50, dtype=np.uint8)
+        frame0[0, 0, 0] = 0
+        res0 = pipeline.process_frame(
+            VideoFrame(frame_idx=0, ts_ms=0, frame_bgr=frame0, cam_id="cam-reid"), ["car"]
+        )
+        assert len(res0.tracks) == 1
+        first_id = res0.tracks[0].track_id
+
+        for empty_idx in (1, 2):
+            f_miss = np.full((320, 480, 3), 50, dtype=np.uint8)
+            f_miss[0, 0, 0] = empty_idx
+            pipeline.process_frame(
+                VideoFrame(
+                    frame_idx=empty_idx, ts_ms=empty_idx * 50, frame_bgr=f_miss, cam_id="cam-reid"
+                ),
+                ["car"],
+            )
+
+        frame3 = np.full((320, 480, 3), 50, dtype=np.uint8)
+        frame3[0, 0, 0] = 3
+        res3 = pipeline.process_frame(
+            VideoFrame(frame_idx=3, ts_ms=150, frame_bgr=frame3, cam_id="cam-reid"), ["car"]
+        )
+        assert len(res3.tracks) == 1
+        assert res3.tracks[0].track_id == first_id
+        assert index.track_count() == 1
+
+        # Reset must wipe both tracker and Re-ID prototypes cleanly.
+        pipeline.reset_tracking()
+        frame5 = np.full((320, 480, 3), 50, dtype=np.uint8)
+        frame5[0, 0, 0] = 5
+        res5 = pipeline.process_frame(
+            VideoFrame(frame_idx=5, ts_ms=250, frame_bgr=frame5, cam_id="cam-reid"), ["car"]
+        )
+        assert len(res5.tracks) == 1
+        assert res5.tracks[0].track_id != first_id
+        assert index.track_count() == 2
+    finally:
+        index.close()

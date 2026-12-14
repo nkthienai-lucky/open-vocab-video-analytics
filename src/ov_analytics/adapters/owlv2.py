@@ -25,6 +25,104 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     return "out of memory" in msg or "cudaerrormemoryallocation" in msg
 
 
+def _greedy_nms_indices(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    iou_threshold: float,
+) -> list[int]:
+    """Return surviving indices under greedy IoU NMS for descending-score boxes."""
+    n = int(boxes.shape[0])
+    if n == 0:
+        return []
+    if iou_threshold >= 1.0:
+        return list(range(n))
+
+    x1 = boxes[:, 0]
+    y1 = boxes[:, 1]
+    x2 = boxes[:, 2]
+    y2 = boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = np.argsort(-scores, kind="stable")
+
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[i] + areas[rest] - inter
+        iou = np.where(union > 0.0, inter / union, 0.0)
+        order = rest[iou < iou_threshold]
+    return keep
+
+
+def filter_and_nms_detections(
+    detections: Sequence[OpenVocabDetection],
+    frame_wh: tuple[int, int],
+    *,
+    iou_nms: float = 0.50,
+    class_agnostic_nms_iou: float = 0.65,
+    min_box_area_px: float = 64.0,
+    max_box_area_ratio: float = 0.92,
+    max_detections: int = 40,
+) -> list[OpenVocabDetection]:
+    """Filter degenerate boxes and apply per-class + class-agnostic greedy NMS."""
+    if max_detections < 1:
+        raise ValueError(f"max_detections must be >= 1, got {max_detections}")
+    w, h = frame_wh
+    if w <= 0 or h <= 0:
+        return []
+
+    frame_area = float(w) * float(h)
+    max_area = float(max_box_area_ratio) * frame_area
+
+    filtered: list[OpenVocabDetection] = []
+    for det in detections:
+        x1, y1, x2, y2 = det.xyxy
+        area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        if area < min_box_area_px or area > max_area:
+            continue
+        filtered.append(det)
+
+    if not filtered:
+        return []
+
+    filtered.sort(key=lambda d: -d.conf)
+
+    # 1. Per-class NMS suppresses dense overlapping proposals of the same label.
+    by_label: dict[str, list[int]] = {}
+    for idx, det in enumerate(filtered):
+        by_label.setdefault(det.label, []).append(idx)
+
+    per_class_keep: list[int] = []
+    for label_indices in by_label.values():
+        boxes = np.asarray([filtered[i].xyxy for i in label_indices], dtype=np.float64)
+        scores = np.asarray([filtered[i].conf for i in label_indices], dtype=np.float64)
+        kept_local = _greedy_nms_indices(boxes, scores, iou_nms)
+        per_class_keep.extend(label_indices[k] for k in kept_local)
+
+    per_class_keep.sort(key=lambda idx: -filtered[idx].conf)
+    stage1 = [filtered[idx] for idx in per_class_keep]
+
+    # 2. Class-agnostic NMS deduplicates multi-label synonyms on the same object
+    #    while preserving small nested parts (e.g., helmet inside person has low IoU).
+    if class_agnostic_nms_iou < 1.0 and len(stage1) > 1:
+        boxes_all = np.asarray([d.xyxy for d in stage1], dtype=np.float64)
+        scores_all = np.asarray([d.conf for d in stage1], dtype=np.float64)
+        kept_global = _greedy_nms_indices(boxes_all, scores_all, class_agnostic_nms_iou)
+        stage2 = [stage1[k] for k in kept_global]
+    else:
+        stage2 = stage1
+
+    return stage2[:max_detections]
+
+
 class Owlv2Adapter:
     """Open-vocab detector wrapping google/owlv2-base-patch16-ensemble (Apache-2.0)."""
 
@@ -36,13 +134,35 @@ class Owlv2Adapter:
         max_prompts_per_call: int = 15,
         estimated_vram_mb: int = 800,
         governor: VramBudgetGovernor | None = None,
+        iou_nms: float = 0.50,
+        class_agnostic_nms_iou: float = 0.65,
+        min_box_area_px: float = 64.0,
+        max_box_area_ratio: float = 0.92,
+        max_detections: int = 40,
     ) -> None:
         if max_prompts_per_call < 1:
             raise ValueError(f"max_prompts_per_call must be >= 1, got {max_prompts_per_call}")
+        if not (0.0 < iou_nms <= 1.0):
+            raise ValueError(f"iou_nms must be in (0.0, 1.0], got {iou_nms}")
+        if not (0.0 < class_agnostic_nms_iou <= 1.0):
+            raise ValueError(
+                f"class_agnostic_nms_iou must be in (0.0, 1.0], got {class_agnostic_nms_iou}"
+            )
+        if min_box_area_px < 0.0:
+            raise ValueError(f"min_box_area_px must be >= 0, got {min_box_area_px}")
+        if not (0.0 < max_box_area_ratio <= 1.0):
+            raise ValueError(f"max_box_area_ratio must be in (0.0, 1.0], got {max_box_area_ratio}")
+        if max_detections < 1:
+            raise ValueError(f"max_detections must be >= 1, got {max_detections}")
         self.model_id = model_id
         self.device = device
         self.max_prompts_per_call = max_prompts_per_call
         self.estimated_vram_mb = estimated_vram_mb
+        self.iou_nms = iou_nms
+        self.class_agnostic_nms_iou = class_agnostic_nms_iou
+        self.min_box_area_px = min_box_area_px
+        self.max_box_area_ratio = max_box_area_ratio
+        self.max_detections = max_detections
         self._governor = governor
         self._processor: Any = None
         self._model: Any = None
@@ -251,4 +371,12 @@ class Owlv2Adapter:
                 raise ov_error("CV_VRAM_002", f"CUDA OOM in OWLv2: {exc}") from exc
             raise ov_error("CV_GROUND_002", f"OWLv2 inference failed: {exc}") from exc
 
-        return detections
+        return filter_and_nms_detections(
+            detections,
+            (w, h),
+            iou_nms=self.iou_nms,
+            class_agnostic_nms_iou=self.class_agnostic_nms_iou,
+            min_box_area_px=self.min_box_area_px,
+            max_box_area_ratio=self.max_box_area_ratio,
+            max_detections=self.max_detections,
+        )
