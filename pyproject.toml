@@ -96,6 +96,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
 "src/ov_analytics/adapters/sam2_tracker.py" = ["TID251"]
 "src/ov_analytics/adapters/siglip2.py" = ["TID251"]
 "src/ov_analytics/adapters/smolvlm2.py" = ["TID251"]
+"src/ov_analytics/runtime/multi_tensor_runner.py" = ["TID251"]
 
 [tool.mypy]
 python_version = "3.12"

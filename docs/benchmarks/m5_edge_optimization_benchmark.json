@@ -1,0 +1,134 @@
+{
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "hard_ceiling_mb": 6656,
+    "onnx_mb": 354.55,
+    "trt_fp16_engine_mb": 181.06
+  },
+  "siglip2_vision_224": {
+    "num_frames": 64,
+    "batch_size": 8,
+    "tensor_only": {
+      "pytorch_bf16": {
+        "fps": 496.93,
+        "mean_latency_ms": 2.012,
+        "peak_torch_vram_mb": 1481.7,
+        "peak_nvml_vram_mb": 2524
+      },
+      "onnx_cuda": {
+        "fps": 250.81,
+        "mean_latency_ms": 3.987,
+        "peak_nvml_vram_mb": 1504,
+        "speedup_vs_pytorch": 0.5,
+        "min_cosine_vs_pytorch": 0.999668,
+        "gate_passed": true
+      },
+      "trt_fp16": {
+        "fps": 1073.01,
+        "mean_latency_ms": 0.932,
+        "peak_nvml_vram_mb": 1254,
+        "speedup_vs_pytorch": 2.16,
+        "speedup_vs_onnx": 4.28,
+        "backend_min_cosine_vs_onnx": 0.999916,
+        "backend_mean_cosine_vs_onnx": 0.999981,
+        "backend_max_abs_diff_vs_onnx": 0.001759,
+        "backend_gate_passed": true
+      }
+    },
+    "e2e_crops_854x480": {
+      "pytorch_bf16_pil": {
+        "fps": 227.76,
+        "mean_latency_ms": 4.391,
+        "peak_nvml_vram_mb": 2524
+      },
+      "onnx_cuda_opencv": {
+        "fps": 172.48,
+        "mean_latency_ms": 5.798,
+        "peak_nvml_vram_mb": 1504,
+        "speedup_vs_pytorch": 0.76,
+        "e2e_min_cosine_sim": 0.975977,
+        "e2e_mean_cosine_sim": 0.990223,
+        "e2e_gate_passed": true
+      },
+      "trt_fp16_opencv": {
+        "fps": 380.49,
+        "mean_latency_ms": 2.628,
+        "peak_nvml_vram_mb": 1254,
+        "speedup_vs_pytorch": 1.67,
+        "e2e_min_cosine_sim": 0.975794,
+        "e2e_mean_cosine_sim": 0.99021,
+        "e2e_gate_passed": true
+      }
+    }
+  },
+  "multi_tensor_runner_parity": {
+    "inputs": [
+      "x(4,16)",
+      "y(4,16)"
+    ],
+    "outputs": [
+      "sum_proj(4,16)",
+      "diff_act(4,16)"
+    ],
+    "sum_proj_min_cosine_sim": 1.0,
+    "sum_proj_raw_max_abs_diff": 0.00148,
+    "diff_act_raw_max_abs_diff": 0.00122,
+    "max_raw_abs_diff_all_outputs": 0.00148,
+    "gate_passed": true
+  },
+  "vram_governor_3tier_soak": {
+    "cycles": 5,
+    "mask_shed_verified": 5,
+    "peak_nvml_vram_mb": 2840,
+    "within_hard_ceiling": true,
+    "cv_vram_001_events": 0,
+    "cv_vram_002_events": 0,
+    "cycles_detail": [
+      {
+        "cycle": 0,
+        "coresident_hot_mask": true,
+        "mask_was_shed": true,
+        "vlm_verified": true,
+        "hot_nvml_mb": 1264,
+        "mask_nvml_mb": 1670,
+        "vlm_nvml_mb": 2840
+      },
+      {
+        "cycle": 1,
+        "coresident_hot_mask": true,
+        "mask_was_shed": true,
+        "vlm_verified": false,
+        "hot_nvml_mb": 1314,
+        "mask_nvml_mb": 1634,
+        "vlm_nvml_mb": 2840
+      },
+      {
+        "cycle": 2,
+        "coresident_hot_mask": true,
+        "mask_was_shed": true,
+        "vlm_verified": true,
+        "hot_nvml_mb": 1338,
+        "mask_nvml_mb": 1630,
+        "vlm_nvml_mb": 2840
+      },
+      {
+        "cycle": 3,
+        "coresident_hot_mask": true,
+        "mask_was_shed": true,
+        "vlm_verified": true,
+        "hot_nvml_mb": 1338,
+        "mask_nvml_mb": 1630,
+        "vlm_nvml_mb": 2840
+      },
+      {
+        "cycle": 4,
+        "coresident_hot_mask": true,
+        "mask_was_shed": true,
+        "vlm_verified": true,
+        "hot_nvml_mb": 1314,
+        "mask_nvml_mb": 1634,
+        "vlm_nvml_mb": 2840
+      }
+    ]
+  }
+}
