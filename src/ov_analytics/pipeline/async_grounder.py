@@ -222,6 +222,7 @@ class AsyncKeyframeGrounder:
                 f"{getattr(frame_bgr, 'shape', None)} dtype={getattr(frame_bgr, 'dtype', None)}",
             )
 
+        frame_payload = frame_bgr if not frame_bgr.flags.writeable else frame_bgr.copy()
         with self._cond:
             if self._closed_explicitly:
                 raise ov_error("CV_GROUND_002", "AsyncKeyframeGrounder has been stopped")
@@ -234,7 +235,7 @@ class AsyncKeyframeGrounder:
                 self._start_locked()
             job = _GroundJob(
                 frame_idx=int(frame_idx),
-                frame_bgr=frame_bgr.copy(),
+                frame_bgr=frame_payload,
                 prompts=cleaned,
                 score_threshold=float(score_threshold),
                 epoch=self._epoch,

@@ -19,6 +19,17 @@ from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
 PerformanceHint = Literal["LATENCY", "THROUGHPUT"]
 
 _SUPPORTED_SUFFIXES = frozenset({".onnx", ".xml"})
+_OV_CORE_LOCK = threading.Lock()
+_SHARED_OV_CORE: Any = None
+
+
+def _get_shared_ov_core(ov_module: Any) -> Any:
+    global _SHARED_OV_CORE
+    with _OV_CORE_LOCK:
+        if _SHARED_OV_CORE is None:
+            _SHARED_OV_CORE = ov_module.Core()
+        return _SHARED_OV_CORE
+
 
 _OV_TYPE_TO_DTYPE: dict[str, np.dtype[Any]] = {
     "float32": np.dtype(np.float32),
@@ -129,6 +140,7 @@ class OpenVinoMultiTensorRunner:
         performance_hint: PerformanceHint = "LATENCY",
         num_streams: int | None = None,
         num_threads: int | None = None,
+        enable_hyper_threading: bool | None = None,
         inference_precision: str | None = None,
         verify_sha256: bool = True,
         strict_meta: bool = False,
@@ -146,6 +158,10 @@ class OpenVinoMultiTensorRunner:
             isinstance(num_threads, bool) or not isinstance(num_threads, int) or num_threads < 1
         ):
             raise ValueError(f"num_threads must be strict int >= 1 or None, got {num_threads!r}")
+        if enable_hyper_threading is not None and not isinstance(enable_hyper_threading, bool):
+            raise ValueError(
+                f"enable_hyper_threading must be bool or None, got {enable_hyper_threading!r}"
+            )
         if not isinstance(device, str) or not device.strip():
             raise ValueError("device must be a non-blank string")
 
@@ -158,6 +174,7 @@ class OpenVinoMultiTensorRunner:
             else (1 if performance_hint == "LATENCY" else None)
         )
         self._num_threads = int(num_threads) if num_threads is not None else None
+        self._enable_hyper_threading = enable_hyper_threading
         self._inference_precision = (
             inference_precision.strip() if isinstance(inference_precision, str) else None
         )
@@ -262,13 +279,18 @@ class OpenVinoMultiTensorRunner:
                     import openvino as _ov_runtime
 
                     ov = _ov_runtime
-
-                core = ov.Core()
+                    core = _get_shared_ov_core(ov)
+                else:
+                    core = ov.Core()
                 ov_config: dict[str, Any] = {"PERFORMANCE_HINT": self._performance_hint}
                 if self._num_streams is not None:
                     ov_config["NUM_STREAMS"] = str(self._num_streams)
                 if self._num_threads is not None:
                     ov_config["INFERENCE_NUM_THREADS"] = str(self._num_threads)
+                if self._enable_hyper_threading is not None:
+                    ov_config["ENABLE_HYPER_THREADING"] = (
+                        "YES" if self._enable_hyper_threading else "NO"
+                    )
                 if self._inference_precision:
                     ov_config["INFERENCE_PRECISION_HINT"] = self._inference_precision
 

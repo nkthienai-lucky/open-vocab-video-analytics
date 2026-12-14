@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker, EmbedIndexJob
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
 from ov_analytics.pipeline.async_vlm_worker import AsyncVlmWorker
 from ov_analytics.pipeline.distillation import (
@@ -27,6 +28,7 @@ from ov_analytics.pipeline.reid_recovery import (
 
 __all__ = [
     "AppearanceReIdLinker",
+    "AsyncEmbedIndexWorker",
     "AsyncGroundResult",
     "AsyncKeyframeGrounder",
     "AsyncVlmWorker",
@@ -35,6 +37,7 @@ __all__ = [
     "DistillationTrainer",
     "DistilledEventStudent",
     "DynamicLabelRegistry",
+    "EmbedIndexJob",
     "EventEvalMetrics",
     "HotPathFrameResult",
     "HotPathPipeline",
