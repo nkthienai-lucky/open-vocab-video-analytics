@@ -1,0 +1,100 @@
+# open-vocab-video-analytics
+
+**Project 3 (`AI-Engineer-CV`) — Multimodal Open-Vocabulary Video Analytics, Video Mask Tracking & Small VLM Distillation trên RTX 5060 8GB VRAM**
+
+> **Trạng thái hiện tại:** `M0 Docs & Audited M1 Spec Complete` (chưa viết mã sản phẩm; chuẩn bị vào **M1** ở phiên làm việc mới).  
+> **Nền tảng tái sử dụng:** Xây dựng trực tiếp trên [**`cv-edge-sdk v0.1.0`**](https://github.com/nkthienai-lucky/cv-edge-sdk) (`ba592bca457641d4506b2970bba999a5e4f8d105`) và tuân thủ [`AI-Engineer-CV-Roadmap/CONVENTIONS.md`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap/blob/main/CONVENTIONS.md).
+
+---
+
+## 1. Tổng quan Kiến trúc (3-Tier Fast-Slow Cascade + VRAM Budget Governor)
+
+`open-vocab-video-analytics` giải quyết bài toán truy vấn video bằng ngôn ngữ tự nhiên (natural-language retrieval), phát hiện/theo dõi mặt nạ vật thể từ vựng mở (open-vocab grounding & referring mask tracking) và xác minh sự kiện ngữ nghĩa bằng Small VLM trên phần cứng edge **1 GPU RTX 5060 (`8151 MiB` VRAM, Blackwell `sm_120`)**, với kiến trúc **3-Tier Fast-Slow Cascade** điều phối bởi **`VramBudgetGovernor`**:
+
+```mermaid
+flowchart LR
+    VMS["MediaMTX (RTSP / WebRTC VMS)"] -->|"cv_edge_sdk.ingest (NVDEC / OpenCV)"| MG["cv_edge_sdk.ingest.MotionGate"]
+
+    subgraph T1["Tier 1 — Hot Path (~1.8–2.2 GB VRAM)"]
+        GR["Keyframe-Gated Open-Vocab Grounder (Grounding-DINO-Tiny / OWLv2, Apache-2.0)"]
+        TRK["cv_edge_sdk.tracking.UnifiedTracker (Rust PyO3)"]
+        EMB["SigLIP 2 ViT-B/16 (dim=768, Apache-2.0)"]
+        GR --> TRK --> EMB
+    end
+
+    MG -->|"motion / keyframe"| GR
+    MG -->|"static_skip"| TRK
+
+    subgraph IDX["Semantic Video Index (CPU + Rust SIMD)"]
+        VG["cv_edge_sdk.reid.VectorGallery (dim=768, Rust SIMD)"]
+        DB["cv_edge_sdk.runtime.SQLiteWalConnection"]
+        HUB["cv_edge_sdk.runtime.LiveFrameHub"]
+    end
+
+    EMB --> VG
+    TRK --> DB
+    TRK --> HUB
+
+    subgraph T2["Tier 2 — On-Demand Mask (~1.4–1.8 GB VRAM)"]
+        SAM["SAM 2.1 Hiera-Tiny (Apache-2.0) + BoundedMemoryBankPolicy"]
+    end
+
+    subgraph T3["Tier 3 — Async Slow VLM & Distillation (~3.0–3.5 GB 4-bit)"]
+        VLM["SmolVLM2-2.2B-Instruct (NF4, Apache-2.0)"]
+        DIST["Distilled Event Student (Light Classifier)"]
+        VLM -.->|"offline distill"| DIST
+    end
+
+    GOV["VramBudgetGovernor (Hard Ceiling 6656 MiB / 8151 MiB)"]
+    GOV <--> T1
+    GOV <--> T2
+    GOV <--> T3
+
+    Q["Natural-Language Query API"] --> VG
+    VG -->|"candidate windows / boxes"| T2
+    T2 -->|"masklets (J&F)"| DB
+    DB -->|"ambiguous events"| T3
+```
+
+### Quy hoạch Ngân sách VRAM cho RTX 5060 (`8151 MiB` vật lý, Trần cứng `6656 MiB`)
+
+| Chế độ vận hành (`GovernorState`) | Thành phần thường trú trên GPU | Dự toán VRAM | Cơ chế bảo vệ |
+|---|---|---|---|
+| **`HOT_ONLY`** (Trạng thái nền) | CUDA/cuBLAS context + `Grounding-DINO-Tiny` (FP16) + `SigLIP 2 ViT-B/16` (FP16) | ~`1.8–2.2 GB` | `UnifiedTracker` & `VectorGallery` chạy trên CPU/Rust SIMD (`0` VRAM) |
+| **`MASK_ACTIVE`** (Burst phân đoạn) | `HOT_ONLY` + `SAM 2.1 Hiera-Tiny` (BF16/FP16) với **Bounded Memory Bank** (`<= 8` frame slots) | ~`3.5–4.0 GB` | Evict memory slot FIFO ngoài seed frame + cửa sổ trượt `6` frame |
+| **`VLM_BURST`** (Xác minh bất đồng bộ) | `SigLIP 2` + `SmolVLM2-2.2B` (`4-bit NF4` `bitsandbytes`), tạm offload Tier 1a/Tier 2 nếu cần | `<= 6.5 GB` (`6656 MiB`) | Từ chối / xếp hàng (`CV_VRAM_001`) nếu `active + request > 6656 MiB` |
+| **`SHEDDING`** (Phòng thủ khẩn) | Hạ tải Tier 2 & Tier 3 khi bắt được `CUDA OOM` (`CV_VRAM_002`), giữ sống Hot Path | ~`1.8 GB` | Tự phục hồi có kiểm soát qua hysteresis cooldown |
+
+---
+
+## 2. Lộ trình Milestone (`M0–M6`)
+
+| Milestone | Phạm vi chính | Trạng thái |
+|---|---|---|
+| **M0** | Khởi tạo repo, `LICENSE` (MIT), `.gitignore`, `STATUS.md` (`TBD`), `LESSONS.md`, `docs/01..03`, `ADR-001..004`, và **M1 Design Spec** qua Adversarial Spec Audit | **Done** |
+| **M1** | **Layer 6+2 first** (`pyproject.toml`, `./ops/verify.sh`, CI + `cv_edge_sdk_rs`, `TID251`, `mypy --strict`, `AGENTS.md`), `OV_ERROR_REGISTRY`, Pydantic schemas, `VramBudgetGovernor`, `SemanticVideoIndex` (`VectorGallery` + `SQLiteWalConnection`), `HotPathPipeline`, `MaskRLE` + `J&F` + `BoundedMemoryBankPolicy` + `hypothesis` & real-fixture tests | **Pending** |
+| **M2** | Open-Vocab Grounding (`Grounding-DINO-Tiny` / `OWLv2`) & `SigLIP 2` (`dim=768` + sigmoid calibration) — Benchmark `LVIS v1.0` minival & Text-to-Video Retrieval trên `VectorGallery` Rust SIMD | **Pending** |
+| **M3** | Video Mask Tracking với `SAM 2.1 Hiera-Tiny` + `BoundedMemoryBankPolicy` — Benchmark `SA-V`, `Ref-YouTube-VOS`, `LVOS v2` (`J`, `F`, `J&F`, peak VRAM video dài) | **Pending** |
+| **M4** | Async `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) Event Verification + Student Distillation & Ablation | **Pending** |
+| **M5** | RTX 5060 `sm_120` Optimization (`ONNX CUDA` / `TRT 10.16 FP16`, `CV_MODEL_004` Precision Gate, Soak Test `VramBudgetGovernor` 3-Tier) | **Pending** |
+| **M6** | FastAPI Query/Ingest Service + `LiveFrameHub` + `MediaMTX` RTSP/WebRTC Integration + Final E2E Audit | **Pending** |
+
+---
+
+## 3. Mục lục Tài liệu & ADRs
+
+| Tài liệu | Nội dung chính |
+|---|---|
+| **[STATUS.md](./STATUS.md)** | Bảng trạng thái Milestone `M0–M6` & **Benchmark Ledger** (khởi tạo `TBD` 100%, chỉ ghi số đo thật) |
+| **[LESSONS.md](./LESSONS.md)** | Tách bạch **Pre-Code Research** (RTX 5060, SAM 2.1, VLM license, `cv-edge-sdk v0.1.0`) và **Post-Execution Incidents** |
+| **[01 — PRD & Scope](./docs/01-PRD-AND-SCOPE.md)** | Bài toán, 3 luồng người dùng, Goals/Non-Goals/Anti-Goals, KPI Target Gates, Dataset Matrix & `M0–M6` |
+| **[02 — System Architecture](./docs/02-ARCHITECTURE.md)** | Luồng 3-Tier Fast-Slow Cascade, Ma trận tái sử dụng `cv-edge-sdk v0.1.0`, `VramBudgetGovernor`, Multi-input ONNX/TRT boundary |
+| **[03 — Datasets, Benchmarks & Conventions](./docs/03-DATASETS-BENCHMARKS-AND-CONVENTIONS.md)** | Chuẩn dataset/metric (`AP`, `J&F`, `Recall@K`), chính sách bản quyền & `OV_ERROR_REGISTRY` (14 mã `CV_*`) |
+| **[M1 Design Spec](./docs/superpowers/specs/2026-12-14-m1-guardrails-sdk-bridge-and-core-contracts-design.md)** | Đặc tả triển khai chi tiết **M1** (đã qua Adversarial Spec Audit) |
+
+### Architecture Decision Records (ADRs)
+
+- **[ADR-001](./docs/adr/ADR-001-three-tier-fast-slow-cascade-and-vram-governor.md):** Kiến trúc 3-Tier Fast-Slow Cascade & `VramBudgetGovernor` cho RTX 5060 `8151 MiB` VRAM
+- **[ADR-002](./docs/adr/ADR-002-apache2-model-stack-and-license-boundary.md):** Bộ model mặc định `Apache-2.0` (`Grounding-DINO-Tiny`, `SigLIP 2`, `SAM 2.1 Hiera-Tiny`, `SmolVLM2-2.2B`), loại trừ `Qwen2.5-VL-3B` khỏi runtime thương mại mặc định & cấm `ultralytics` (`AGPL-3.0`)
+- **[ADR-003](./docs/adr/ADR-003-cv-edge-sdk-v010-reuse-and-multi-tensor-boundary.md):** Tái sử dụng `cv-edge-sdk v0.1.0` & Ranh giới `MultiTensorRunner` bên cạnh `TensorRunner` đơn đầu vào
+- **[ADR-004](./docs/adr/ADR-004-bounded-streaming-memory-bank-for-long-videos.md):** `BoundedMemoryBankPolicy` chống OOM cho `SAM 2.1` trên video dài (`LVOS v2` / RTSP liên tục)

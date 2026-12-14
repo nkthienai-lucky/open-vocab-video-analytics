@@ -1,0 +1,49 @@
+# LESSONS — Kinh nghiệm Kỹ thuật & Nhật ký Sự cố (`open-vocab-video-analytics`)
+
+> **Quy tắc tách bạch:**  
+> - **Mục 1 (`Pre-Code Research`)** ghi lại các ràng buộc phần cứng, bản quyền, mô hình và bẫy tích hợp `cv-edge-sdk v0.1.0` đã kiểm chứng trước khi viết code.  
+> - **Mục 2 (`Post-Execution Incidents`)** chỉ ghi sự cố, benchmark và bài học thực thi xảy ra từ Milestone **`M1`** trở đi (theo định dạng `YYYY-MM-DD [SUCCESS|WARNING|FAILURE]`).
+
+---
+
+## 1. Pre-Code Research (Khảo sát trước khi viết code)
+
+### `[HARDWARE — RTX 5060 sm_120]` — Giới hạn VRAM `8151 MiB` & Rủi ro OOM khi chạy đồng thời 3 Tier
+- **Thực tế đo tại host (`nvidia-smi`):** `NVIDIA GeForce RTX 5060` có tổng VRAM **`8151 MiB`** (Blackwell `sm_120`, CUDA 13.3 UMD). Sau khi trừ CUDA/cuBLAS context (~`450–600 MiB`) và desktop/WDDM/WSL overhead (~`900 MiB`), phần VRAM khả dụng an toàn cho các model quản lý nằm quanh **`6.5 GiB` (`6656 MiB`)**.
+- **Hệ quả thiết kế:** Không thể giữ thường trú đồng thời `Grounding-DINO-Tiny` (~`0.8–1.0 GB` FP16) + `SigLIP 2` (~`0.5–0.7 GB` FP16) + `SAM 2.1 Hiera-Tiny` (~`1.5–1.8 GB` BF16) + `SmolVLM2-2.2B` (`~3.0–3.5 GB` 4-bit NF4 + KV cache) ở mức tải đỉnh cùng lúc mà không vượt `8151 MiB`. Đồng thời lưu ý **bẫy tính trùng (double-counting)**: `nvmlDeviceGetMemoryInfo().used` trả về tổng VRAM toàn thiết bị (đã bao gồm desktop/CUDA context), nên không được cộng trực tiếp `probe_used_mb` vào `req_mb` rồi so với `6656 MiB` (sẽ chặn oan `VLM_BURST`).
+- **Phòng ngừa cơ khí hóa:** Xây dựng **`VramBudgetGovernor`** ở ngay **`M1`** tách bạch hai kiểm tra: (1) ngân sách model nội bộ (`resident_mb + req_mb <= hard_ceiling_mb=6656 MiB`) và (2) kiểm tra phần cứng toàn thiết bị (`probe_used_mb + delta_alloc_mb <= physical_vram_mb - driver_safety_margin_mb`), kết hợp `MotionGate` + keyframe gating cho Tier 1a và time-slicing không deadlock giữa Tier 2 (`MASK_ACTIVE`) và Tier 3 (`VLM_BURST`).
+
+### `[MODEL MEMORY — SAM 2.1]` — Bẫy rò rỉ VRAM của Memory Bank không giới hạn trên video dài (`LVOS v2` / RTSP)
+- **Thực tế kỹ thuật:** `facebook/sam2.1-hiera-tiny` (~`38.9M` tham số, `Apache-2.0`) dùng kiến trúc streaming memory (`64`-channel memory features + object pointers + RoPE cross-attention). Nếu giữ nguyên toàn bộ `non_cond_frame_outputs` trong `inference_state` qua hàng nghìn frame của `LVOS v2` hoặc luồng RTSP 24/7, RAM/VRAM tăng tuyến tính cho tới khi OOM.
+- **Phòng ngừa cơ khí hóa:** Thiết kế **`BoundedMemoryBankPolicy`** ngay từ `M1` (`max_pinned_seed_frames=1`, `max_recent_frames=6`, `max_total_entries=8`), ép buộc FIFO eviction tường minh cho các frame trung gian ngoài seed frame và cửa sổ trượt `6` frame gần nhất, phát `CV_MASK_003` / structured log khi evict.
+
+### `[LICENSE BOUNDARY]` — Bẫy bản quyền `Qwen2.5-VL-3B-Instruct` & `ultralytics`
+- **Phát hiện khi kiểm tra model card:**
+  - `Qwen/Qwen2.5-VL-3B-Instruct` phát hành dưới **`Qwen Research License Agreement`** (hạn chế mục đích nghiên cứu/phi thương mại, không phải Apache-2.0 như bản 32B).
+  - `HuggingFaceTB/SmolVLM2-2.2B-Instruct` (~`2.25B` tham số) phát hành dưới **`Apache-2.0`**, tải được ở `4-bit NF4` (`bitsandbytes`) trong ~`3.0–3.5 GB` VRAM.
+  - `ultralytics` mang giấy phép **`AGPL-3.0`**, bị cấm ở `cv-edge-sdk` và các runtime sản phẩm trong `AI-Engineer-CV`.
+- **Phòng ngừa cơ khí hóa:**
+  - Chọn **`SmolVLM2-2.2B-Instruct` (`Apache-2.0`)** làm Tier 3 VLM mặc định.
+  - Cho phép `Qwen2.5-VL-3B-Instruct` *chỉ* như offline research teacher tùy chọn khi config bật tường minh `allow_non_commercial_teacher=True` (mặc định `False`, vi phạm ném `CV_VLM_001`).
+  - Cấm `ultralytics` toàn repo ở Layer 2 (`ruff TID251` + AST test `test_import_boundaries.py`), không mở ngoại lệ cho bất kỳ file nào.
+
+### `[ONNX / TRT EXPORT]` — Bẫy Export cho `Grounding DINO`, `OWLv2`, `SigLIP 2` & `TRT 10.16 sm_120`
+- **Bẫy 1 (`Grounding-DINO-Tiny`):** Dùng block-diagonal self-attention mask giữa các cụm từ lớp văn bản; export ONNX naive với 1 prompt sẽ hardcode điều kiện vòng lặp và hỏng khi đổi số lớp động -> cần refactor attention mask theo tensor layout động (opset `17/18`) ở `M2/M5`.
+- **Bẫy 2 (`OWLv2`):** Kiến trúc dual-encoder chưa có đủ ONNX config chuẩn trong mọi phiên bản `optimum` -> dùng wrapper export tách biệt và fallback `ONNX CUDA` / `PyTorch BF16` trước khi qua `TRT`.
+- **Bẫy 3 (`SigLIP 2`):** Khác với CLIP softmax thuần, `SigLIP 2` dùng **sigmoid loss** với `logit_scale` và `logit_bias` học sẵn; lưu vector thô `768-dim` L2-normalized vào `VectorGallery` rồi chuẩn hóa điểm truy vấn qua `sigmoid(logit_scale * cos_sim + logit_bias)` để ngưỡng `min_sim` ổn định theo ngữ nghĩa.
+- **Bẫy 4 (`TRT 10.16` trên `sm_120`, kế thừa từ P1 & P2):** Không bật đồng thời `BuilderFlag.INT8` + `BuilderFlag.FP16` khi build pure-INT8 trên TRT `10.16` (gây `MyelinCheckException`); giữ `cv_edge_sdk.export.precision_gate.evaluate_precision_gate` (`CV_MODEL_004`) tự fallback `trt_fp16`.
+
+### `[SDK INTEGRATION — cv-edge-sdk v0.1.0 @ ba592bc]` — 6 Ràng buộc API thực tế từ P1/P2
+Kiểm toán trực tiếp mã nguồn `cv-edge-sdk v0.1.0` (`ba592bca457641d4506b2970bba999a5e4f8d105`) ghi nhận 6 điểm bắt buộc tuân thủ:
+1. **`TensorRunner.infer(batch: np.ndarray) -> np.ndarray` chỉ nhận đơn đầu vào / đơn đầu ra:** Phù hợp trực tiếp cho `SigLIP 2` vision/text encoder và `SAM 2.1` vision encoder; các model đa đầu vào (`Grounding DINO`, `SAM 2.1` prompt+memory decoder) dùng `MultiTensorRunner` của P3 nhưng tái sử dụng `get_trt_logger()` (singleton tránh GC UAF), `read_sidecar_meta()`, `sha256_file()`, và `AppError` từ SDK.
+2. **`VectorGallery` hỗ trợ mọi `dim` & Cosine chuẩn khi `part_vis=(1.0, 1.0)`:** Trong `cv_edge_sdk.reid.pooling.part_aware_cosine_sim`, khi `part_vis_q=(1.0, 1.0)` và `part_vis_p=(1.0, 1.0)` (`>= occ_threshold=0.40`), hàm trả về chính xác full L2-normalized `dot(q, p)` cho bất kỳ số chiều nào (bao gồm `dim=768` của `SigLIP 2`) mà vẫn tận dụng được tăng tốc SIMD của `cv_edge_sdk_rs`.
+3. **`SQLiteWalConnection` dùng `isolation_level=None` (autocommit):** Mọi ghi nhiều bảng (`tracks`, `observations`, `events`) phải bọc trong `with db.transaction():` thay vì gọi `conn.commit()` rời rạc.
+4. **`LiveFrameHub.snapshot()` trả `(seq, None)` trước lần `publish()` đầu tiên:** Endpoint API/UI ở `M6` phải kiểm tra `payload is None` và trả dict mặc định thay vì giả định luôn có `jpeg_b64`.
+5. **CI `uv` + `maturin` + `.sdk-src`:** Checkout `cv-edge-sdk @ ba592bca457641d4506b2970bba999a5e4f8d105` vào `.sdk-src/`, thêm `.sdk-src` vào `.gitignore` và Ruff `extend-exclude`, và build wheel Rust bằng `uvx --from 'maturin>=1.7,<2.0' maturin build --release -m .sdk-src/crates/cv-edge-sdk-rs/Cargo.toml ...` (kèm `$HOME/.cargo/bin` trong `PATH`).
+6. **Không đặt worktree hay `.venv --extra gpu` trên `/tmp` (`tmpfs`):** Đặt cùng filesystem `/dev/sdd` với `~/.cache/uv` để tránh `ENOSPC` khi kéo `torch-cu128`.
+
+---
+
+## 2. Post-Execution Incidents (Từ `M1` trở đi)
+
+*(Chưa có sự cố thực thi — mục này sẽ được ghi từ Milestone `M1` trở đi theo đúng `project-delivery-workflow`.)*

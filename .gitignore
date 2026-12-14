@@ -1,0 +1,49 @@
+# Python & uv
+.venv/
+.sdk-src/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+dist/
+build/
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.*
+
+# Datasets, models, checkpoints, engines & runtime artifacts
+data/
+models/
+runs/
+eval/results/
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.engine
+*.calib
+*.xml
+*.bin
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.rrd
+*.db
+*.db-wal
+*.db-shm
+
+# Native extensions
+*.so
+*.pyd
+*.dll
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
