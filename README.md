@@ -2,7 +2,7 @@
 
 **Project 3 (`AI-Engineer-CV`) — Multimodal Open-Vocabulary Video Analytics, Video Mask Tracking & Small VLM Distillation trên RTX 5060 8GB VRAM**
 
-> **Trạng thái hiện tại:** `M5 RTX 5060 sm_120 Edge Optimization Complete` (`e4f0c4f`, `SigLIP 2` `TensorRT 10.16 FP16`: `1073.01 FPS` / `0.932 ms` `tensor-only` [`2.16x` vs PyTorch `496.93 FPS`, `4.28x` vs ONNX CUDA], `380.49 FPS` / `2.628 ms` `E2E 854×480` [`1.67x` vs PyTorch `227.76 FPS`], `1254 MiB` peak NVML, `min_cos=0.999916` vs ONNX CUDA FP32; 5-cycle 3-tier `VramBudgetGovernor` soak `2840 MiB` peak `<= 6656 MiB`, `5/5` mask shed; chuẩn bị sang **M6** — FastAPI + `LiveFrameHub` + `MediaMTX` RTSP E2E).  
+> **Trạng thái hiện tại:** `M0–M6 Complete` (`4097243`, Full 3-Tier Cascade + FastAPI + `LiveFrameHub` + `bluenviron/mediamtx:1.12.2` RTSP TCP `300` frames `854×480` trên `RTX 5060`: **`69.55 FPS`** pipeline compute / `14.379 ms`, `28.41 FPS` stream, **`2899 MiB`** peak NVML `<= 6656 MiB`, MJPEG + Query `73.707 ms` + `SAM 2.1` shed bởi `SmolVLM2` 4-bit NF4, `0` `CV_VRAM_001/002`).  
 > **Nền tảng tái sử dụng:** Xây dựng trực tiếp trên [**`cv-edge-sdk v0.1.0`**](https://github.com/nkthienai-lucky/cv-edge-sdk) (`ba592bca457641d4506b2970bba999a5e4f8d105`) và tuân thủ [`AI-Engineer-CV-Roadmap/CONVENTIONS.md`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap/blob/main/CONVENTIONS.md).
 
 ---
@@ -77,7 +77,7 @@ flowchart LR
 | **M3** | Video Mask Tracking với `SAM 2.1 Hiera-Tiny` + `BoundedMemoryBankPolicy` — Benchmark `DAVIS-2017 val` ($\mathcal{J}\&\mathcal{F}=0.8333$) + `1,800`-frame soak (`432.3 MiB`); `SA-V`, `Ref-YouTube-VOS`, `LVOS v2` chờ archive | **Done** (`b6942a0`, core + `DAVIS-2017` + soak) |
 | **M4** | Async `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) Event Verification + Student Distillation & Ablation (`Baseline F1=0.6957` -> `SmolVLM2 F1=0.8889` -> `Student CPU F1=0.9286`, `0 MiB` extra VRAM) | **Done** (`7c9fd38`) |
 | **M5** | RTX 5060 `sm_120` Optimization (`ONNX CUDA` / `TRT 10.16 FP16`, `CV_MODEL_004` Precision Gate, Soak Test `VramBudgetGovernor` 3-Tier) | **Done** (`e4f0c42`) |
-| **M6** | FastAPI Query/Ingest Service + `LiveFrameHub` + `MediaMTX` RTSP/WebRTC Integration + Final E2E Audit | **Pending** |
+| **M6** | FastAPI Query/Ingest Service + `LiveFrameHub` + `MediaMTX` RTSP/WebRTC Integration + Final E2E Audit | **Done** (`4097243`) |
 
 ---
 

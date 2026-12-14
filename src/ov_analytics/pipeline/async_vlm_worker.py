@@ -81,6 +81,10 @@ class AsyncVlmWorker:
         self.stop()
 
     @property
+    def index(self) -> SemanticVideoIndex | None:
+        return self._index
+
+    @property
     def is_running(self) -> bool:
         with self._state_lock:
             return self._running and not self._stopping

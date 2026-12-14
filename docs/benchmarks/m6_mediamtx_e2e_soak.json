@@ -1,0 +1,38 @@
+{
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "hard_ceiling_mb": 6656,
+    "baseline_nvml_vram_mb": 256,
+    "peak_nvml_vram_mb": 2899,
+    "within_hard_ceiling": true
+  },
+  "mediamtx_rtsp": {
+    "image": "bluenviron/mediamtx:1.12.2",
+    "transport": "tcp",
+    "resolution": "854x480",
+    "target_frames": 300,
+    "frames_processed": 300,
+    "keyframe_ground_calls": 20,
+    "motion_skips": 0,
+    "embeddings_indexed": 17,
+    "tracker_backend": "rust",
+    "tier1_cold_load_ms": 1662.41,
+    "stream_wall_fps": 28.41,
+    "pipeline_compute_fps": 69.55,
+    "mean_compute_ms": 14.379,
+    "last_error": null
+  },
+  "fastapi_and_cascade": {
+    "mjpeg_frames_received": 3,
+    "query_latency_ms": 73.707,
+    "query_matches_count": 5,
+    "query_top1_label": "cow",
+    "query_top1_calibrated_score": 0.2581,
+    "mask_event_uid": "m6-mask-ev-001",
+    "coresident_hot_mask": true,
+    "mask_was_shed_by_vlm": true,
+    "vlm_verifications_persisted": 2,
+    "cv_vram_001_events": 0,
+    "cv_vram_002_events": 0
+  }
+}

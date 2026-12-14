@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import threading
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
@@ -47,6 +48,7 @@ class Siglip2Encoder:
         self._logit_scale = 10.0
         self._logit_bias = -2.0
         self._governor = governor
+        self._lock = threading.RLock()
         self._processor: Any = None
         self._model: Any = None
         self._last_peak_vram_mb: float | None = None
@@ -72,7 +74,8 @@ class Siglip2Encoder:
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None and self._processor is not None
+        with self._lock:
+            return self._model is not None and self._processor is not None
 
     @property
     def last_peak_vram_mb(self) -> float | None:
@@ -80,63 +83,67 @@ class Siglip2Encoder:
 
     def load(self) -> None:
         """Lazily load SigLIP 2 weights and extract learned logit_scale / logit_bias."""
-        if self.is_loaded:
-            return
-        try:
-            import torch
-            from transformers import AutoModel, AutoProcessor
-
-            target_device = (
-                self.device
-                if (self.device.startswith("cuda") and torch.cuda.is_available())
-                else "cpu"
-            )
-            self.device = target_device
+        with self._lock:
+            if self.is_loaded:
+                return
             try:
-                processor = AutoProcessor.from_pretrained(self.model_id, local_files_only=True)
-                model = AutoModel.from_pretrained(self.model_id, local_files_only=True)
-            except OSError:
-                processor = AutoProcessor.from_pretrained(self.model_id)
-                model = AutoModel.from_pretrained(self.model_id)
-            model.to(target_device)
-            model.eval()
+                import torch
+                from transformers import AutoModel, AutoProcessor
 
-            if hasattr(model, "logit_scale") and model.logit_scale is not None:
-                self._logit_scale = float(
-                    model.logit_scale.exp().detach().float().reshape(()).item()
+                target_device = (
+                    self.device
+                    if (self.device.startswith("cuda") and torch.cuda.is_available())
+                    else "cpu"
                 )
-            if hasattr(model, "logit_bias") and model.logit_bias is not None:
-                self._logit_bias = float(model.logit_bias.detach().float().reshape(()).item())
-            if hasattr(model, "config") and hasattr(model.config, "vision_config"):
-                hidden = getattr(model.config.vision_config, "hidden_size", None)
-                if isinstance(hidden, int) and hidden > 0:
-                    self._dim = hidden
+                self.device = target_device
+                try:
+                    processor = AutoProcessor.from_pretrained(self.model_id, local_files_only=True)
+                    model = AutoModel.from_pretrained(self.model_id, local_files_only=True)
+                except OSError:
+                    processor = AutoProcessor.from_pretrained(self.model_id)
+                    model = AutoModel.from_pretrained(self.model_id)
+                model.to(target_device)
+                model.eval()
 
-            self._processor = processor
-            self._model = model
-        except Exception as exc:
-            if _is_cuda_oom(exc):
-                if self._governor is not None:
-                    self._governor.record_oom_shedding(exc)
-                self.unload()
-                raise ov_error("CV_VRAM_002", f"CUDA OOM loading {self.model_id}: {exc}") from exc
-            raise ov_error(
-                "CV_REID_001",
-                f"Failed to load SigLIP 2 '{self.model_id}': {exc}",
-            ) from exc
+                if hasattr(model, "logit_scale") and model.logit_scale is not None:
+                    self._logit_scale = float(
+                        model.logit_scale.exp().detach().float().reshape(()).item()
+                    )
+                if hasattr(model, "logit_bias") and model.logit_bias is not None:
+                    self._logit_bias = float(model.logit_bias.detach().float().reshape(()).item())
+                if hasattr(model, "config") and hasattr(model.config, "vision_config"):
+                    hidden = getattr(model.config.vision_config, "hidden_size", None)
+                    if isinstance(hidden, int) and hidden > 0:
+                        self._dim = hidden
+
+                self._processor = processor
+                self._model = model
+            except Exception as exc:
+                if _is_cuda_oom(exc):
+                    if self._governor is not None:
+                        self._governor.record_oom_shedding(exc)
+                    self.unload()
+                    raise ov_error(
+                        "CV_VRAM_002", f"CUDA OOM loading {self.model_id}: {exc}"
+                    ) from exc
+                raise ov_error(
+                    "CV_REID_001",
+                    f"Failed to load SigLIP 2 '{self.model_id}': {exc}",
+                ) from exc
 
     def unload(self) -> None:
         """Release model weights and clear CUDA cache."""
-        self._model = None
-        self._processor = None
-        gc.collect()
-        try:
-            import torch
+        with self._lock:
+            self._model = None
+            self._processor = None
+            gc.collect()
+            try:
+                import torch
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def _run_vision_pixel_batches(
         self,
@@ -150,7 +157,7 @@ class Siglip2Encoder:
         )
         chunks: list[np.ndarray] = []
         try:
-            with lease_ctx:
+            with lease_ctx, self._lock:
                 self.load()
                 import torch
 
@@ -248,7 +255,7 @@ class Siglip2Encoder:
         )
         chunks: list[np.ndarray] = []
         try:
-            with lease_ctx:
+            with lease_ctx, self._lock:
                 self.load()
                 import torch
 
