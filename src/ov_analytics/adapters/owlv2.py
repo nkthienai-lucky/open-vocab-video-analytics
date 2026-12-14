@@ -832,7 +832,11 @@ class Owlv2Adapter:
                     self._last_peak_vram_mb = float(
                         torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
                     )
-        except AppError:
+        except AppError as exc:
+            if exc.code_str == "CV_MODEL_003":
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
             raise
         except Exception as exc:
             if _is_cuda_oom(exc):

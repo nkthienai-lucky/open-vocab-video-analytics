@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
@@ -53,8 +54,15 @@ class AsyncVlmWorker:
             )
         if isinstance(vram_retry_attempts, bool) or vram_retry_attempts < 0:
             raise ValueError(f"vram_retry_attempts must be >= 0, got {vram_retry_attempts!r}")
-        if isinstance(vram_retry_delay_sec, bool) or vram_retry_delay_sec < 0.0:
-            raise ValueError(f"vram_retry_delay_sec must be >= 0.0, got {vram_retry_delay_sec!r}")
+        if (
+            isinstance(vram_retry_delay_sec, bool)
+            or not isinstance(vram_retry_delay_sec, (int, float))
+            or not math.isfinite(float(vram_retry_delay_sec))
+            or float(vram_retry_delay_sec) < 0.0
+        ):
+            raise ValueError(
+                f"vram_retry_delay_sec must be finite >= 0.0, got {vram_retry_delay_sec!r}"
+            )
         if not callable(created_ts_fn):
             raise TypeError("created_ts_fn must be callable")
 
@@ -232,7 +240,7 @@ class AsyncVlmWorker:
                 is_retryable_vram = exc.code_str == "CV_VRAM_001" and attempt < attempts - 1
                 if not is_retryable_vram:
                     raise
-                delay_sec = min(3.0, self._vram_retry_delay_sec * (2.0**attempt))
+                delay_sec = min(3.0, self._vram_retry_delay_sec * (2.0 ** min(attempt, 60)))
                 if self._stop_event.wait(delay_sec):
                     raise ov_error(
                         "CV_VLM_002", "AsyncVlmWorker stopped during VRAM retry"

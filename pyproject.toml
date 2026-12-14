@@ -90,6 +90,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
 "huggingface_hub".msg = "Heavy ML/GPU isolation: huggingface_hub is only permitted inside designated adapter modules (M2-M5)."
 "safetensors".msg = "Heavy ML/GPU isolation: safetensors is only permitted inside designated adapter modules (M2-M5)."
 "sentencepiece".msg = "Heavy ML/GPU isolation: sentencepiece is only permitted inside designated adapter modules (M2-M5)."
+"pynvml".msg = "NVML isolation: use cv_edge_sdk.runtime.nvml_probe."
 
 [tool.ruff.lint.per-file-ignores]
 "src/ov_analytics/adapters/grounding_dino.py" = ["TID251"]

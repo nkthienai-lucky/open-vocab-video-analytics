@@ -331,7 +331,8 @@ def _parse_yesno_and_logit_prob(
             logit_p_yes = 1.0 / (1.0 + math.exp(-diff))
             p_yes = logit_p_yes
             verified = p_yes >= yes_threshold
-            confidence = min(0.999, max(0.5, max(p_yes, 1.0 - p_yes)))
+            p_verdict = p_yes if verified else (1.0 - p_yes)
+            confidence = min(0.999, max(0.001, p_verdict))
             calibrated = True
     if not calibrated:
         confidence = 0.85

@@ -110,6 +110,11 @@ class Siglip2EdgeVisionEncoder:
         self.estimated_vram_mb = int(estimated_vram_mb)
         self._logit_scale = float(logit_scale)
         self._logit_bias = float(logit_bias)
+        if graph_l2_normalized is not None and not isinstance(graph_l2_normalized, bool):
+            raise TypeError(
+                "graph_l2_normalized must be bool or None, got "
+                f"{type(graph_l2_normalized).__name__}"
+            )
         self._text_encoder = text_encoder
         self._governor = governor
         self._graph_l2_normalized_cfg = graph_l2_normalized

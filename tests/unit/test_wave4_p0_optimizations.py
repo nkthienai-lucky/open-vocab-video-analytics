@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 import types
 from collections.abc import Sequence
@@ -821,5 +822,139 @@ def test_semantic_store_indexes_counters_vlm_backoff_and_stream_p95_p99(
             # Lazy snapshot fallback encodes from buffer when always_publish_jpeg=False.
             snap = client.get("/api/v1/live/snapshot", params={"include_frame": True}).json()
             assert len(snap["payload"]["jpeg_b64"]) > 50
+
+            # Major #1 regression check: MJPEG after pre-subscribe jpeg_bytes=None frames
+            # must NOT close in 0ms; it waits timeout_sec and streams newly published JPEG.
+            ok_img, jpg_buf = cv2.imencode(".jpg", np.zeros((32, 32, 3), dtype=np.uint8))
+            assert ok_img
+            jpg_raw = jpg_buf.tobytes()
+
+            def _pub_delayed() -> None:
+                time.sleep(0.08)
+                hub2.publish({"cam_id": "cam-p95", "frame_idx": 999}, jpeg_bytes=jpg_raw)
+
+            pub_t = threading.Thread(target=_pub_delayed, daemon=True)
+            pub_t.start()
+            with client.stream(
+                "GET",
+                "/api/v1/live/mjpeg",
+                params={"max_frames": 1, "timeout_sec": 0.4},
+            ) as mjpeg_resp:
+                assert mjpeg_resp.status_code == 200
+                body = b"".join(mjpeg_resp.iter_bytes())
+            pub_t.join(timeout=2.0)
+            assert body.count(b"--frame\r\n") == 1
     finally:
         idx2.close()
+
+
+def test_wave4_review_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 1. Owlv2 CV_MODEL_003 OOM shed + unload -> reload + CV_MODEL_002 missing key
+    _install_fake_owlv2_env(monkeypatch, embed_dim=8)
+    gov = VramBudgetGovernor(probe=NullGpuProbe())
+    shed_calls = {"n": 0}
+
+    class _OomRunner:
+        backend_name = "trt_fp16"
+        input_names = ("pixel_values",)
+        output_names = ("image_feats", "pred_boxes")
+
+        def infer_gpu_tensors(self, _inputs: dict[str, Any]) -> dict[str, Any]:
+            raise ov_error("CV_MODEL_003", "CUDA out of memory")
+
+        def close(self) -> None:
+            return None
+
+    owl_oom = Owlv2Adapter(device="cpu", governor=gov, vision_runner=_OomRunner())
+    orig_shed = gov.record_oom_shedding
+
+    def _spy_shed(exc: BaseException) -> None:
+        shed_calls["n"] += 1
+        orig_shed(exc)
+
+    monkeypatch.setattr(gov, "record_oom_shedding", _spy_shed)
+    with pytest.raises(AppError) as exc_oom:
+        owl_oom.ground(np.zeros((64, 64, 3), dtype=np.uint8), ["car"])
+    assert exc_oom.value.code_str == "CV_MODEL_003"
+    assert shed_calls["n"] == 1
+    assert not owl_oom.is_loaded
+
+    # Non-finite backoff delay & non-bool graph_l2_normalized validation
+    with pytest.raises(ValueError, match="finite"):
+        AsyncVlmWorker(types.SimpleNamespace(), vram_retry_delay_sec=float("nan"))
+    with pytest.raises(TypeError, match="graph_l2_normalized"):
+        Siglip2EdgeVisionEncoder(
+            tmp_path / "x.engine",
+            graph_l2_normalized="false",  # type: ignore[arg-type]
+        )
+
+    # Duplicate INSERT OR REPLACE & mask/vlm/prune counters consistency
+    idx = SemanticVideoIndex(tmp_path / "cnt.sqlite3", embedding_dim=8, gallery_backend="python")
+    try:
+        emb = np.zeros(8, dtype=np.float32)
+        emb[0] = 1.0
+        idx.upsert_observation(
+            track_id=1,
+            cam_id="c0",
+            class_label="car",
+            frame_idx=0,
+            ts_ms=100,
+            bbox_xyxy=(1.0, 1.0, 20.0, 20.0),
+            conf=0.9,
+            embedding=emb,
+        )
+        # Re-upserting same (cam_id, track_id, frame_idx) must NOT inflate obs_count.
+        idx.upsert_observation(
+            track_id=1,
+            cam_id="c0",
+            class_label="car",
+            frame_idx=0,
+            ts_ms=100,
+            bbox_xyxy=(2.0, 2.0, 21.0, 21.0),
+            conf=0.95,
+            embedding=emb,
+        )
+        assert idx.observation_count() == 1
+        assert idx.track_count() == 1
+        from ov_analytics.masks.rle import encode_mask_rle
+        from ov_analytics.schemas import TrackMaskRecord, VlmVerificationOutput
+
+        rle = encode_mask_rle(np.ones((4, 4), dtype=np.uint8))
+        idx.record_mask_event(
+            event_id="m1",
+            cam_id="c0",
+            record=TrackMaskRecord(
+                track_id=1, frame_idx=0, ts_ms=100, class_label="car", mask_rle=rle
+            ),
+        )
+        idx.record_mask_event(
+            event_id="m1",
+            cam_id="c0",
+            record=TrackMaskRecord(
+                track_id=1, frame_idx=0, ts_ms=100, class_label="car", mask_rle=rle
+            ),
+        )
+        assert idx.mask_event_count() == 1
+        idx.record_vlm_verification(
+            output=VlmVerificationOutput(
+                event_id="v1", verified=True, confidence=0.8, reasoning="ok"
+            ),
+            created_ts_ms=100,
+        )
+        idx.record_vlm_verification(
+            output=VlmVerificationOutput(
+                event_id="v1", verified=False, confidence=0.9, reasoning="upd"
+            ),
+            created_ts_ms=100,
+        )
+        assert idx.vlm_verification_count() == 1
+        idx.prune_older_than(200)
+        assert idx.observation_count() == 0
+        assert idx.track_count() == 0
+        assert idx.mask_event_count() == 0
+        assert idx.vlm_verification_count() == 0
+    finally:
+        idx.close()

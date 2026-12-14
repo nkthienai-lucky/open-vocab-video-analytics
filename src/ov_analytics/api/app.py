@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import math
 import threading
+import time
 from collections.abc import AsyncIterator
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
@@ -458,9 +459,8 @@ def create_app(state: ServiceState) -> FastAPI:
         async def _frame_stream() -> AsyncIterator[bytes]:
             last_seq = 0
             emitted = 0
-            consecutive_idle = 0
+            idle_since = time.monotonic()
             slice_timeout = min(float(timeout_sec), 0.5)
-            max_idle_slices = max(1, math.ceil(float(timeout_sec) / slice_timeout))
 
             with state.live_hub.subscribe():
                 while not state._shutdown_event.is_set():
@@ -475,7 +475,7 @@ def create_app(state: ServiceState) -> FastAPI:
                         # Advance sequence even when jpeg_bytes is None so MJPEG never busy-spins.
                         last_seq = new_seq
                         if jpeg_bytes is not None:
-                            consecutive_idle = 0
+                            idle_since = time.monotonic()
                             emitted += 1
                             yield (
                                 b"--frame\r\n"
@@ -487,9 +487,14 @@ def create_app(state: ServiceState) -> FastAPI:
                             if max_frames is not None and emitted >= max_frames:
                                 break
                             continue
+                        if max_frames is None or (time.monotonic() - idle_since) < float(
+                            timeout_sec
+                        ):
+                            continue
 
-                    consecutive_idle += 1
-                    if max_frames is not None and consecutive_idle >= max_idle_slices:
+                    if max_frames is not None and (time.monotonic() - idle_since) >= float(
+                        timeout_sec
+                    ):
                         break
 
         return StreamingResponse(
