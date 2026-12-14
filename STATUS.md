@@ -15,7 +15,7 @@
 | **M1** | **Guardrails First (`L6+L2+L7`) + `cv-edge-sdk` Bridge & Core Contracts:** `pyproject.toml`, `./ops/verify.sh`, CI, `TID251`, `mypy --strict`, `OV_ERROR_REGISTRY`, strict Pydantic schemas, `VramBudgetGovernor`, `SemanticVideoIndex` (`VectorGallery dim=768` + `SQLiteWalConnection`), `HotPathPipeline`, `MaskRLE` + `J&F` + `BoundedMemoryBankPolicy`, `hypothesis` & real-fixture MP4 tests | **Done** (`157fa9c`) | `./ops/verify.sh` PASS (`4.06s`, `38` formatted, `mypy --strict` 15 files, `26 passed`), `cv_edge_sdk_rs` `dim=768` parity `<= 2.65e-08`, `HotPath` & `hypothesis` suites PASS |
 | **M2** | **Open-Vocab Grounding & SigLIP 2 Semantic Index:** `Grounding-DINO-Tiny` / `OWLv2` keyframe-gated + `SigLIP 2 ViT-B/16` (`dim=768` + sigmoid calibration) | **Done** (`7ca2413`) | `./ops/verify.sh` PASS (`3.30s`, `47` formatted, `mypy --strict` 21 files, `32 passed`), `LVIS v1.0` minival `100` imgs (`OWLv2 AP=0.5410`, `DINO AP=0.4823`), `SigLIP 2` `R@1=0.7500 / R@5=0.8889` (`2.237 ms/crop`), Rust `10.26×` speedup |
 | **M3** | **Video Mask Tracking (`SAM 2.1 Hiera-Tiny`):** Streaming mask tracking với `BoundedMemoryBankPolicy` | **Done (`DAVIS-2017` + 1.8k Soak; Gated `SA-V`/`Ref-YT-VOS`/`LVOS v2` Pending Archive)** | Benchmark thật `DAVIS-2017 val` (`30` seqs, `61` objs, $\mathcal{J}\&\mathcal{F}=0.8333$, `5.64 FPS`, `533.3 MiB` Torch / `1079 MiB` NVML) + `1,800`-frame soak phẳng VRAM (`432.3 MiB` Torch, `7` memory slots); `SA-V`, `Ref-YouTube-VOS`, `LVOS v2` giữ `TBD` do chưa có archive trên đĩa |
-| **M4** | **Async Small VLM & Student Distillation:** `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) event verification + distilling sang classifier nhẹ | **Pending** | Ablation thật (Baseline rule vs VLM-verified vs Distilled student) + VRAM soak dưới `6656 MiB`; ghi số đo thật vào Ledger |
+| **M4** | **Async Small VLM & Student Distillation:** `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) event verification + distilling sang classifier nhẹ | **Done** (`7c9fd38`) | Ablation thật `DAVIS-2017 val` (`15` train / `15` held-out eval seqs, `45` clips): Baseline `F1=0.6957` -> Async `SmolVLM2` `4-bit NF4` `F1=0.8889` (`1588.5 MiB` Torch / `2290 MiB` NVML) -> Distilled Student CPU `F1=0.9286` (`FAR=0.0000`, `0.0879 ms/clip`, `0 MiB` VRAM); governor shed `"mask"` cleanly |
 | **M5** | **RTX 5060 `sm_120` Edge Optimization:** `ONNX CUDA` / `TRT 10.16 FP16`, `CV_MODEL_004` Precision Gate, Multi-Tensor Runner | **Pending** | Parity `PyTorch` vs `ONNX/TRT FP16` PASS, 3-Tier `VramBudgetGovernor` stress soak `<= 6656 MiB` peak VRAM; ghi số đo thật vào Ledger |
 | **M6** | **Service & VMS E2E:** FastAPI Query/Stream API + `LiveFrameHub` + `MediaMTX` RTSP/WebRTC E2E + Final Audit | **Pending** | E2E soak test qua `MediaMTX` PASS, Post-Milestone Adversarial Audit clean, `0` open issues |
 
@@ -57,13 +57,13 @@
 | `Ref-YouTube-VOS` (val) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 | `LVOS v2` (long-term val) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 
-### 2.5. M4 Async `SmolVLM2-2.2B` Event Verification & Distillation Ablation
+### 2.5. M4 Async `SmolVLM2-2.2B` Event Verification & Distillation Ablation (`DAVIS-2017 val`, `15` train / `15` held-out eval seqs, `45` eval clips)
 
 | Cấu hình | Quantization / Runtime | Event `F1` | False Alarm Rate | Mean Verify Latency (ms) | Peak VRAM (MiB) | Git SHA / Artifact |
 |---|---|---|---|---|---|---|
-| Heuristic / SigLIP2 Threshold Only (Baseline) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| Async `SmolVLM2-2.2B-Instruct` | `4-bit NF4` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| Distilled Student Classifier (Teacher: `SmolVLM2`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| Heuristic / `SigLIP 2` Threshold Only (Baseline) | `BF16` clip embs + CPU threshold (`0.05`) | `0.6957` (`P=1.0000 / R=0.5333`) | `0.0000` | `0.0088 ms` (`565.52 ms` encode/clip) | `1462.9` Torch (`1951` NVML) | `7c9fd38` / [m4_vlm_distillation_benchmark.json](./docs/benchmarks/m4_vlm_distillation_benchmark.json) |
+| Async `SmolVLM2-2.2B-Instruct` (`AsyncVlmWorker`) | `4-bit NF4` (`vqa_yesno` logit softmax, `90/90` pass) | `0.8889` (`P=1.0000 / R=0.8000`) | `0.0000` | `547.86 ms` | `1588.5` Torch (`2290` NVML, `+2034` delta) | `7c9fd38` / [m4_vlm_distillation_benchmark.json](./docs/benchmarks/m4_vlm_distillation_benchmark.json) |
+| Distilled Student Classifier (Teacher: `SmolVLM2`) | CPU L2-Logistic (`L-BFGS-B`, `0 MiB` VRAM thêm) | `0.9286` (`P=1.0000 / R=0.8667`) | `0.0000` | `0.0879 ms` | `0` extra (`<= 1462.9` `SigLIP 2`) | `7c9fd38` / [m4_vlm_distillation_benchmark.json](./docs/benchmarks/m4_vlm_distillation_benchmark.json) |
 
 ### 2.6. M5/M6 RTX 5060 `sm_120` Edge Runtime & MediaMTX E2E Soak
 

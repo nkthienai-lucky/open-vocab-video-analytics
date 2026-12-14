@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from ov_analytics.pipeline.async_vlm_worker import AsyncVlmWorker
+from ov_analytics.pipeline.distillation import (
+    DistillationSample,
+    DistillationTrainer,
+    DistilledEventStudent,
+    EventEvalMetrics,
+    compute_event_metrics,
+    extract_clip_features,
+    teacher_output_to_soft_prob,
+)
 from ov_analytics.pipeline.hot_path import (
     DynamicLabelRegistry,
     HotPathFrameResult,
@@ -10,8 +20,16 @@ from ov_analytics.pipeline.hot_path import (
 )
 
 __all__ = [
+    "AsyncVlmWorker",
+    "DistillationSample",
+    "DistillationTrainer",
+    "DistilledEventStudent",
     "DynamicLabelRegistry",
+    "EventEvalMetrics",
     "HotPathFrameResult",
     "HotPathPipeline",
     "HotPathSummary",
+    "compute_event_metrics",
+    "extract_clip_features",
+    "teacher_output_to_soft_prob",
 ]

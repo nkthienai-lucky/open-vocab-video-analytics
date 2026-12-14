@@ -1,0 +1,640 @@
+"""Apache-2.0 SmolVLM2-2.2B-Instruct adapter (4-bit NF4, license & privacy gated)."""
+
+from __future__ import annotations
+
+import ast
+import gc
+import json
+import math
+import re
+import threading
+from collections.abc import Sequence
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+from cv_edge_sdk.observability.errors import AppError
+
+from ov_analytics.errors import ov_error
+from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.schemas import VlmVerificationOutput
+
+DEFAULT_SMOLVLM2_MODEL = "HuggingFaceTB/SmolVLM2-2.2B-Instruct"
+_JSON_PREFILL = '{"reasoning": "'
+
+_NON_COMMERCIAL_MARKERS: tuple[str, ...] = (
+    "qwen2.5-vl",
+    "qwen2-vl",
+    "qwen-vl",
+    "internvl",
+    "minicpm-v",
+)
+_REMOTE_ENDPOINT_MARKERS: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "ws://",
+    "wss://",
+    "api.openai.com",
+    "openai://",
+    "anthropic",
+    "generativelanguage",
+    "vertex",
+    "bedrock",
+)
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cudaerrormemoryallocation" in msg
+
+
+def _is_non_commercial_model(model_id: str) -> bool:
+    low = model_id.lower()
+    return any(marker in low for marker in _NON_COMMERCIAL_MARKERS)
+
+
+def _is_remote_endpoint(model_id: str) -> bool:
+    low = model_id.strip().lower()
+    if any(low.startswith(prefix) for prefix in ("http://", "https://", "ws://", "wss://")):
+        return True
+    return any(marker in low for marker in _REMOTE_ENDPOINT_MARKERS)
+
+
+def _require_bool(val: Any, *, code: str, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ov_error(code, f"{name} must be bool, got {type(val).__name__}")
+    return val
+
+
+def _extract_first_json_object(raw_text: str) -> str:
+    """Locate the first balanced JSON object inside raw VLM output text."""
+    text = raw_text.strip()
+    start = text.find("{")
+    if start < 0:
+        raise ov_error("CV_VLM_003", f"No JSON object found in VLM response: {text[:160]!r}")
+
+    depth = 0
+    quote_char: str | None = None
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if quote_char is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote_char:
+                quote_char = None
+            continue
+        if ch in ('"', "'"):
+            quote_char = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+    raise ov_error("CV_VLM_003", f"Unterminated JSON object in VLM response: {text[:160]!r}")
+
+
+def parse_vlm_verification_json(raw_text: str, *, event_id: str) -> VlmVerificationOutput:
+    """Parse strict VlmVerificationOutput from VLM text, ignoring benign extra keys."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ov_error("CV_VLM_003", "VLM returned empty output")
+    json_slice = _extract_first_json_object(raw_text)
+    try:
+        loaded = json.loads(json_slice)
+    except json.JSONDecodeError as json_exc:
+        try:
+            loaded = ast.literal_eval(json_slice)
+        except (SyntaxError, ValueError) as py_exc:
+            raise ov_error("CV_VLM_003", f"Invalid JSON from VLM: {json_exc}") from py_exc
+    if not isinstance(loaded, dict):
+        raise ov_error("CV_VLM_003", f"Expected JSON object from VLM, got {type(loaded).__name__}")
+
+    attrs_raw = loaded.get("detected_attributes", ())
+    if attrs_raw is None:
+        attrs: tuple[str, ...] = ()
+    elif isinstance(attrs_raw, (list, tuple)):
+        attrs = tuple(str(item).strip() for item in attrs_raw if str(item).strip())
+    else:
+        raise ov_error(
+            "CV_VLM_003",
+            f"detected_attributes must be list/tuple, got {type(attrs_raw).__name__}",
+        )
+
+    payload: dict[str, Any] = {
+        "event_id": event_id,
+        "verified": loaded.get("verified"),
+        "confidence": loaded.get("confidence"),
+        "reasoning": loaded.get("reasoning"),
+        "detected_attributes": attrs,
+    }
+    try:
+        return VlmVerificationOutput.model_validate(payload)
+    except Exception as exc:
+        raise ov_error("CV_VLM_003", f"VlmVerificationOutput schema mismatch: {exc}") from exc
+
+
+def _validate_and_sample_frames(
+    frames_bgr: Sequence[np.ndarray],
+    *,
+    max_frames: int,
+    max_image_size: int,
+) -> list[np.ndarray]:
+    """Validate BGR uint8 frames, uniformly subsample, and resize longest edge."""
+    if not frames_bgr:
+        raise ov_error("CV_VLM_003", "frames_bgr must not be empty")
+    n = len(frames_bgr)
+    if max_frames == 1:
+        indices = [n // 2]
+    elif n <= max_frames:
+        indices = list(range(n))
+    else:
+        indices = sorted({int(round(i * (n - 1) / (max_frames - 1))) for i in range(max_frames)})
+
+    sampled_rgb: list[np.ndarray] = []
+    for idx in indices:
+        frame = frames_bgr[idx]
+        if (
+            not isinstance(frame, np.ndarray)
+            or frame.ndim != 3
+            or frame.shape[0] <= 0
+            or frame.shape[1] <= 0
+            or frame.shape[2] != 3
+            or frame.dtype != np.uint8
+        ):
+            raise ov_error(
+                "CV_VLM_003",
+                f"Invalid frame[{idx}] (expected HxWx3 uint8)",
+            )
+        h, w = int(frame.shape[0]), int(frame.shape[1])
+        long_edge = max(h, w)
+        resized = frame
+        if long_edge > max_image_size:
+            scale = float(max_image_size) / float(long_edge)
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        sampled_rgb.append(rgb)
+    return sampled_rgb
+
+
+def _build_verification_prompt(question: str) -> str:
+    return (
+        "First describe ONLY what you actually see in these video frames in 'reasoning', "
+        "then judge whether the query matches what you see ('verified': true or false).\n"
+        "Example (match): "
+        '{"reasoning": "The frames show a red bus crossing a bridge.", '
+        '"verified": true, "confidence": 0.95, "detected_attributes": ["bus", "bridge"]}\n'
+        "Example (mismatch): "
+        '{"reasoning": "The frames show an empty office desk, not a cat on a sofa.", '
+        '"verified": false, "confidence": 0.95, "detected_attributes": ["desk", "office"]}\n'
+        f"Query: {question.strip()}\n"
+        "Respond with ONLY one valid double-quoted JSON object:"
+    )
+
+
+def _build_vqa_yesno_prompt(question: str) -> str:
+    q = question.strip().rstrip("?.!")
+    return (
+        f"Look at these video frames carefully. Does this video show {q}? "
+        "Answer strictly Yes or No."
+    )
+
+
+def _extract_yes_no_token_ids(tokenizer: Any) -> tuple[list[int], list[int]]:
+    if tokenizer is None or not hasattr(tokenizer, "encode"):
+        return [], []
+    yes_ids: list[int] = []
+    no_ids: list[int] = []
+    for text in ("Yes", " Yes", "yes", " yes"):
+        encoded = tokenizer.encode(text, add_special_tokens=False)
+        if (
+            isinstance(encoded, list)
+            and len(encoded) == 1
+            and isinstance(encoded[0], int)
+            and encoded[0] not in yes_ids
+        ):
+            yes_ids.append(encoded[0])
+    for text in ("No", " No", "no", " no"):
+        encoded = tokenizer.encode(text, add_special_tokens=False)
+        if (
+            isinstance(encoded, list)
+            and len(encoded) == 1
+            and isinstance(encoded[0], int)
+            and encoded[0] not in no_ids
+        ):
+            no_ids.append(encoded[0])
+    return yes_ids, no_ids
+
+
+def _parse_yesno_and_logit_prob(
+    ans_text: str,
+    *,
+    event_id: str,
+    scores: Any = None,
+    tokenizer: Any = None,
+) -> VlmVerificationOutput:
+    """Parse Yes/No answer and calibrate confidence from binary softmax logits if available."""
+    cleaned = ans_text.strip() if isinstance(ans_text, str) else ""
+    match = re.search(r"\b(yes|no)\b", cleaned.lower())
+    if match is None:
+        raise ov_error("CV_VLM_003", f"Expected Yes/No from VLM, got: {cleaned[:120]!r}")
+    ans_is_yes = match.group(1) == "yes"
+    starts_with_verdict = re.match(r"^(yes|no)\b", cleaned.lower()) is not None
+    p_yes = 0.85 if ans_is_yes else 0.15
+
+    yes_ids, no_ids = _extract_yes_no_token_ids(tokenizer)
+    calibrated = False
+    if starts_with_verdict and scores and len(scores) > 0 and yes_ids and no_ids:
+        step0 = scores[0]
+        row = step0[0] if getattr(step0, "ndim", 1) > 1 else step0
+        z_yes = max(float(row[tid].item()) for tid in yes_ids)
+        z_no = max(float(row[tid].item()) for tid in no_ids)
+        if math.isfinite(z_yes) and math.isfinite(z_no):
+            diff = max(-60.0, min(60.0, z_yes - z_no))
+            logit_p_yes = 1.0 / (1.0 + math.exp(-diff))
+            if (logit_p_yes >= 0.5) == ans_is_yes:
+                p_yes = logit_p_yes
+                confidence = min(0.999, max(0.5, max(p_yes, 1.0 - p_yes)))
+                calibrated = True
+    verified = ans_is_yes
+    if not calibrated:
+        confidence = 0.85
+
+    label = "Yes" if verified else "No"
+    return VlmVerificationOutput(
+        event_id=event_id,
+        verified=verified,
+        confidence=confidence,
+        reasoning=f"VLM visual check ({label}, p_yes={p_yes:.3f}): {cleaned[:120] or label}",
+        detected_attributes=(),
+    )
+
+
+class SmolVLM2Adapter:
+    """Tier 3 async VLM verifier wrapping HuggingFaceTB/SmolVLM2-2.2B-Instruct (Apache-2.0)."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_SMOLVLM2_MODEL,
+        device: str = "cuda:0",
+        quantization: Literal["nf4_4bit", "bf16", "fp32"] = "nf4_4bit",
+        response_format: Literal["vqa_yesno", "json"] = "vqa_yesno",
+        estimated_vram_mb: int = 2200,
+        max_frames: int = 8,
+        max_image_size: int = 384,
+        max_new_tokens: int = 112,
+        allow_non_commercial_teacher: bool = False,
+        privacy_mode: Literal["strict", "relaxed"] = "strict",
+        use_remote_api: bool = False,
+        governor: VramBudgetGovernor | None = None,
+    ) -> None:
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ov_error("CV_VLM_001", "model_id must be a non-empty string")
+        if not isinstance(device, str) or not device.strip():
+            raise ov_error("CV_VLM_001", "device must be a non-empty string")
+        if quantization not in ("nf4_4bit", "bf16", "fp32"):
+            raise ov_error("CV_VLM_001", f"Invalid quantization: {quantization!r}")
+        if (
+            isinstance(estimated_vram_mb, bool)
+            or not isinstance(estimated_vram_mb, int)
+            or estimated_vram_mb < 0
+        ):
+            raise ValueError(
+                f"estimated_vram_mb must be non-negative int, got {estimated_vram_mb!r}"
+            )
+        allow_nc = _require_bool(
+            allow_non_commercial_teacher,
+            code="CV_VLM_001",
+            name="allow_non_commercial_teacher",
+        )
+        if privacy_mode not in ("strict", "relaxed"):
+            raise ov_error("CV_VLM_004", f"Invalid privacy_mode: {privacy_mode!r}")
+        if response_format not in ("vqa_yesno", "json"):
+            raise ov_error("CV_VLM_003", f"Invalid response_format: {response_format!r}")
+        remote_flag = _require_bool(use_remote_api, code="CV_VLM_004", name="use_remote_api")
+        if isinstance(max_frames, bool) or max_frames < 1:
+            raise ValueError(f"max_frames must be >= 1, got {max_frames!r}")
+        if isinstance(max_image_size, bool) or max_image_size < 32:
+            raise ValueError(f"max_image_size must be >= 32, got {max_image_size!r}")
+        if isinstance(max_new_tokens, bool) or max_new_tokens < 16:
+            raise ValueError(f"max_new_tokens must be >= 16, got {max_new_tokens!r}")
+
+        clean_model_id = model_id.strip()
+        if privacy_mode == "strict" and (remote_flag or _is_remote_endpoint(clean_model_id)):
+            raise ov_error(
+                "CV_VLM_004",
+                f"Remote VLM '{clean_model_id}' blocked under PRIVACY_MODE=strict",
+            )
+        if not allow_nc and _is_non_commercial_model(clean_model_id):
+            raise ov_error(
+                "CV_VLM_001",
+                f"Non-commercial model '{clean_model_id}' blocked unless "
+                "allow_non_commercial_teacher=True",
+            )
+
+        self.model_id = clean_model_id
+        self.device = device
+        self.quantization = quantization
+        self.response_format = response_format
+        self.estimated_vram_mb = estimated_vram_mb
+        self.max_frames = max_frames
+        self.max_image_size = max_image_size
+        self.max_new_tokens = max_new_tokens
+        self.allow_non_commercial_teacher = allow_non_commercial_teacher
+        self.privacy_mode = privacy_mode
+        self.use_remote_api = use_remote_api
+        self._governor = governor
+
+        self._lock = threading.RLock()
+        self._processor: Any = None
+        self._model: Any = None
+        self._compute_dtype: Any = None
+        self._uses_quantized_device_map: bool = False
+        self._active_quantization: str = quantization
+        self._last_peak_vram_mb: float | None = None
+
+        if self._governor is not None:
+            self._governor.register_shed_handler(
+                "vlm",
+                self.unload,
+                key=f"SmolVLM2Adapter:{id(self)}",
+            )
+
+    @property
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._model is not None and self._processor is not None
+
+    @property
+    def last_peak_vram_mb(self) -> float | None:
+        return self._last_peak_vram_mb
+
+    @property
+    def active_quantization(self) -> str:
+        return self._active_quantization
+
+    def _assert_runtime_gates(self) -> None:
+        if self.privacy_mode == "strict" and (
+            self.use_remote_api or _is_remote_endpoint(self.model_id)
+        ):
+            raise ov_error(
+                "CV_VLM_004",
+                f"Remote VLM '{self.model_id}' blocked under PRIVACY_MODE=strict",
+            )
+        if not self.allow_non_commercial_teacher and _is_non_commercial_model(self.model_id):
+            raise ov_error(
+                "CV_VLM_001",
+                f"Non-commercial model '{self.model_id}' blocked by license gate",
+            )
+
+    def load(self) -> None:
+        """Lazily load SmolVLM2 processor + model (4-bit NF4 on CUDA, local_files_only first)."""
+        with self._lock:
+            self._assert_runtime_gates()
+            if self._model is not None and self._processor is not None:
+                return
+            try:
+                import torch
+                from transformers import AutoModelForImageTextToText, AutoProcessor
+
+                use_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
+                target_device = self.device if use_cuda else "cpu"
+                compute_dtype = (
+                    torch.bfloat16
+                    if (use_cuda and self.quantization in ("nf4_4bit", "bf16"))
+                    else torch.float32
+                )
+                self.device = target_device
+                self._compute_dtype = compute_dtype
+
+                local_source = Path(self.model_id).exists()
+                load_attempts = (True,) if local_source else (True, False)
+                last_exc: Exception | None = None
+                processor: Any = None
+                model: Any = None
+
+                quant_cfg: Any = None
+                use_bnb = use_cuda and self.quantization == "nf4_4bit"
+                if use_bnb:
+                    from transformers import BitsAndBytesConfig
+
+                    quant_cfg = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_use_double_quant=True,
+                        bnb_4bit_compute_dtype=torch.bfloat16,
+                    )
+                    self._active_quantization = "nf4_4bit"
+                elif not use_cuda or self.quantization == "fp32":
+                    self._active_quantization = "fp32"
+                else:
+                    self._active_quantization = "bf16"
+
+                for local_only in load_attempts:
+                    try:
+                        processor = AutoProcessor.from_pretrained(
+                            self.model_id,
+                            local_files_only=local_only,
+                        )
+                        model_kwargs: dict[str, Any] = {
+                            "dtype": compute_dtype,
+                            "local_files_only": local_only,
+                        }
+                        if quant_cfg is not None:
+                            model_kwargs["quantization_config"] = quant_cfg
+                            model_kwargs["device_map"] = {"": target_device}
+                        model = AutoModelForImageTextToText.from_pretrained(
+                            self.model_id,
+                            **model_kwargs,
+                        )
+                        if quant_cfg is None:
+                            model = model.to(target_device)
+                        model.eval()
+                        break
+                    except OSError as exc:
+                        last_exc = exc
+
+                if model is None or processor is None:
+                    assert last_exc is not None
+                    raise last_exc
+
+                img_proc = getattr(processor, "image_processor", None)
+                if img_proc is not None:
+                    if hasattr(img_proc, "do_image_splitting"):
+                        img_proc.do_image_splitting = False
+                    if hasattr(img_proc, "size") and isinstance(img_proc.size, dict):
+                        img_proc.size = {"longest_edge": self.max_image_size}
+
+                self._processor = processor
+                self._model = model
+                self._uses_quantized_device_map = quant_cfg is not None
+            except AppError:
+                raise
+            except Exception as exc:
+                if _is_cuda_oom(exc):
+                    if self._governor is not None:
+                        self._governor.record_oom_shedding(exc)
+                    self.unload()
+                    raise ov_error(
+                        "CV_VRAM_002", f"CUDA OOM loading VLM '{self.model_id}': {exc}"
+                    ) from exc
+                raise ov_error(
+                    "CV_VLM_001", f"Failed to load VLM '{self.model_id}': {exc}"
+                ) from exc
+
+    def unload(self) -> None:
+        """Idempotently release VLM model/processor weights and CUDA allocator cache."""
+        with self._lock:
+            self._model = None
+            self._processor = None
+            self._compute_dtype = None
+            self._uses_quantized_device_map = False
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def verify_event(
+        self,
+        event_id: str,
+        frames_bgr: Sequence[np.ndarray],
+        question: str,
+    ) -> VlmVerificationOutput:
+        """Verify an open-vocab video event clip and emit strict VlmVerificationOutput."""
+        self._assert_runtime_gates()
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise ov_error("CV_VLM_003", "event_id must be a non-blank string")
+        if not isinstance(question, str) or not question.strip():
+            raise ov_error("CV_VLM_003", "question must be a non-blank string")
+        clean_event_id = event_id.strip()
+
+        sampled_rgb = _validate_and_sample_frames(
+            frames_bgr,
+            max_frames=self.max_frames,
+            max_image_size=self.max_image_size,
+        )
+
+        lease_ctx = (
+            self._governor.acquire_tier("vlm", self.estimated_vram_mb)
+            if self._governor is not None
+            else nullcontext()
+        )
+        try:
+            with lease_ctx, self._lock:
+                self.load()
+                import torch
+                from PIL import Image
+
+                use_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
+                if use_cuda:
+                    torch.cuda.reset_peak_memory_stats(self.device)
+
+                pil_frames = [Image.fromarray(rgb) for rgb in sampled_rgb]
+                content: list[dict[str, Any]] = [{"type": "image"} for _ in pil_frames]
+                prompt_text = (
+                    _build_vqa_yesno_prompt(question)
+                    if self.response_format == "vqa_yesno"
+                    else _build_verification_prompt(question)
+                )
+                content.append({"type": "text", "text": prompt_text})
+                messages = [{"role": "user", "content": content}]
+
+                text_prompt = self._processor.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                if self.response_format == "json":
+                    text_prompt = text_prompt + _JSON_PREFILL
+
+                inputs = self._processor(
+                    text=[text_prompt],
+                    images=[pil_frames],
+                    padding=True,
+                    return_tensors="pt",
+                )
+                target_dtype = self._compute_dtype
+                moved_inputs: dict[str, Any] = {}
+                for key, val in dict(inputs).items():
+                    if hasattr(val, "to"):
+                        if torch.is_floating_point(val) and target_dtype is not None:
+                            moved_inputs[key] = val.to(self.device, dtype=target_dtype)
+                        else:
+                            moved_inputs[key] = val.to(self.device)
+                    else:
+                        moved_inputs[key] = val
+
+                input_ids = moved_inputs.get("input_ids")
+                prompt_len = int(input_ids.shape[1]) if input_ids is not None else 0
+
+                with torch.inference_mode():
+                    if self.response_format == "vqa_yesno":
+                        gen_out = self._model.generate(
+                            **moved_inputs,
+                            max_new_tokens=min(self.max_new_tokens, 16),
+                            do_sample=False,
+                            return_dict_in_generate=True,
+                            output_scores=True,
+                        )
+                    else:
+                        gen_out = self._model.generate(
+                            **moved_inputs,
+                            max_new_tokens=self.max_new_tokens,
+                            do_sample=False,
+                        )
+
+                if hasattr(gen_out, "sequences"):
+                    seq_tensor = gen_out.sequences
+                    gen_scores = getattr(gen_out, "scores", None)
+                else:
+                    seq_tensor = gen_out
+                    gen_scores = None
+
+                if hasattr(seq_tensor, "__getitem__") and prompt_len > 0:
+                    trimmed_ids = [out_seq[prompt_len:] for out_seq in seq_tensor]
+                else:
+                    trimmed_ids = seq_tensor
+
+                decoded = self._processor.batch_decode(
+                    trimmed_ids,
+                    skip_special_tokens=True,
+                    clean_up_tokenization_spaces=False,
+                )
+                if use_cuda:
+                    self._last_peak_vram_mb = float(
+                        torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+                    )
+
+                raw_answer = str(decoded[0]) if decoded else ""
+                if self.response_format == "vqa_yesno":
+                    return _parse_yesno_and_logit_prob(
+                        raw_answer,
+                        event_id=clean_event_id,
+                        scores=gen_scores,
+                        tokenizer=getattr(self._processor, "tokenizer", None),
+                    )
+                if raw_answer and not raw_answer.lstrip().startswith(("{", "```")):
+                    raw_answer = _JSON_PREFILL + raw_answer
+                return parse_vlm_verification_json(raw_answer, event_id=clean_event_id)
+        except AppError:
+            raise
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
+                raise ov_error(
+                    "CV_VRAM_002", f"CUDA OOM during SmolVLM2 verify_event: {exc}"
+                ) from exc
+            raise ov_error("CV_VLM_001", f"SmolVLM2 verify_event failed: {exc}") from exc
