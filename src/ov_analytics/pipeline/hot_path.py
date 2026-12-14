@@ -163,12 +163,15 @@ class HotPathPipeline:
         h, w = frame.frame_bgr.shape[:2]
         gate_decision = self._motion_gate.evaluate(frame.frame_bgr)
         is_keyframe = (frame.frame_idx % self.config.keyframe_interval) == 0
+        should_ground = gate_decision.reason in ("warmup", "periodic_refresh") or (
+            gate_decision.should_run_detector and is_keyframe
+        )
 
         ran_grounder = False
         indexed_count = 0
         tracks: list[TrackOutput]
 
-        if not gate_decision.should_run_detector or not is_keyframe:
+        if not should_ground:
             tracks = self._tracker.predict_only(
                 frame.frame_idx,
                 frame.ts_ms,

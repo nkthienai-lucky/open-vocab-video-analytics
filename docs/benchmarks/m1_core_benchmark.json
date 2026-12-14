@@ -5,29 +5,29 @@
     "entries": 1000,
     "dim": 768,
     "queries": 50,
-    "python_total_ms": 708.346,
-    "rust_total_ms": 76.961,
-    "rust_per_query_ms": 1.5392,
-    "speedup_x": 9.2,
+    "python_total_ms": 819.245,
+    "rust_total_ms": 83.035,
+    "rust_per_query_ms": 1.6607,
+    "speedup_x": 9.87,
     "max_abs_diff": 2.1197966923458544e-08
   },
   "gallery_10k": {
     "entries": 10000,
     "dim": 768,
     "queries": 50,
-    "python_total_ms": 8026.024,
-    "rust_total_ms": 1458.998,
-    "rust_per_query_ms": 29.18,
-    "speedup_x": 5.5,
+    "python_total_ms": 9119.739,
+    "rust_total_ms": 1354.997,
+    "rust_per_query_ms": 27.0999,
+    "speedup_x": 6.73,
     "max_abs_diff": 2.650516972568795e-08
   },
   "pipeline_and_wal": {
     "hot_path": {
       "frames_read": 60,
-      "keyframe_ground_calls": 11,
+      "keyframe_ground_calls": 12,
       "motion_skips": 27,
-      "embeddings_indexed": 22,
-      "fps": 480.49,
+      "embeddings_indexed": 24,
+      "fps": 620.61,
       "tracker_backend": "rust"
     },
     "sqlite_wal_stress": {
@@ -35,7 +35,7 @@
       "tx_per_thread": 50,
       "journal_mode": "wal",
       "rows_written": 300,
-      "elapsed_ms": 33.24
+      "elapsed_ms": 43.09
     }
   }
 }

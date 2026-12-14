@@ -103,6 +103,28 @@ def test_governor_oom_shedding_and_cooldown_recovery() -> None:
         assert gov.state == "MASK_ACTIVE"
 
 
+def test_governor_oom_defers_shedding_until_active_lease_exits_and_nvml_fallback() -> None:
+    from ov_analytics.runtime.nvml_probe import NvmlGpuProbe
+
+    probe = NvmlGpuProbe(device_index=0, fallback_total_mb=8151)
+    assert probe.total_vram_mb() > 0
+    assert probe.used_vram_mb() >= 0
+
+    gov = VramBudgetGovernor(VramBudgetConfig(shed_cooldown_sec=5.0))
+    evicted: list[str] = []
+    gov.register_shed_handler("mask", lambda: evicted.append("mask"))
+
+    with gov.acquire_tier("mask"):
+        gov.record_oom_shedding(RuntimeError("CUDA out of memory"))
+        # Must NOT shed while mask lease is active!
+        assert evicted == []
+        assert gov.resident_mb_for("mask") == 1800
+
+    # Deferred shed executes cleanly on lease exit.
+    assert evicted == ["mask"]
+    assert gov.resident_mb_for("mask") == 0
+
+
 @given(
     ops=st.lists(
         st.tuples(

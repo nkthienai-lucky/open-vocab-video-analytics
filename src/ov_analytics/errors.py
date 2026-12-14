@@ -41,11 +41,6 @@ def scrub_ov_secrets(value: Any) -> Any:
     base = scrub_secrets(value)
     if isinstance(base, str):
         return _HF_TOKEN_RE.sub("[REDACTED]", base)
-    if isinstance(base, (bytes, bytearray)):
-        decoded = bytes(base).decode("utf-8", errors="replace")
-        return _HF_TOKEN_RE.sub("[REDACTED]", decoded)
-    if isinstance(base, BaseException):
-        return _HF_TOKEN_RE.sub("[REDACTED]", str(base))
     if isinstance(base, Mapping):
         return {k: scrub_ov_secrets(v) for k, v in base.items()}
     if isinstance(base, list):

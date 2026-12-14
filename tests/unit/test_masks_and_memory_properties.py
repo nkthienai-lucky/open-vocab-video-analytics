@@ -65,6 +65,25 @@ def test_mask_edge_cases_all_ones_1x1_and_validation() -> None:
         encode_mask_rle(np.array([[1.0, float("nan")], [0.0, 0.0]]))
     assert exc_nan.value.code_str == "CV_MASK_002"
 
+    # Spatially disjoint non-empty boundaries must return F=0.0 cleanly (P+R == 0.0 guard).
+    m1 = np.zeros((64, 64), dtype=np.uint8)
+    m2 = np.zeros((64, 64), dtype=np.uint8)
+    m1[2:8, 2:8] = 1
+    m2[50:58, 50:58] = 1
+    assert compute_j_and_f(m1, m2) == (0.0, 0.0, 0.0)
+
+    # pin_first_seed=False replaces oldest seed when capacity is full.
+    pol_replace = BoundedMemoryBankPolicy(
+        max_pinned_seed_frames=1,
+        max_recent_frames=3,
+        max_total_entries=4,
+        pin_first_seed=False,
+    )
+    pol_replace.record_frame(0, is_seed=True)
+    res_new_seed = pol_replace.record_frame(50, is_seed=True)
+    assert res_new_seed.evicted_frames == (0,)
+    assert pol_replace.seed_frames == (50,)
+
 
 def test_bounded_memory_bank_long_stream_10k_frames_and_seed_invariants() -> None:
     policy = BoundedMemoryBankPolicy(

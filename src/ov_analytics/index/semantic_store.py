@@ -89,8 +89,10 @@ class SemanticVideoIndex:
     ) -> None:
         if embedding_dim <= 0:
             raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
-        if siglip_logit_scale <= 0.0:
-            raise ValueError(f"siglip_logit_scale must be > 0, got {siglip_logit_scale}")
+        if not math.isfinite(siglip_logit_scale) or siglip_logit_scale <= 0.0:
+            raise ValueError(f"siglip_logit_scale must be finite > 0, got {siglip_logit_scale!r}")
+        if not math.isfinite(siglip_logit_bias):
+            raise ValueError(f"siglip_logit_bias must be finite, got {siglip_logit_bias!r}")
 
         self._dim = int(embedding_dim)
         self._logit_scale = float(siglip_logit_scale)
@@ -142,6 +144,12 @@ class SemanticVideoIndex:
                 f"Embedding shape {arr.shape} does not match index dim=({self._dim},)",
                 details={"expected_dim": self._dim, "actual_shape": list(arr.shape)},
             )
+        if not np.isfinite(arr).all():
+            raise ov_error(
+                "CV_QUERY_002",
+                "Embedding contains NaN or Inf values",
+                details={"expected_dim": self._dim},
+            )
         return arr
 
     def upsert_observation(
@@ -163,7 +171,53 @@ class SemanticVideoIndex:
         x1, y1, x2, y2 = bbox_xyxy
 
         # Lock order invariant: always acquire self._lock before self._db.transaction().
-        with self._lock:
+        with self._lock, self._db.transaction():
+            exists = self._db.fetchone(
+                "SELECT 1 FROM observations WHERE uid = ?",
+                (obs_uid,),
+            )
+            inc_obs = 0 if exists is not None else 1
+            self._db.execute(
+                """
+                    INSERT INTO tracks (
+                        track_uid, track_id, cam_id, class_label,
+                        first_ts_ms, last_ts_ms, observation_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(track_uid) DO UPDATE SET
+                        class_label = excluded.class_label,
+                        first_ts_ms = MIN(tracks.first_ts_ms, excluded.first_ts_ms),
+                        last_ts_ms = MAX(tracks.last_ts_ms, excluded.last_ts_ms),
+                        observation_count = tracks.observation_count + ?
+                    """,
+                (
+                    track_uid,
+                    int(track_id),
+                    cam_id,
+                    class_label,
+                    int(ts_ms),
+                    int(ts_ms),
+                    inc_obs,
+                ),
+            )
+            self._db.execute(
+                """
+                    INSERT OR REPLACE INTO observations (
+                        uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                (
+                    obs_uid,
+                    track_uid,
+                    int(frame_idx),
+                    int(ts_ms),
+                    float(x1),
+                    float(y1),
+                    float(x2),
+                    float(y2),
+                    float(conf),
+                ),
+            )
+            # Upsert gallery before exiting transaction so validation failure rolls back SQLite.
             self._gallery.upsert(
                 uid=obs_uid,
                 global_id=str(track_id),
@@ -174,39 +228,6 @@ class SemanticVideoIndex:
                 emb=emb_arr,
                 part_vis=(1.0, 1.0),
             )
-            with self._db.transaction():
-                self._db.execute(
-                    """
-                    INSERT INTO tracks (
-                        track_uid, track_id, cam_id, class_label,
-                        first_ts_ms, last_ts_ms, observation_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, 1)
-                    ON CONFLICT(track_uid) DO UPDATE SET
-                        class_label = excluded.class_label,
-                        first_ts_ms = MIN(tracks.first_ts_ms, excluded.first_ts_ms),
-                        last_ts_ms = MAX(tracks.last_ts_ms, excluded.last_ts_ms),
-                        observation_count = tracks.observation_count + 1
-                    """,
-                    (track_uid, int(track_id), cam_id, class_label, int(ts_ms), int(ts_ms)),
-                )
-                self._db.execute(
-                    """
-                    INSERT OR REPLACE INTO observations (
-                        uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        obs_uid,
-                        track_uid,
-                        int(frame_idx),
-                        int(ts_ms),
-                        float(x1),
-                        float(y1),
-                        float(x2),
-                        float(y2),
-                        float(conf),
-                    ),
-                )
         return obs_uid
 
     def query(

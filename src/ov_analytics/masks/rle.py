@@ -114,7 +114,12 @@ def compute_contour_f(
     bound_th: float = 0.008,
 ) -> float:
     """Compute DAVIS/SA-V contour F-measure using boundary distance matching."""
-    if isinstance(bound_th, bool) or not math.isfinite(bound_th) or bound_th < 0.0:
+    if (
+        isinstance(bound_th, bool)
+        or not isinstance(bound_th, (int, float))
+        or not math.isfinite(bound_th)
+        or bound_th < 0.0
+    ):
         raise ValueError(f"bound_th must be finite >= 0, got {bound_th!r}")
     pred, gt = _validate_pair(pred_mask, gt_mask)
     pred_b = pred > 0

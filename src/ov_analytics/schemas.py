@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
 from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 
 def _reject_bool_int(val: Any) -> int:
@@ -34,7 +34,11 @@ def _validate_xyxy(box: tuple[float, float, float, float]) -> tuple[float, float
     return (x1, y1, x2, y2)
 
 
-StrictInt = Annotated[int, _reject_bool_int]
+def _strip_non_empty(val: str) -> str:
+    cleaned = val.strip()
+    if not cleaned:
+        raise ValueError("String field must not be blank")
+    return cleaned
 
 
 class _StrictModel(BaseModel):
@@ -76,7 +80,7 @@ class PointPromptSpec(_StrictModel):
 
     kind: Literal["point"] = "point"
     xy: tuple[float, float]
-    is_positive: bool = True
+    is_positive: StrictBool = True
 
     @field_validator("xy", mode="before")
     @classmethod
@@ -103,6 +107,11 @@ class OpenVocabDetection(_StrictModel):
     conf: float = Field(ge=0.0, le=1.0)
     label: str = Field(min_length=1)
     prompt_index: int = Field(ge=0)
+
+    @field_validator("label")
+    @classmethod
+    def _check_label(cls, value: str) -> str:
+        return _strip_non_empty(value)
 
     @field_validator("xyxy", mode="before")
     @classmethod
@@ -173,6 +182,11 @@ class TrackMaskRecord(_StrictModel):
     j_score: float | None = Field(default=None, ge=0.0, le=1.0)
     f_score: float | None = Field(default=None, ge=0.0, le=1.0)
 
+    @field_validator("class_label")
+    @classmethod
+    def _check_class_label(cls, value: str) -> str:
+        return _strip_non_empty(value)
+
     @field_validator("track_id", "frame_idx", "ts_ms", mode="before")
     @classmethod
     def _check_ints(cls, value: Any) -> int:
@@ -204,6 +218,11 @@ class SemanticIndexRecord(_StrictModel):
     t_end_ms: int = Field(ge=0)
     embedding_dim: int = Field(default=768, gt=0)
     confidence: float = Field(ge=0.0, le=1.0)
+
+    @field_validator("uid", "cam_id", "class_label")
+    @classmethod
+    def _check_non_blank(cls, value: str) -> str:
+        return _strip_non_empty(value)
 
     @field_validator("track_id", "t_start_ms", "t_end_ms", "embedding_dim", mode="before")
     @classmethod
@@ -295,10 +314,15 @@ class VlmVerificationOutput(_StrictModel):
     """Structured output contract returned by async VLM verification."""
 
     event_id: str = Field(min_length=1)
-    verified: bool
+    verified: StrictBool
     confidence: float = Field(ge=0.0, le=1.0)
     reasoning: str = Field(min_length=1)
     detected_attributes: tuple[str, ...] = ()
+
+    @field_validator("event_id", "reasoning")
+    @classmethod
+    def _check_non_blank(cls, value: str) -> str:
+        return _strip_non_empty(value)
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -358,8 +382,14 @@ class PipelineConfig(_StrictModel):
     embedding_dim: int = Field(default=768, ge=1)
     siglip_logit_scale: float = Field(default=10.0, gt=0.0)
     siglip_logit_bias: float = -2.0
-    allow_non_commercial_teacher: bool = False
+    allow_non_commercial_teacher: StrictBool = False
     privacy_mode: Literal["strict", "relaxed"] = "strict"
+
+    @field_validator("cam_id")
+    @classmethod
+    def _check_cam_id(cls, value: str) -> str:
+        return _strip_non_empty(value)
+
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
     tracker: UnifiedTrackerConfig = Field(default_factory=UnifiedTrackerConfig)
     vram_budget: VramBudgetConfig = Field(default_factory=VramBudgetConfig)

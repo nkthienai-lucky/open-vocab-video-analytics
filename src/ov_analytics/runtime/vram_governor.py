@@ -52,6 +52,7 @@ class VramBudgetGovernor:
 
         self._active_leases: dict[TierName, int] = {t: 0 for t in _ALL_TIERS}
         self._resident_mb: dict[TierName, int] = {t: 0 for t in _ALL_TIERS}
+        self._tier_gen: dict[TierName, int] = {t: 0 for t in _ALL_TIERS}
         self._shed_handlers: dict[TierName, Callable[[], None]] = {}
         self._pending_shed: set[TierName] = set()
         self._shed_until: float = 0.0
@@ -120,32 +121,43 @@ class VramBudgetGovernor:
         )
         return ok, projected_managed, projected_physical, physical_ceiling
 
-    def _invoke_shed_unlocked(self, candidates: list[tuple[TierName, Callable[[], None]]]) -> None:
-        shed_done: list[TierName] = []
-        for target_tier, handler in candidates:
-            handler()
-            shed_done.append(target_tier)
-        with self._lock:
-            for target_tier in shed_done:
-                if self._active_leases[target_tier] == 0:
-                    self._resident_mb[target_tier] = 0
-                    self._pending_shed.discard(target_tier)
+    def _invoke_shed_unlocked(
+        self,
+        candidates: list[tuple[TierName, int, Callable[[], None]]],
+    ) -> None:
+        shed_done: list[tuple[TierName, int]] = []
+        try:
+            for target_tier, snap_gen, handler in candidates:
+                handler()
+                shed_done.append((target_tier, snap_gen))
+        finally:
+            if shed_done:
+                with self._lock:
+                    for target_tier, snap_gen in shed_done:
+                        if (
+                            self._active_leases[target_tier] == 0
+                            and self._tier_gen[target_tier] == snap_gen
+                        ):
+                            self._resident_mb[target_tier] = 0
+                            self._pending_shed.discard(target_tier)
 
     def evict_tier(self, tier: TierName) -> bool:
         """Explicitly evict a cached tier's resident weights if no active lease is held."""
         handler: Callable[[], None] | None = None
+        snap_gen = 0
         with self._lock:
             if self._active_leases[tier] > 0:
                 return False
             if self._resident_mb[tier] == 0:
                 return True
+            snap_gen = self._tier_gen[tier]
             handler = self._shed_handlers.get(tier)
             if handler is None:
                 self._resident_mb[tier] = 0
                 return True
         handler()
         with self._lock:
-            if self._active_leases[tier] == 0:
+            if self._active_leases[tier] == 0 and self._tier_gen[tier] == snap_gen:
                 self._resident_mb[tier] = 0
                 self._pending_shed.discard(tier)
                 return True
@@ -168,7 +180,7 @@ class VramBudgetGovernor:
             req_mb = estimated_mb
 
         # Step 1: Cooldown & initial admission check + collect safe shed candidates under lock.
-        candidates: list[tuple[TierName, Callable[[], None]]] = []
+        candidates: list[tuple[TierName, int, Callable[[], None]]] = []
         with self._lock:
             self._refresh_shedding_locked()
             if self._in_shed_cooldown and tier in ("mask", "vlm"):
@@ -183,7 +195,7 @@ class VramBudgetGovernor:
                     if self._active_leases[other] == 0 and self._resident_mb[other] > 0:
                         handler = self._shed_handlers.get(other)
                         if handler is not None:
-                            candidates.append((other, handler))
+                            candidates.append((other, self._tier_gen[other], handler))
                         else:
                             # No external handler registered; drop accounting cleanly.
                             self._resident_mb[other] = 0
@@ -235,6 +247,7 @@ class VramBudgetGovernor:
                 )
 
             self._active_leases[tier] += 1
+            self._tier_gen[tier] += 1
             if req_mb > self._resident_mb[tier]:
                 self._resident_mb[tier] = req_mb
             lease = VramLease(lease_id=lease_id, tier=tier, reserved_mb=req_mb)
@@ -243,9 +256,11 @@ class VramBudgetGovernor:
             yield lease
         finally:
             deferred_handler: Callable[[], None] | None = None
+            deferred_gen = 0
             with self._lock:
                 self._active_leases[tier] = max(0, self._active_leases[tier] - 1)
                 if self._active_leases[tier] == 0 and tier in self._pending_shed:
+                    deferred_gen = self._tier_gen[tier]
                     deferred_handler = self._shed_handlers.get(tier)
                     if deferred_handler is None:
                         self._resident_mb[tier] = 0
@@ -253,13 +268,13 @@ class VramBudgetGovernor:
             if deferred_handler is not None:
                 deferred_handler()
                 with self._lock:
-                    if self._active_leases[tier] == 0:
+                    if self._active_leases[tier] == 0 and self._tier_gen[tier] == deferred_gen:
                         self._resident_mb[tier] = 0
                         self._pending_shed.discard(tier)
 
     def record_oom_shedding(self, exc: BaseException) -> None:
         """Enter SHEDDING state on CUDA OOM and evict non-hot tiers safely."""
-        to_shed_now: list[tuple[TierName, Callable[[], None]]] = []
+        to_shed_now: list[tuple[TierName, int, Callable[[], None]]] = []
         with self._lock:
             self._in_shed_cooldown = True
             self._shed_until = self._clock() + self.config.shed_cooldown_sec
@@ -267,7 +282,7 @@ class VramBudgetGovernor:
                 if self._active_leases[tier] == 0:
                     handler = self._shed_handlers.get(tier)
                     if handler is not None and self._resident_mb[tier] > 0:
-                        to_shed_now.append((tier, handler))
+                        to_shed_now.append((tier, self._tier_gen[tier], handler))
                     else:
                         self._resident_mb[tier] = 0
                 else:

@@ -77,6 +77,7 @@ def test_hot_path_mp4_end_to_end_retrieval_and_motion_gate(tmp_path: Path) -> No
         assert summary.keyframe_ground_calls >= 2
         assert summary.motion_skips >= 1
         assert summary.embeddings_indexed >= 2
+        assert index.track_count() == 2
 
         seq1, payload1 = pipeline.live_hub.snapshot(include_frame=True)
         assert seq1 == 24
@@ -91,8 +92,8 @@ def test_hot_path_mp4_end_to_end_retrieval_and_motion_gate(tmp_path: Path) -> No
         assert matches[0].class_label == "red suitcase"
         assert matches[0].calibrated_score > 0.5
 
-        with pytest.raises(AppError) as exc_info:
-            pipeline.run_source(OpenCvVideoSource(mp4_path), ["   "])
+        with OpenCvVideoSource(mp4_path) as bad_src, pytest.raises(AppError) as exc_info:
+            pipeline.run_source(bad_src, ["   "])
         assert exc_info.value.code_str == "CV_GROUND_003"
     finally:
         index.close()
