@@ -26,6 +26,7 @@ HEAVY_ML_MODULES = frozenset(
 )
 ML_ALLOWED_FILES = frozenset(
     {
+        "src/ov_analytics/adapters/edge_grounder.py",
         "src/ov_analytics/adapters/grounding_dino.py",
         "src/ov_analytics/adapters/owlv2.py",
         "src/ov_analytics/adapters/sam2_tracker.py",

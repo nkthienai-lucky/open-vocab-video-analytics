@@ -956,6 +956,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8088)
     parser.add_argument("--no-trt-owlv2", action="store_true")
     parser.add_argument("--no-trt-siglip2", action="store_true")
+    parser.add_argument("--no-async-grounding", action="store_true")
     parser.add_argument("--vn-traffic-src", type=Path, default=DEFAULT_VN_TRAFFIC_SRC)
     args = parser.parse_args()
 
@@ -983,7 +984,12 @@ def main() -> None:
         active_scene = {"id": "vn_traffic"}
         scene_lock = threading.RLock()
 
-        cfg = PipelineConfig.for_open_vocab(cam_id="ov_demo_cam0", keyframe_interval=5)
+        cfg = PipelineConfig.for_open_vocab(
+            cam_id="ov_demo_cam0",
+            keyframe_interval=5,
+            max_crops_per_keyframe=6,
+            async_grounding=not args.no_async_grounding,
+        )
         probe = NvmlGpuProbe(device_index=0)
         gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
         index = SemanticVideoIndex(
