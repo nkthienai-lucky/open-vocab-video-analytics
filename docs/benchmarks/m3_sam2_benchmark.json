@@ -1,0 +1,53 @@
+{
+  "model_id": "facebook/sam2.1-hiera-tiny",
+  "memory_policy": {
+    "max_pinned_seed_frames": 1,
+    "max_recent_frames": 6,
+    "max_total_entries": 8
+  },
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "hard_ceiling_mb": 6656
+  },
+  "davis2017_val": {
+    "dataset": "DAVIS-2017 val (480p, box prompt at frame 0, eval frames 1..T-2)",
+    "sequences": 30,
+    "objects": 61,
+    "total_frames": 1999,
+    "j_mean": 0.7931,
+    "f_mean": 0.8736,
+    "j_and_f_mean": 0.8333,
+    "fps": 5.64,
+    "peak_torch_vram_mb": 533.3,
+    "peak_nvml_vram_mb": 1079
+  },
+  "long_stream_soak": {
+    "num_frames": 1800,
+    "final_memory_slots": 7,
+    "fps": 11.02,
+    "peak_torch_vram_mb": 438.8,
+    "peak_nvml_vram_mb": 1340,
+    "vram_trace": {
+      "100": {
+        "torch_peak_mb": 434.3,
+        "nvml_used_mb": 1079,
+        "memory_slots": 7
+      },
+      "600": {
+        "torch_peak_mb": 433.8,
+        "nvml_used_mb": 1079,
+        "memory_slots": 7
+      },
+      "1200": {
+        "torch_peak_mb": 433.3,
+        "nvml_used_mb": 1340,
+        "memory_slots": 7
+      },
+      "1799": {
+        "torch_peak_mb": 432.3,
+        "nvml_used_mb": 1340,
+        "memory_slots": 7
+      }
+    }
+  }
+}
