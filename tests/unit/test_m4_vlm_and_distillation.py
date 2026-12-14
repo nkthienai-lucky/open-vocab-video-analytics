@@ -16,7 +16,7 @@ import pytest
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.adapters import BaseVideoVlm, SmolVLM2Adapter
-from ov_analytics.adapters.smolvlm2 import parse_vlm_verification_json
+from ov_analytics.adapters.smolvlm2 import _build_vqa_yesno_prompt, parse_vlm_verification_json
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.pipeline import (
     AsyncVlmWorker,
@@ -677,3 +677,12 @@ def test_distillation_trainer_student_save_load_and_metrics(tmp_path: Path) -> N
     assert all_tn.event_f1 == 1.0 and all_tn.false_alarm_rate == 0.0
     all_fp = compute_event_metrics([False, False], [True, False])
     assert all_fp.event_f1 == 0.0 and all_fp.false_alarm_rate == 0.5
+
+
+def test_vqa_yesno_prompt_handles_interrogatives_and_noun_phrases() -> None:
+    full_q = _build_vqa_yesno_prompt("Is a person performing sports in this clip?")
+    assert "Does this video show Is" not in full_q
+    assert "Is a person performing sports in this clip?" in full_q
+
+    noun_q = _build_vqa_yesno_prompt("a brown bear walking outdoors")
+    assert "Does this video show a brown bear walking outdoors?" in noun_q

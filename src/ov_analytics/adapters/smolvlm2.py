@@ -198,8 +198,15 @@ def _build_verification_prompt(question: str) -> str:
     )
 
 
+_INTERROGATIVE_PREFIX_RE = re.compile(
+    r"^(is|are|does|do|did|can|could|was|were|has|have|will|would)\b"
+)
+
+
 def _build_vqa_yesno_prompt(question: str) -> str:
     q = question.strip().rstrip("?.!")
+    if _INTERROGATIVE_PREFIX_RE.match(q.lower()) is not None:
+        return f"Look at these video frames carefully. {q}? Answer strictly Yes or No."
     return (
         f"Look at these video frames carefully. Does this video show {q}? "
         "Answer strictly Yes or No."

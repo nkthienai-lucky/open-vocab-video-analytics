@@ -396,3 +396,38 @@ def test_service_state_rejects_mismatched_shared_instances(tmp_path: Path) -> No
     assert "CV_QUERY_002" in str(exc_info.value)
     index_a.close()
     index_b.close()
+
+
+def test_hot_path_pipeline_reset_tracking_clears_stale_tracks(tmp_path: Path) -> None:
+    from cv_edge_sdk.ingest.protocol import VideoFrame
+
+    cfg = PipelineConfig(cam_id="cam_reset", keyframe_interval=1)
+    index = SemanticVideoIndex(tmp_path / "reset.sqlite3", gallery_backend="python")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_DeterministicGrounder(),
+        encoder=_DeterministicEncoder(),
+        index=index,
+        live_hub=LiveFrameHub(),
+        tracker_backend="python",
+        publish_jpeg=False,
+    )
+    frame_box = np.zeros((240, 320, 3), dtype=np.uint8)
+    cv2.rectangle(frame_box, (40, 40), (140, 160), (0, 60, 235), -1)
+    res1 = pipeline.process_frame(
+        VideoFrame(frame_idx=0, ts_ms=0, frame_bgr=frame_box, cam_id="cam_reset"),
+        ["red box"],
+        score_threshold=0.2,
+    )
+    assert len(res1.tracks) == 1
+
+    # Reset tracking -> a blank frame should have 0 stale/coasting tracks.
+    pipeline.reset_tracking()
+    blank = np.zeros((240, 320, 3), dtype=np.uint8)
+    res2 = pipeline.process_frame(
+        VideoFrame(frame_idx=1, ts_ms=40, frame_bgr=blank, cam_id="cam_reset"),
+        ["red box"],
+        score_threshold=0.2,
+    )
+    assert res2.tracks == ()
+    index.close()

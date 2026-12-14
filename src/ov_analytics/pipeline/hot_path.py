@@ -101,14 +101,24 @@ class HotPathPipeline:
             logger if logger is not None else get_logger("hot_path", edge_node_id=config.cam_id)
         )
         self._publish_jpeg = bool(publish_jpeg)
+        self._tracker_backend: Literal["auto", "rust", "python"] = tracker_backend
 
         self._motion_gate = MotionGate(config.motion_gate)
         self._tracker = UnifiedTracker(
             config.tracker,
-            backend=tracker_backend,
+            backend=self._tracker_backend,
             registry=OV_ERROR_REGISTRY,
         )
         self._labels = DynamicLabelRegistry()
+
+    def reset_tracking(self) -> None:
+        """Reset MotionGate and UnifiedTracker state cleanly across stream reconnects/cuts."""
+        self._motion_gate = MotionGate(self.config.motion_gate)
+        self._tracker = UnifiedTracker(
+            self.config.tracker,
+            backend=self._tracker_backend,
+            registry=OV_ERROR_REGISTRY,
+        )
 
     @property
     def live_hub(self) -> LiveFrameHub:
