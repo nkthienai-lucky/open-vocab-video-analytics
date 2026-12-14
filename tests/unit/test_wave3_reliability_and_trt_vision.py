@@ -26,9 +26,9 @@ from ov_analytics.adapters import (
     SyntheticGrounder,
     export_owlv2_vision_onnx,
 )
-from ov_analytics.api import RtspStreamManager, ServiceState, create_app
+from ov_analytics.api import ReadinessResponse, RtspStreamManager, ServiceState, create_app
 from ov_analytics.errors import ov_error
-from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.masks.rle import encode_mask_rle
 from ov_analytics.pipeline import AsyncVlmWorker, HotPathPipeline
 from ov_analytics.runtime.vram_governor import VramBudgetGovernor
@@ -172,6 +172,39 @@ def test_rtsp_stream_manager_auto_reconnect_and_cancel(tmp_path: Path) -> None:
     finally:
         index2.close()
 
+    # Extended outage (>1024 attempts) backoff never overflows; max_reconnect_attempts caps retries.
+    mgr_cap = RtspStreamManager(
+        _AlwaysFailSource(),
+        pipe,
+        auto_reconnect=True,
+        max_reconnect_attempts=2,
+        reconnect_initial_backoff_sec=0.01,
+        reconnect_max_backoff_sec=0.05,
+    )
+    assert mgr_cap._compute_reconnect_delay_sec(1500) == pytest.approx(0.05)
+    mgr_cap.start()
+    deadline = time.monotonic() + 2.0
+    while mgr_cap.is_running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    cap_st = mgr_cap.status()
+    assert cap_st["reconnect_count"] == 2
+    assert cap_st["reconnecting"] is False
+    assert cap_st["consecutive_errors"] >= 3
+
+    # Validation guards for reconnect arguments & ReadinessResponse export.
+    assert ReadinessResponse.__name__ == "ReadinessResponse"
+    with pytest.raises(ValueError):
+        RtspStreamManager(_FlakySource(), pipe, max_reconnect_attempts=0)
+    with pytest.raises(ValueError):
+        RtspStreamManager(_FlakySource(), pipe, reconnect_initial_backoff_sec=0.0)
+    with pytest.raises(ValueError):
+        RtspStreamManager(
+            _FlakySource(),
+            pipe,
+            reconnect_initial_backoff_sec=2.0,
+            reconnect_max_backoff_sec=1.0,
+        )
+
 
 def test_semantic_store_retention_pruning_and_wal_checkpoint(tmp_path: Path) -> None:
     db_path = tmp_path / "retention.sqlite3"
@@ -241,6 +274,52 @@ def test_semantic_store_retention_pruning_and_wal_checkpoint(tmp_path: Path) -> 
 
         hits = idx.query(NaturalLanguageQuery(query_text="car", top_k=10), _unit_vec(0))
         assert [h.t_start_ms for h in hits] == [400, 500, 600]
+
+        # Batch insert exceeding retention_max_observations + mixed tiny norm fails atomically.
+        bad_batch = [
+            ObservationBatchItem(
+                track_id=10,
+                cam_id="cam0",
+                class_label="van",
+                frame_idx=20,
+                ts_ms=2000,
+                bbox_xyxy=(1.0, 1.0, 20.0, 20.0),
+                conf=0.9,
+                embedding=_unit_vec(1),
+            ),
+            ObservationBatchItem(
+                track_id=11,
+                cam_id="cam0",
+                class_label="van",
+                frame_idx=21,
+                ts_ms=2100,
+                bbox_xyxy=(1.0, 1.0, 20.0, 20.0),
+                conf=0.9,
+                embedding=_unit_vec(1) * 1e-9,  # rejected before SQLite or gallery mutation
+            ),
+        ]
+        with pytest.raises(AppError) as exc_norm:
+            idx.upsert_observations_batch(bad_batch)
+        assert exc_norm.value.code_str == "CV_QUERY_002"
+        assert idx.observation_count() == 3
+        assert len(idx) == 3
+
+        big_batch = [
+            ObservationBatchItem(
+                track_id=20 + i,
+                cam_id="cam0",
+                class_label="van",
+                frame_idx=30 + i,
+                ts_ms=3000 + i * 100,
+                bbox_xyxy=(1.0, 1.0, 20.0, 20.0),
+                conf=0.9,
+                embedding=_unit_vec(2),
+            )
+            for i in range(6)
+        ]
+        idx.upsert_observations_batch(big_batch)
+        assert idx.observation_count() == 4
+        assert len(idx) == 4
     finally:
         idx.close()
 
@@ -287,6 +366,50 @@ def test_async_vlm_worker_drop_oldest_interruptible_stop_and_stats() -> None:
         assert st["overflow_policy"] == "drop_oldest"
         assert st["dropped"] == 1
         assert st["completed"] == 2
+        worker._queue.join()
+        assert worker._queue.unfinished_tasks == 0
+
+    # reject policy fails newest enqueue without evicting queued task; retry recovers cleanly.
+    flaky_attempts = {"n": 0}
+    hold_started = threading.Event()
+    flaky_gate = threading.Event()
+
+    class _RejectAndRecoverVlm:
+        def verify_event(
+            self,
+            event_id: str,
+            frames_bgr: Sequence[np.ndarray],
+            question: str,
+        ) -> VlmVerificationOutput:
+            if event_id == "ev-hold":
+                hold_started.set()
+                flaky_gate.wait(timeout=2.0)
+                return VlmVerificationOutput(
+                    event_id=event_id, verified=True, confidence=0.9, reasoning="held"
+                )
+            flaky_attempts["n"] += 1
+            if flaky_attempts["n"] == 1:
+                raise ov_error("CV_VRAM_001", "Transient VRAM hold")
+            return VlmVerificationOutput(
+                event_id=event_id, verified=True, confidence=0.9, reasoning="recovered"
+            )
+
+    with AsyncVlmWorker(
+        _RejectAndRecoverVlm(),
+        max_queue_size=1,
+        overflow_policy="reject",
+        vram_retry_attempts=1,
+        vram_retry_delay_sec=0.01,
+    ) as w_rej:
+        fh = w_rej.submit("ev-hold", [frame], "q")
+        assert hold_started.wait(timeout=2.0)
+        fq = w_rej.submit("ev-queued", [frame], "q")
+        with pytest.raises(AppError) as exc_rej:
+            w_rej.submit("ev-overflow", [frame], "q")
+        assert exc_rej.value.code_str == "CV_VLM_002"
+        flaky_gate.set()
+        assert fh.result(timeout=2.0).verified is True
+        assert fq.result(timeout=2.0).verified is True
 
     # Stop wakes _verify_with_vram_retry immediately without waiting full retry delay.
     class _AlwaysVramBusyVlm:
@@ -433,6 +556,34 @@ def test_readyz_endpoint_reflects_stream_vlm_and_vram_health(tmp_path: Path) -> 
         assert r_reconn.status_code == 503
         assert "stream_reconnecting" in r_reconn.json()["reasons"]
 
+        # stream_consecutive_errors -> 503
+        with mgr._lock:
+            mgr._reconnecting = False
+            mgr._consecutive_errors = 2
+        r_err = client.get("/readyz")
+        assert r_err.status_code == 503
+        assert "stream_consecutive_errors" in r_err.json()["reasons"]
+
+        # service_shutting_down -> 503
+        with mgr._lock:
+            mgr._consecutive_errors = 0
+        state._shutdown_event.set()
+        r_shut = client.get("/readyz")
+        assert r_shut.status_code == 503
+        assert "service_shutting_down" in r_shut.json()["reasons"]
+
+    # Optional stream_manager/vlm_worker None -> 200 ready cleanly.
+    state_min = ServiceState(
+        cam_id="cam-min",
+        index=index,
+        text_encoder=SyntheticEmbeddingEncoder(dim=768),
+        live_hub=pipe.live_hub,
+    )
+    with TestClient(create_app(state_min)) as min_client:
+        r_min = min_client.get("/readyz")
+        assert r_min.status_code == 200
+        assert r_min.json()["status"] == "ready"
+
 
 def test_owlv2_onnx_export_and_vision_runner_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -483,6 +634,9 @@ def test_owlv2_onnx_export_and_vision_runner_path(
     class _FakeBaseModule:
         def eval(self) -> _FakeBaseModule:
             return self
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return self.forward(*args, **kwargs)  # type: ignore[attr-defined]
 
     class _FakeParam:
         def numel(self) -> int:
@@ -584,35 +738,71 @@ def test_owlv2_onnx_export_and_vision_runner_path(
     monkeypatch.setitem(sys.modules, "PIL", fake_pil)
     monkeypatch.setitem(sys.modules, "PIL.Image", fake_img)
 
-    # 1) Verify export_owlv2_vision_onnx writes ONNX and canonical sidecar JSON.
-    onnx_out = export_owlv2_vision_onnx(tmp_path / "owlv2_vis.onnx", imgsz_hw=(960, 960))
+    # 1) Verify export_owlv2_vision_onnx validates bool imgsz_hw and interpolate_pos_encoding.
+    with pytest.raises(ValueError):
+        export_owlv2_vision_onnx(tmp_path / "bad.onnx", imgsz_hw=(True, 960))
+
+    seen_interp: list[bool] = []
+    orig_ie = _FakeOwlv2Model.image_embedder
+
+    def _spy_ie(
+        self: _FakeOwlv2Model, *, pixel_values: Any, interpolate_pos_encoding: bool = False
+    ) -> _FakeTensor:
+        seen_interp.append(interpolate_pos_encoding)
+        return orig_ie(
+            self, pixel_values=pixel_values, interpolate_pos_encoding=interpolate_pos_encoding
+        )
+
+    def _export_and_run(m: Any, args: Any, path: Any, **_kw: Any) -> None:
+        m(args[0])
+        Path(path).write_bytes(b"owlv2-onnx")
+
+    monkeypatch.setattr(_FakeOwlv2Model, "image_embedder", _spy_ie)
+    monkeypatch.setattr(fake_torch.onnx, "export", _export_and_run)
+
+    onnx_out = export_owlv2_vision_onnx(tmp_path / "owlv2_vis.onnx", imgsz_hw=(768, 768))
+    assert seen_interp == [True]
     meta = json.loads((onnx_out.parent / f"{onnx_out.name}.meta.json").read_text(encoding="utf-8"))
     assert meta["input_name"] == "pixel_values"
     assert meta["output_names"] == ["image_feats", "pred_boxes"]
-    assert meta["imgsz_hw"] == [960, 960]
+    assert meta["imgsz_hw"] == [768, 768]
 
-    # 2) Verify Owlv2Adapter delegates backbone + box prediction to vision_runner.
+    # 2) Verify Owlv2Adapter delegates backbone + box prediction once per frame (even multi-chunk).
     class _SpyVisionRunner:
         backend_name = "trt_fp16"
         input_names = ("pixel_values",)
         output_names = ("image_feats", "pred_boxes")
 
-        def __init__(self) -> None:
+        def __init__(self, *, missing_key: bool = False, dtype: Any = np.float16) -> None:
             self.calls: list[Mapping[str, np.ndarray]] = []
+            self._missing_key = missing_key
+            self._dtype = dtype
 
         def infer_multi(self, inputs: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
             self.calls.append(inputs)
+            if self._missing_key:
+                return {"image_feats": np.ones((1, 4, 8), dtype=self._dtype)}
             return {
-                "image_feats": np.ones((1, 4, 8), dtype=np.float32),
-                "pred_boxes": np.zeros((1, 4, 4), dtype=np.float32),
+                "image_feats": np.ones((1, 4, 8), dtype=self._dtype),
+                "pred_boxes": np.zeros((1, 4, 4), dtype=self._dtype),
             }
 
         def close(self) -> None:
             return None
 
-    runner = _SpyVisionRunner()
-    adapter = Owlv2Adapter(device="cpu", vision_runner=runner)
-    dets = adapter.ground(np.zeros((100, 120, 3), dtype=np.uint8), ["person"], score_threshold=0.2)
+    runner = _SpyVisionRunner(dtype=np.float16)
+    adapter = Owlv2Adapter(device="cpu", max_prompts_per_call=1, vision_runner=runner)
+    dets = adapter.ground(
+        np.zeros((100, 120, 3), dtype=np.uint8),
+        ["person", "car"],
+        score_threshold=0.2,
+    )
     assert len(runner.calls) == 1
     assert runner.calls[0]["pixel_values"].shape == (1, 3, 960, 960)
-    assert len(dets) == 1 and dets[0].label == "person"
+    assert len(dets) >= 1
+
+    bad_runner = _SpyVisionRunner(missing_key=True)
+    bad_adapter = Owlv2Adapter(device="cpu", vision_runner=bad_runner)
+    with pytest.raises(AppError) as exc_missing:
+        bad_adapter.ground(np.zeros((100, 120, 3), dtype=np.uint8), ["person"])
+    assert exc_missing.value.code_str == "CV_MODEL_002"

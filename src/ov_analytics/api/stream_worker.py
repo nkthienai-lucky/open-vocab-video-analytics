@@ -245,6 +245,13 @@ class RtspStreamManager:
                     if self._thread is thread:
                         self._thread = None
 
+    def _compute_reconnect_delay_sec(self, attempt: int) -> float:
+        exp = min(max(0, int(attempt) - 1), 60)
+        return min(
+            self._reconnect_max_backoff_sec,
+            self._reconnect_initial_backoff_sec * (2.0**exp),
+        )
+
     def _run_loop(self) -> None:
         """Worker thread owns source.open(), read() loop, and source.close()."""
         attempt = 0
@@ -262,8 +269,6 @@ class RtspStreamManager:
                     if opened_once:
                         self._pipeline.reset_tracking()
                     opened_once = True
-                    with self._lock:
-                        self._reconnecting = False
 
                     while not self._stop_event.is_set():
                         with self._lock:
@@ -349,6 +354,7 @@ class RtspStreamManager:
                     safe_err = str(scrub_ov_secrets(str(exc)))
                     disconnect_reason = safe_err
                     with self._lock:
+                        self._consecutive_errors += 1
                         self._last_error = safe_err
                         self._error_counts[exc.code_str] = (
                             self._error_counts.get(exc.code_str, 0) + 1
@@ -362,6 +368,7 @@ class RtspStreamManager:
                     safe_err = str(scrub_ov_secrets(f"Stream source failure: {exc}"))
                     disconnect_reason = safe_err
                     with self._lock:
+                        self._consecutive_errors += 1
                         self._last_error = safe_err
                     self._logger.error(
                         safe_err,
@@ -382,10 +389,7 @@ class RtspStreamManager:
                 ):
                     break
 
-                delay = min(
-                    self._reconnect_max_backoff_sec,
-                    self._reconnect_initial_backoff_sec * (2.0 ** (attempt - 1)),
-                )
+                delay = self._compute_reconnect_delay_sec(attempt)
                 with self._lock:
                     self._reconnect_count += 1
                     self._reconnecting = True

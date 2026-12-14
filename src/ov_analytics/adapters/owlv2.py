@@ -785,8 +785,16 @@ def export_owlv2_vision_onnx(
     imgsz_hw: tuple[int, int] = (960, 960),
 ) -> Path:
     """Export OWLv2 image_embedder + box_predictor to single-file ONNX with sidecar metadata."""
-    if len(imgsz_hw) != 2 or imgsz_hw[0] <= 0 or imgsz_hw[1] <= 0:
-        raise ValueError(f"imgsz_hw must be positive (H, W), got {imgsz_hw!r}")
+    if (
+        len(imgsz_hw) != 2
+        or isinstance(imgsz_hw[0], bool)
+        or isinstance(imgsz_hw[1], bool)
+        or not isinstance(imgsz_hw[0], int)
+        or not isinstance(imgsz_hw[1], int)
+        or imgsz_hw[0] <= 0
+        or imgsz_hw[1] <= 0
+    ):
+        raise ValueError(f"imgsz_hw must be positive int (H, W), got {imgsz_hw!r}")
     if isinstance(opset, bool) or not isinstance(opset, int) or opset < 11:
         raise ValueError(f"opset must be integer >= 11, got {opset!r}")
 
