@@ -1,0 +1,323 @@
+"""Background RTSP/MP4 ingestion manager driving HotPathPipeline and frame buffering."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections import deque
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from cv_edge_sdk.ingest.protocol import VideoSourceProtocol
+from cv_edge_sdk.observability.errors import AppError
+from cv_edge_sdk.observability.logging import StructuredLogger, get_logger
+
+from ov_analytics.errors import ov_error, scrub_ov_secrets
+from ov_analytics.pipeline.hot_path import HotPathPipeline
+
+_RETRYABLE_LOOP_ERRORS = frozenset({"CV_VRAM_001", "CV_VRAM_002", "CV_GROUND_002"})
+
+
+def validate_stream_prompts(prompts: Sequence[str]) -> tuple[str, ...]:
+    """Validate and normalize non-empty stream prompt list, raising CV_GROUND_003 on invalid."""
+    cleaned = tuple(p.strip() for p in prompts if isinstance(p, str) and p.strip())
+    if not cleaned:
+        raise ov_error(
+            "CV_GROUND_003",
+            "At least one non-empty prompt is required for stream processing",
+        )
+    if len(cleaned) > 64:
+        raise ov_error("CV_GROUND_003", f"Too many prompts ({len(cleaned)} > 64)")
+    return cleaned
+
+
+def validate_score_threshold(score_threshold: float) -> float:
+    """Validate finite confidence score threshold in [0.0, 1.0]."""
+    if (
+        isinstance(score_threshold, bool)
+        or not isinstance(score_threshold, (int, float))
+        or not math.isfinite(float(score_threshold))
+        or float(score_threshold) < 0.0
+        or float(score_threshold) > 1.0
+    ):
+        raise ov_error(
+            "CV_GROUND_003",
+            f"score_threshold must be finite within [0.0, 1.0], got {score_threshold!r}",
+        )
+    return float(score_threshold)
+
+
+class RtspStreamManager:
+    """Thread-safe background VideoSourceProtocol -> HotPathPipeline ingestion loop."""
+
+    def __init__(
+        self,
+        source: VideoSourceProtocol,
+        pipeline: HotPathPipeline,
+        *,
+        source_uri: str | Path = "",
+        prompts: Sequence[str] = ("object",),
+        score_threshold: float = 0.25,
+        max_frames: int | None = None,
+        max_buffered_frames: int = 32,
+        max_consecutive_retryable_errors: int = 8,
+        retry_backoff_sec: float = 0.25,
+        logger: StructuredLogger | None = None,
+    ) -> None:
+        if isinstance(max_buffered_frames, bool) or max_buffered_frames < 1:
+            raise ValueError(f"max_buffered_frames must be >= 1, got {max_buffered_frames!r}")
+        if (
+            isinstance(max_consecutive_retryable_errors, bool)
+            or max_consecutive_retryable_errors < 0
+        ):
+            raise ValueError(
+                "max_consecutive_retryable_errors must be >= 0, got "
+                f"{max_consecutive_retryable_errors!r}"
+            )
+        if max_frames is not None and (isinstance(max_frames, bool) or max_frames < 1):
+            raise ValueError(f"max_frames must be >= 1 when set, got {max_frames!r}")
+
+        self._source = source
+        self._pipeline = pipeline
+        self._safe_source_uri = str(scrub_ov_secrets(str(source_uri)))
+        self._prompts = validate_stream_prompts(prompts)
+        self._score_threshold = validate_score_threshold(score_threshold)
+        self._max_frames = max_frames
+        self._max_consecutive_retryable_errors = int(max_consecutive_retryable_errors)
+        self._retry_backoff_sec = max(0.01, float(retry_backoff_sec))
+        self._logger = (
+            logger
+            if logger is not None
+            else get_logger("rtsp_stream", edge_node_id=pipeline.config.cam_id)
+        )
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._running = False
+        self._buffer: deque[np.ndarray] = deque(maxlen=int(max_buffered_frames))
+
+        self._frames_processed = 0
+        self._keyframe_ground_calls = 0
+        self._motion_skips = 0
+        self._embeddings_indexed = 0
+        self._last_frame_idx: int | None = None
+        self._last_ts_ms: int | None = None
+        self._consecutive_errors = 0
+        self._last_error: str | None = None
+        self._started_monotonic: float | None = None
+        self._stopped_monotonic: float | None = None
+        self._total_compute_sec = 0.0
+
+    @property
+    def pipeline(self) -> HotPathPipeline:
+        return self._pipeline
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    def update_prompts(
+        self,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update active grounding prompts and optional score threshold."""
+        cleaned = validate_stream_prompts(prompts)
+        new_thresh = (
+            validate_score_threshold(score_threshold) if score_threshold is not None else None
+        )
+        with self._lock:
+            self._prompts = cleaned
+            if new_thresh is not None:
+                self._score_threshold = new_thresh
+        return self.status()
+
+    def latest_clip_frames(self, max_frames: int = 4) -> list[np.ndarray]:
+        """Return copies of up to `max_frames` most recent buffered BGR frames."""
+        if isinstance(max_frames, bool) or max_frames < 1:
+            raise ov_error("CV_GROUND_003", f"max_frames must be >= 1, got {max_frames!r}")
+        with self._lock:
+            if not self._buffer:
+                return []
+            items = list(self._buffer)[-int(max_frames) :]
+            return [frame.copy() for frame in items]
+
+    def start(self) -> None:
+        """Spawn background stream worker thread."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._running = True
+            self._stopped_monotonic = None
+            self._started_monotonic = time.monotonic()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name=f"ov-rtsp-{self._pipeline.config.cam_id}",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, timeout_sec: float = 6.5) -> None:
+        """Signal worker stop and wait up to `timeout_sec` (>5s FFmpeg read timeout)."""
+        self._stop_event.set()
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(0.1, float(timeout_sec)))
+            if not thread.is_alive():
+                with self._lock:
+                    if self._thread is thread:
+                        self._thread = None
+
+    def _run_loop(self) -> None:
+        """Worker thread owns source.open(), read() loop, and source.close()."""
+        try:
+            self._source.open()
+            while not self._stop_event.is_set():
+                with self._lock:
+                    if self._max_frames is not None and self._frames_processed >= self._max_frames:
+                        break
+                    prompts = self._prompts
+                    threshold = self._score_threshold
+
+                frame = self._source.read()
+                if frame is None:
+                    break
+
+                t0 = time.monotonic()
+                try:
+                    res = self._pipeline.process_frame(
+                        frame,
+                        prompts,
+                        score_threshold=threshold,
+                    )
+                except AppError as exc:
+                    safe_err = str(scrub_ov_secrets(str(exc)))
+                    is_retryable = exc.code_str in _RETRYABLE_LOOP_ERRORS
+                    with self._lock:
+                        self._last_error = safe_err
+                        if is_retryable:
+                            self._consecutive_errors += 1
+                            exceeded = (
+                                self._consecutive_errors > self._max_consecutive_retryable_errors
+                            )
+                        else:
+                            exceeded = True
+                    self._logger.warning(
+                        f"Stream frame processing error ({exc.code_str}): {safe_err}",
+                        cam_id=self._pipeline.config.cam_id,
+                        frame_id=frame.frame_idx,
+                        error_code=exc.code_str,
+                    )
+                    if exceeded:
+                        break
+                    if self._stop_event.wait(self._retry_backoff_sec):
+                        break
+                    continue
+                except Exception as exc:
+                    safe_err = str(scrub_ov_secrets(f"Unhandled stream failure: {exc}"))
+                    with self._lock:
+                        self._last_error = safe_err
+                    self._logger.error(
+                        safe_err,
+                        cam_id=self._pipeline.config.cam_id,
+                        frame_id=frame.frame_idx,
+                        error_code="CV_QUERY_002",
+                    )
+                    break
+
+                dt = time.monotonic() - t0
+                with self._lock:
+                    self._consecutive_errors = 0
+                    self._total_compute_sec += dt
+                    self._frames_processed += 1
+                    if res.ran_grounder:
+                        self._keyframe_ground_calls += 1
+                    if res.gate_reason == "static_skip":
+                        self._motion_skips += 1
+                    self._embeddings_indexed += res.indexed_count
+                    self._last_frame_idx = res.frame_idx
+                    self._last_ts_ms = res.ts_ms
+                    self._buffer.append(frame.frame_bgr.copy())
+        except AppError as exc:
+            safe_err = str(scrub_ov_secrets(str(exc)))
+            with self._lock:
+                self._last_error = safe_err
+            self._logger.error(
+                safe_err,
+                cam_id=self._pipeline.config.cam_id,
+                error_code=exc.code_str,
+            )
+        except Exception as exc:
+            safe_err = str(scrub_ov_secrets(f"Stream source failure: {exc}"))
+            with self._lock:
+                self._last_error = safe_err
+            self._logger.error(
+                safe_err,
+                cam_id=self._pipeline.config.cam_id,
+                error_code="CV_INGEST_001",
+            )
+        finally:
+            with suppress(Exception):
+                self._source.close()
+            with self._lock:
+                self._running = False
+                self._stopped_monotonic = time.monotonic()
+
+    def status(self) -> dict[str, Any]:
+        """Return scrubbed real-time telemetry for GET /api/v1/stream/status."""
+        with self._lock:
+            elapsed = 0.0
+            if self._started_monotonic is not None:
+                end_ts = (
+                    self._stopped_monotonic
+                    if self._stopped_monotonic is not None
+                    else time.monotonic()
+                )
+                elapsed = max(0.0, end_ts - self._started_monotonic)
+            wall_fps = (
+                round(self._frames_processed / elapsed, 2)
+                if elapsed > 1e-6 and self._frames_processed > 0
+                else 0.0
+            )
+            compute_fps = (
+                round(self._frames_processed / self._total_compute_sec, 2)
+                if self._total_compute_sec > 1e-6 and self._frames_processed > 0
+                else 0.0
+            )
+            mean_compute_ms = (
+                round((self._total_compute_sec * 1000.0) / self._frames_processed, 3)
+                if self._frames_processed > 0
+                else 0.0
+            )
+            return {
+                "attached": True,
+                "running": self._running,
+                "source_uri": str(scrub_ov_secrets(self._safe_source_uri)),
+                "prompts": list(self._prompts),
+                "score_threshold": self._score_threshold,
+                "frames_processed": self._frames_processed,
+                "keyframe_ground_calls": self._keyframe_ground_calls,
+                "motion_skips": self._motion_skips,
+                "embeddings_indexed": self._embeddings_indexed,
+                "last_frame_idx": self._last_frame_idx,
+                "last_ts_ms": self._last_ts_ms,
+                "buffered_frames": len(self._buffer),
+                "consecutive_errors": self._consecutive_errors,
+                "last_error": (
+                    str(scrub_ov_secrets(self._last_error))
+                    if self._last_error is not None
+                    else None
+                ),
+                "stream_wall_fps": wall_fps,
+                "pipeline_compute_fps": compute_fps,
+                "mean_compute_ms": mean_compute_ms,
+            }

@@ -261,6 +261,13 @@ class NaturalLanguageQuery(_StrictModel):
             raise ValueError("query_text must not be blank")
         return cleaned
 
+    @field_validator("cam_id")
+    @classmethod
+    def _check_opt_cam_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _strip_non_empty(value)
+
     @field_validator("min_t_ms", "max_t_ms", mode="before")
     @classmethod
     def _check_opt_int(cls, value: Any) -> int | None:

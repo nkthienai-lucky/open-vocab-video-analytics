@@ -1,0 +1,20 @@
+# MediaMTX configuration for open-vocab-video-analytics E2E RTSP ingestion.
+# No credentials, external hooks, or API listeners are enabled by default.
+logLevel: warn
+logDestinations: [stdout]
+
+rtsp: yes
+rtspTransports: [tcp, udp]
+rtspAddress: :8554
+
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+api: no
+metrics: no
+pprof: no
+
+paths:
+  all_others:
+    source: publisher

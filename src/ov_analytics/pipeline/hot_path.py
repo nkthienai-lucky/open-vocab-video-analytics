@@ -115,6 +115,10 @@ class HotPathPipeline:
         return self._live_hub
 
     @property
+    def index(self) -> SemanticVideoIndex:
+        return self._index
+
+    @property
     def tracker_backend_name(self) -> str:
         return self._tracker.backend_name
 
