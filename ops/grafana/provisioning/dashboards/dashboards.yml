@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: Open-Vocab Video Analytics
+    orgId: 1
+    folder: Open-Vocab Analytics
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

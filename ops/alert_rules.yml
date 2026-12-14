@@ -1,0 +1,47 @@
+groups:
+  - name: ov_analytics_alerts
+    rules:
+      - alert: OvStreamDown
+        expr: ov_stream_running == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Open-Vocab RTSP stream worker is down (cam={{ $labels.cam_id }})"
+          description: "ov_stream_running has remained 0 for more than 30s on {{ $labels.cam_id }}."
+
+      - alert: OvStreamReconnecting
+        expr: ov_stream_reconnecting == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Open-Vocab RTSP stream is reconnecting (cam={{ $labels.cam_id }})"
+          description: "ov_stream_reconnecting == 1 for over 1 minute on {{ $labels.cam_id }}."
+
+      - alert: OvVramNearCeiling
+        expr: ov_vram_used_mb > 6400
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "RTX 5060 VRAM usage near 6656 MiB ceiling (cam={{ $labels.cam_id }})"
+          description: "ov_vram_used_mb is {{ $value }} MiB (> 6400 MiB warning threshold) for 30s."
+
+      - alert: OvVlmQueueDrops
+        expr: increase(ov_vlm_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AsyncVlmWorker is dropping VLM verification requests (cam={{ $labels.cam_id }})"
+          description: "ov_vlm_dropped_total increased over the last 5 minutes on {{ $labels.cam_id }}."
+
+      - alert: OvHighConsecutiveErrors
+        expr: ov_stream_consecutive_errors >= 3
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated stream ingestion/pipeline errors (cam={{ $labels.cam_id }})"
+          description: "ov_stream_consecutive_errors >= 3 for 30s on {{ $labels.cam_id }}."
