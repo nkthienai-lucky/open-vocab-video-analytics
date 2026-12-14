@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Iterator
@@ -253,8 +255,7 @@ def _bench_pool_run(
         embed_dropped = 0
         async_indexed_total = 0
         for p in pipes:
-            if p._async_embedder is not None:
-                p._async_embedder.drain(timeout_sec=5.0)
+            assert p.drain_async(timeout_sec=5.0) is True
             es = p.async_embed_stats()
             embed_failed += int(es.get("failed", 0))
             embed_submitted += int(es.get("submitted", 0))
@@ -276,6 +277,7 @@ def _bench_pool_run(
         assert peak_nvml_mb <= cfg_ref.vram_budget.hard_ceiling_mb
 
         return {
+            "detected_grounder_max_batch_size": grounder._max_supported_batch_size(),
             "total_frames_processed": int(final_st["total_frames_processed"]),
             "elapsed_wall_sec": round(elapsed_wall_sec, 3),
             "aggregate_system_wall_fps": round(
@@ -336,6 +338,13 @@ def _bench_isolated_owlv2_batching(
     try:
         a_b1.load()
         a_b4.load()
+        b1_cap = a_b1._max_supported_batch_size()
+        b4_cap = a_b4._max_supported_batch_size()
+        assert b1_cap == 1, f"Expected B=1 engine max batch == 1, got {b1_cap}"
+        assert b4_cap >= len(sample_frames), (
+            f"Expected B=4 dynamic engine max batch >= {len(sample_frames)}, got {b4_cap}"
+        )
+
         _ = a_b1.ground_batch(sample_frames, prompts)
         _ = a_b4.ground_batch(sample_frames, prompts)
 
@@ -353,21 +362,36 @@ def _bench_isolated_owlv2_batching(
         b4_batch_ms = ((time.perf_counter() - t1) * 1000.0) / iters
 
         ious: list[float] = []
+        label_matches = 0
+        count_deltas: list[int] = []
         for d1, d4 in zip(out_b1, out_b4, strict=True):
-            if d1 and d4:
+            count_deltas.append(abs(len(d1) - len(d4)))
+            if not d1 and not d4:
+                ious.append(1.0)
+                label_matches += 1
+            elif d1 and d4:
                 ious.append(_iou_xyxy(d1[0].xyxy, d4[0].xyxy))
-        mean_iou = float(sum(ious) / len(ious)) if ious else 0.0
-        min_iou = float(min(ious)) if ious else 0.0
+                if d1[0].label == d4[0].label:
+                    label_matches += 1
+            else:
+                ious.append(0.0)
+
+        mean_iou = float(sum(ious) / len(ious))
+        min_iou = float(min(ious))
         return {
             "batch_size": len(sample_frames),
+            "b1_detected_max_batch": b1_cap,
+            "b4_detected_max_batch": b4_cap,
             "static_b1_loop_ms": round(b1_batch_ms, 2),
             "static_b1_per_image_ms": round(b1_batch_ms / len(sample_frames), 2),
             "dynamic_b4_batched_ms": round(b4_batch_ms, 2),
             "dynamic_b4_per_image_ms": round(b4_batch_ms / len(sample_frames), 2),
             "speedup": round(b1_batch_ms / max(1e-6, b4_batch_ms), 2),
-            "mean_top1_iou_vs_b1": round(mean_iou, 4),
-            "min_top1_iou_vs_b1": round(min_iou, 4),
-            "frames_with_detections": len(ious),
+            "mean_top1_iou_vs_b1_all": round(mean_iou, 4),
+            "min_top1_iou_vs_b1_all": round(min_iou, 4),
+            "top1_label_matches": label_matches,
+            "frames_evaluated": len(sample_frames),
+            "max_det_count_delta": max(count_deltas),
         }
     finally:
         a_b1.unload()
@@ -377,15 +401,55 @@ def _bench_isolated_owlv2_batching(
         gc.collect()
 
 
+def _run_vlm_cold_subprocess(model_id: str, frames_npy: Path, event_id: str) -> dict[str, Any]:
+    """Measure isolated fresh-process cold load, first infer, and warm infer latencies."""
+    script = """
+import json, sys, numpy as np
+from ov_analytics.adapters.smolvlm2 import SmolVLM2Adapter
+from ov_analytics.runtime import NvmlGpuProbe
+
+model_id, frames_path, event_id = sys.argv[1:4]
+frames = list(np.load(frames_path, allow_pickle=False))
+question = "Is a horse jumping over an obstacle in the scene? Answer Yes or No."
+probe = NvmlGpuProbe(device_index=0)
+adapter = SmolVLM2Adapter(model_id=model_id, device="cuda:0", quantization="nf4_4bit")
+try:
+    adapter.load()
+    load_ms = adapter.last_load_ms
+    vram_mb = probe.used_vram_mb()
+    res1 = adapter.verify_event(event_id + "-w1", frames, question)
+    first_infer_ms = adapter.last_infer_ms
+    res2 = adapter.verify_event(event_id + "-w2", frames, question)
+    warm_infer_ms = adapter.last_infer_ms
+    print(json.dumps({
+        "model_id": model_id,
+        "active_quantization": adapter.active_quantization,
+        "cold_load_ms": round(load_ms, 2),
+        "first_infer_ms": round(first_infer_ms, 2),
+        "warm_infer_ms": round(warm_infer_ms, 2),
+        "vram_after_load_mb": int(vram_mb),
+        "verified": bool(res2.verified),
+        "confidence": round(float(res2.confidence), 4),
+    }))
+finally:
+    adapter.unload()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, model_id, str(frames_npy), event_id],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    last_line = proc.stdout.strip().splitlines()[-1]
+    return dict(json.loads(last_line))
+
+
 def _bench_smolvlm2_nvme_cold_load(
     *,
     save_dir: Path,
     horse_frames: list[np.ndarray],
-    probe: NvmlGpuProbe,
 ) -> dict[str, Any]:
-    """Compare cold-load latency of HF on-the-fly NF4 vs saved NVMe pre-quantized NF4."""
-    question = "Is a horse jumping over an obstacle in the scene? Answer Yes or No."
-
+    """Compare fresh-process cold-load latency of HF NF4 vs NVMe pre-quantized NF4."""
     if not (save_dir / "config.json").is_file():
         saver = SmolVLM2Adapter(device="cuda:0", quantization="nf4_4bit")
         saver.save_prequantized(save_dir)
@@ -393,30 +457,16 @@ def _bench_smolvlm2_nvme_cold_load(
         del saver
         gc.collect()
 
-    def _run_cold(model_id: str, event_id: str) -> dict[str, Any]:
-        adapter = SmolVLM2Adapter(model_id=model_id, device="cuda:0", quantization="nf4_4bit")
-        try:
-            adapter.load()
-            load_ms = adapter.last_load_ms
-            vram_mb = probe.used_vram_mb()
-            res = adapter.verify_event(event_id, horse_frames[:4], question)
-            infer_ms = adapter.last_infer_ms
-            return {
-                "model_id": model_id,
-                "active_quantization": adapter.active_quantization,
-                "cold_load_ms": round(load_ms, 2),
-                "infer_ms": round(infer_ms, 2),
-                "vram_after_load_mb": int(vram_mb),
-                "verified": bool(res.verified),
-                "confidence": round(float(res.confidence), 4),
-            }
-        finally:
-            adapter.unload()
-            gc.collect()
+    with tempfile.TemporaryDirectory(prefix="ov_w9b_vlm_frames_") as tmp:
+        frames_path = Path(tmp) / "horse4.npy"
+        np.save(frames_path, np.stack(horse_frames[:4], axis=0))
+        hf_onthefly = _run_vlm_cold_subprocess(
+            "HuggingFaceTB/SmolVLM2-2.2B-Instruct", frames_path, "w9b-hf"
+        )
+        nvme_prequant = _run_vlm_cold_subprocess(str(save_dir), frames_path, "w9b-nvme")
 
-    hf_onthefly = _run_cold("HuggingFaceTB/SmolVLM2-2.2B-Instruct", "w9b-vlm-hf")
-    nvme_prequant = _run_cold(str(save_dir), "w9b-vlm-nvme")
     return {
+        "isolated_fresh_subprocesses": True,
         "hf_onthefly_nf4": hf_onthefly,
         "nvme_prequantized_nf4": nvme_prequant,
         "cold_load_speedup": round(
@@ -472,8 +522,20 @@ def main() -> None:
         cmc_max_width=0,
         probe=probe,
     )
-    pool_w9b_async = _bench_pool_run(
-        name="w9b_dynamic_b4_async",
+    pool_w9b_b1_async = _bench_pool_run(
+        name="w9b_b1_async",
+        owlv2_engine=args.b1_engine,
+        siglip2_engine=args.siglip2_engine,
+        scene_frames=scene_frames,
+        frames_per_stream=args.frames_per_stream,
+        max_batch_wait_ms=8.0,
+        async_grounding=True,
+        async_embedding=True,
+        cmc_max_width=480,
+        probe=probe,
+    )
+    pool_w9b_b4_async = _bench_pool_run(
+        name="w9b_b4_async",
         owlv2_engine=args.b4_engine,
         siglip2_engine=args.siglip2_engine,
         scene_frames=scene_frames,
@@ -488,7 +550,6 @@ def main() -> None:
     smolvlm2_bench = _bench_smolvlm2_nvme_cold_load(
         save_dir=args.vlm_nf4_dir,
         horse_frames=scene_frames["horsejump-high"],
-        probe=probe,
     )
 
     report = {
@@ -500,15 +561,21 @@ def main() -> None:
         "isolated_owlv2_batching": isolated_batch,
         "multistream_4cam_800f": {
             "wave6_baseline": pool_w6_baseline,
-            "wave9b_dynamic_b4_async": pool_w9b_async,
-            "wall_fps_speedup": round(
-                pool_w9b_async["aggregate_system_wall_fps"]
+            "wave9b_b1_async": pool_w9b_b1_async,
+            "wave9b_dynamic_b4_async": pool_w9b_b4_async,
+            "wall_fps_speedup_vs_w6": round(
+                pool_w9b_b4_async["aggregate_system_wall_fps"]
                 / max(1e-6, pool_w6_baseline["aggregate_system_wall_fps"]),
                 2,
             ),
-            "compute_fps_speedup": round(
-                pool_w9b_async["aggregate_compute_fps"]
+            "compute_fps_speedup_vs_w6": round(
+                pool_w9b_b4_async["aggregate_compute_fps"]
                 / max(1e-6, pool_w6_baseline["aggregate_compute_fps"]),
+                2,
+            ),
+            "b4_vs_b1_async_wall_ratio": round(
+                pool_w9b_b4_async["aggregate_system_wall_fps"]
+                / max(1e-6, pool_w9b_b1_async["aggregate_system_wall_fps"]),
                 2,
             ),
         },

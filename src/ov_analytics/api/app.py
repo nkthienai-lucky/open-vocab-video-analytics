@@ -238,7 +238,12 @@ def _execute_query(state: ServiceState, query: NaturalLanguageQuery) -> QueryRes
         raise ov_error("CV_QUERY_002", f"Unexpected text embedding shape: {q_embs.shape}")
     scale = getattr(state.text_encoder, "logit_scale", None)
     bias = getattr(state.text_encoder, "logit_bias", None)
-    if isinstance(scale, (int, float)) and isinstance(bias, (int, float)):
+    if (
+        isinstance(scale, (int, float))
+        and not isinstance(scale, bool)
+        and isinstance(bias, (int, float))
+        and not isinstance(bias, bool)
+    ):
         target_cal = (float(scale), float(bias))
         if getattr(state.index, "calibration", None) != target_cal:
             state.index.set_calibration(*target_cal)

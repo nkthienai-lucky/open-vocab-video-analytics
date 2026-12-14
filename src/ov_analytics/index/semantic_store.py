@@ -154,8 +154,10 @@ class SemanticVideoIndex:
             )
 
         self._dim = int(embedding_dim)
-        self._logit_scale = float(siglip_logit_scale)
-        self._logit_bias = float(siglip_logit_bias)
+        self._calibration: tuple[float, float] = (
+            float(siglip_logit_scale),
+            float(siglip_logit_bias),
+        )
         self._retention_max_observations = retention_max_observations
         self._lexical_boost = float(lexical_boost)
         self._wal_checkpoint_interval = int(wal_checkpoint_interval)
@@ -190,8 +192,16 @@ class SemanticVideoIndex:
 
     @property
     def calibration(self) -> tuple[float, float]:
-        """Return active SigLIP calibration `(logit_scale, logit_bias)`."""
-        return (self._logit_scale, self._logit_bias)
+        """Return active SigLIP calibration `(logit_scale, logit_bias)` atomically."""
+        return self._calibration
+
+    @property
+    def _logit_scale(self) -> float:
+        return self._calibration[0]
+
+    @property
+    def _logit_bias(self) -> float:
+        return self._calibration[1]
 
     def set_calibration(self, logit_scale: float, logit_bias: float) -> None:
         """Update SigLIP calibration parameters after lazy encoder weight load."""
@@ -208,13 +218,11 @@ class SemanticVideoIndex:
             or not math.isfinite(logit_bias)
         ):
             raise ValueError(f"logit_bias must be finite, got {logit_bias!r}")
-        scale_f = float(logit_scale)
-        bias_f = float(logit_bias)
-        if scale_f == self._logit_scale and bias_f == self._logit_bias:
+        new_cal = (float(logit_scale), float(logit_bias))
+        if new_cal == self._calibration:
             return
         with self._lock:
-            self._logit_scale = scale_f
-            self._logit_bias = bias_f
+            self._calibration = new_cal
 
     @property
     def gallery_backend_name(self) -> str:
@@ -595,8 +603,7 @@ class SemanticVideoIndex:
         emb_arr = self._validate_embedding_shape(query_embedding)
         allowed_cams = [q.cam_id] if q.cam_id is not None else None
         with self._lock:
-            logit_scale = self._logit_scale
-            logit_bias = self._logit_bias
+            logit_scale, logit_bias = self._calibration
             gallery_len = len(self._gallery)
             if gallery_len == 0:
                 return []

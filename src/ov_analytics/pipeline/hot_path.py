@@ -205,7 +205,6 @@ class HotPathPipeline:
             ag = self._async_grounder
             ae = self._async_embedder
             self._async_grounder = None
-            self._async_embedder = None
         if ag is not None:
             ag.stop()
         if ae is not None:
@@ -220,14 +219,23 @@ class HotPathPipeline:
             snap["running"] = False
             with self._lock:
                 self._last_async_embed_stats = snap
+                if self._async_embedder is ae:
+                    self._async_embedder = None
 
     def drain_async(self, timeout_sec: float = 5.0) -> bool:
         """Drain background AsyncEmbedIndexWorker queue (if active) before EOF close."""
+        if (
+            isinstance(timeout_sec, bool)
+            or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(float(timeout_sec))
+            or float(timeout_sec) <= 0.0
+        ):
+            raise ValueError(f"timeout_sec must be finite > 0.0, got {timeout_sec!r}")
         with self._lock:
             ae = self._async_embedder
         if ae is None:
             return True
-        return ae.drain(timeout_sec=timeout_sec)
+        return ae.drain(timeout_sec=float(timeout_sec))
 
     def async_embed_stats(self) -> dict[str, Any]:
         """Return snapshot stats from the background embedding/indexing worker (if active)."""

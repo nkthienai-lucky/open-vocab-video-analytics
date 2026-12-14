@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gc
 import inspect
-import json
 import math
 import threading
 from collections import OrderedDict
@@ -16,7 +15,12 @@ from typing import Any
 
 import cv2
 import numpy as np
-from cv_edge_sdk.inference.runner import build_sidecar_meta, sha256_file, write_sidecar_meta
+from cv_edge_sdk.inference.runner import (
+    build_sidecar_meta,
+    read_sidecar_meta,
+    sha256_file,
+    write_sidecar_meta,
+)
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
@@ -725,6 +729,13 @@ class Owlv2Adapter:
         if self._vision_runner is None:
             return 8
         meta = getattr(self._vision_runner, "metadata", None)
+        if not isinstance(meta, dict):
+            meta = getattr(self._vision_runner, "_meta", None)
+        if not isinstance(meta, dict):
+            eng_path = getattr(self._vision_runner, "_engine_path", None)
+            if eng_path is not None:
+                with suppress(Exception):
+                    meta = read_sidecar_meta(eng_path)
         if isinstance(meta, dict):
             shapes = meta.get("input_shapes")
             if isinstance(shapes, dict):
@@ -737,6 +748,16 @@ class Owlv2Adapter:
                     and max_shape[0] >= 1
                 ):
                     return int(max_shape[0])
+        engine = getattr(self._vision_runner, "_engine", None)
+        if engine is not None and hasattr(engine, "get_tensor_profile_shape"):
+            with suppress(Exception):
+                in_names = getattr(self._vision_runner, "input_names", None)
+                t_name = str(in_names[0]) if in_names else "pixel_values"
+                prof = engine.get_tensor_profile_shape(t_name, 0)
+                if len(prof) >= 3 and len(prof[2]) >= 1:
+                    max_b = int(prof[2][0])
+                    if max_b >= 1:
+                        return max_b
         return 1
 
     def _append_post_result_detections(
@@ -941,79 +962,13 @@ class Owlv2Adapter:
                 img_inputs = self._processor(images=pil_img, return_tensors="pt")
                 pv_tensor = img_inputs["pixel_values"]
 
-            if self._vision_runner is not None:
-                out_dtype = (
-                    self._model_dtype if self._model_dtype is not None else torch_mod.float32
-                )
-                if hasattr(self._vision_runner, "infer_gpu_tensors"):
-                    if pv_gpu_pre is not None:
-                        pv_gpu = pv_gpu_pre
-                    else:
-                        pv_src = torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor
-                        pv_gpu = pv_src.to(device=self.device, dtype=torch_mod.float32)
-                    runner_out = self._vision_runner.infer_gpu_tensors({"pixel_values": pv_gpu})
-                    if "image_feats" not in runner_out or "pred_boxes" not in runner_out:
-                        raise ov_error(
-                            "CV_MODEL_002",
-                            "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
-                        )
-                    image_feats = runner_out["image_feats"].to(device=self.device, dtype=out_dtype)
-                    pred_boxes = runner_out["pred_boxes"].to(device=self.device, dtype=out_dtype)
-                else:
-                    if pv_np is None:
-                        src_t = pv_gpu_pre if pv_gpu_pre is not None else pv_tensor
-                        pv_np = np.ascontiguousarray(
-                            src_t.detach().float().cpu().numpy(),
-                            dtype=np.float32,
-                        )
-                    try:
-                        runner_out = self._vision_runner.infer(
-                            {"pixel_values": pv_np},
-                            check_finite=False,
-                        )
-                    except TypeError:
-                        runner_out = self._vision_runner.infer({"pixel_values": pv_np})
-                    if "image_feats" not in runner_out or "pred_boxes" not in runner_out:
-                        raise ov_error(
-                            "CV_MODEL_002",
-                            "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
-                        )
-                    image_feats = torch_mod.from_numpy(
-                        np.ascontiguousarray(runner_out["image_feats"])
-                    ).to(device=self.device, dtype=out_dtype)
-                    pred_boxes = torch_mod.from_numpy(
-                        np.ascontiguousarray(runner_out["pred_boxes"])
-                    ).to(device=self.device, dtype=out_dtype)
-            else:
-                pv_src = (
-                    pv_gpu_pre
-                    if pv_gpu_pre is not None
-                    else (torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor)
-                )
-                pixel_values = pv_src.to(
-                    self.device,
-                    dtype=self._model_dtype if self._model_dtype is not None else pv_src.dtype,
-                )
-                expected_sz = getattr(
-                    getattr(getattr(self._model, "config", None), "vision_config", None),
-                    "image_size",
-                    None,
-                )
-                interp_pos = isinstance(expected_sz, int) and (
-                    pixel_values.shape[-2] != expected_sz or pixel_values.shape[-1] != expected_sz
-                )
-                img_out = (
-                    self._model.image_embedder(
-                        pixel_values=pixel_values,
-                        interpolate_pos_encoding=interp_pos,
-                    )
-                    if self._image_embedder_has_interp
-                    else self._model.image_embedder(pixel_values=pixel_values)
-                )
-                feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
-                batch_size, nh, nw, hidden_dim = feature_map.shape
-                image_feats = torch_mod.reshape(feature_map, (batch_size, nh * nw, hidden_dim))
-                pred_boxes = self._model.box_predictor(image_feats, feature_map, interp_pos)
+            image_feats, pred_boxes = self._run_vision_tensor_locked(
+                pv_gpu_pre=pv_gpu_pre,
+                pv_np=pv_np,
+                pv_tensor=pv_tensor,
+                torch_mod=torch_mod,
+                expected_batch=1,
+            )
 
         for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
             chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
@@ -1417,42 +1372,51 @@ def export_owlv2_vision_onnx(
             return image_feats, pred_boxes
 
     wrapper = _Owlv2VisionBoxWrapper(model).eval()
-    dummy = torch.randn(1, 3, imgsz_hw[0], imgsz_hw[1], device=target_device, dtype=torch.float32)
-
-    dynamic_axes: dict[str, dict[int, str]] | None = None
-    if max_batch_size > 1:
-        dynamic_axes = {
-            "pixel_values": {0: "batch"},
-            "image_feats": {0: "batch"},
-            "pred_boxes": {0: "batch"},
-        }
-
-    with torch.inference_mode():
-        torch.onnx.export(
-            wrapper,
-            (dummy,),
-            str(out_path),
-            input_names=["pixel_values"],
-            output_names=["image_feats", "pred_boxes"],
-            dynamic_axes=dynamic_axes,
-            opset_version=int(opset),
-            do_constant_folding=True,
-            dynamo=False,
+    try:
+        dummy = torch.randn(
+            1, 3, imgsz_hw[0], imgsz_hw[1], device=target_device, dtype=torch.float32
         )
 
-    loaded_model = onnx.load_model(str(out_path), load_external_data=True)
-    onnx.save_model(loaded_model, str(out_path), save_as_external_data=False)
-    for ext_file in out_path.parent.glob(f"{out_path.name}.data*"):
-        ext_file.unlink(missing_ok=True)
-    extra_data = out_path.with_suffix(out_path.suffix + ".data")
-    if extra_data.is_file():
-        extra_data.unlink()
+        dynamic_axes: dict[str, dict[int, str]] | None = None
+        if max_batch_size > 1:
+            dynamic_axes = {
+                "pixel_values": {0: "batch"},
+                "image_feats": {0: "batch"},
+                "pred_boxes": {0: "batch"},
+            }
 
-    vision_params = (
-        sum(p.numel() for p in model.owlv2.vision_model.parameters())
-        if hasattr(model, "owlv2") and hasattr(model.owlv2, "vision_model")
-        else sum(p.numel() for p in model.parameters())
-    )
+        with torch.inference_mode():
+            torch.onnx.export(
+                wrapper,
+                (dummy,),
+                str(out_path),
+                input_names=["pixel_values"],
+                output_names=["image_feats", "pred_boxes"],
+                dynamic_axes=dynamic_axes,
+                opset_version=int(opset),
+                do_constant_folding=True,
+                dynamo=False,
+            )
+
+        loaded_model = onnx.load_model(str(out_path), load_external_data=True)
+        onnx.save_model(loaded_model, str(out_path), save_as_external_data=False)
+        for ext_file in out_path.parent.glob(f"{out_path.name}.data*"):
+            ext_file.unlink(missing_ok=True)
+        extra_data = out_path.with_suffix(out_path.suffix + ".data")
+        if extra_data.is_file():
+            extra_data.unlink()
+
+        vision_params = (
+            sum(p.numel() for p in model.owlv2.vision_model.parameters())
+            if hasattr(model, "owlv2") and hasattr(model.owlv2, "vision_model")
+            else sum(p.numel() for p in model.parameters())
+        )
+    finally:
+        del wrapper, model
+        gc.collect()
+        if target_device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     meta = build_sidecar_meta(
         precision="fp32",
         onnx_sha256=sha256_file(out_path),
@@ -1481,11 +1445,23 @@ def build_owlv2_trt_engine(
 ) -> Path:
     """Compile dynamic B=1..max_batch_size TensorRT engine from exported OWLv2 ONNX."""
     if (
+        len(imgsz_hw) != 2
+        or isinstance(imgsz_hw[0], bool)
+        or isinstance(imgsz_hw[1], bool)
+        or not isinstance(imgsz_hw[0], int)
+        or not isinstance(imgsz_hw[1], int)
+        or imgsz_hw[0] <= 0
+        or imgsz_hw[1] <= 0
+    ):
+        raise ValueError(f"imgsz_hw must be positive int (H, W), got {imgsz_hw!r}")
+    if (
         isinstance(max_batch_size, bool)
         or not isinstance(max_batch_size, int)
         or max_batch_size < 1
     ):
         raise ValueError(f"max_batch_size must be strict int >= 1, got {max_batch_size!r}")
+    if isinstance(workspace_mb, bool) or not isinstance(workspace_mb, int) or workspace_mb < 1:
+        raise ValueError(f"workspace_mb must be strict int >= 1, got {workspace_mb!r}")
     src_onnx = Path(onnx_path)
     dst_engine = Path(engine_path)
     if not src_onnx.is_file():
@@ -1494,7 +1470,12 @@ def build_owlv2_trt_engine(
     import tensorrt as trt
     import torch
 
-    logger = trt.Logger(trt.Logger.WARNING)
+    try:
+        from cv_edge_sdk.inference.trt import get_trt_logger
+
+        logger = get_trt_logger()
+    except ImportError:
+        logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
     parser = trt.OnnxParser(network, logger)
@@ -1502,15 +1483,31 @@ def build_owlv2_trt_engine(
         msgs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
         raise ov_error("CV_MODEL_002", f"TRT ONNX parse failed for {src_onnx}: {msgs}")
 
+    h, w = int(imgsz_hw[0]), int(imgsz_hw[1])
+    if network.num_inputs < 1:
+        raise ov_error("CV_MODEL_002", f"TRT network parsed from {src_onnx} has 0 inputs")
+    in0 = network.get_input(0)
+    in0_shape = tuple(int(d) for d in in0.shape)
+    if len(in0_shape) != 4 or in0_shape[2] not in (-1, h) or in0_shape[3] not in (-1, w):
+        raise ov_error(
+            "CV_MODEL_002",
+            f"ONNX input shape {in0_shape} incompatible with imgsz_hw=({h}, {w})",
+        )
+    if max_batch_size > 1 and in0_shape[0] != -1:
+        raise ov_error(
+            "CV_MODEL_002",
+            f"max_batch_size={max_batch_size} > 1 requires dynamic batch ONNX input "
+            f"(dim0 == -1), got {in0_shape}",
+        )
+
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(workspace_mb) * 1024 * 1024)
     if fp16 and builder.platform_has_fast_fp16:
         config.set_flag(trt.BuilderFlag.FP16)
 
-    h, w = int(imgsz_hw[0]), int(imgsz_hw[1])
     opt_b = min(4, max_batch_size)
     profile = builder.create_optimization_profile()
-    profile.set_shape("pixel_values", (1, 3, h, w), (opt_b, 3, h, w), (max_batch_size, 3, h, w))
+    profile.set_shape(str(in0.name), (1, 3, h, w), (opt_b, 3, h, w), (max_batch_size, 3, h, w))
     config.add_optimization_profile(profile)
 
     serialized = builder.build_serialized_network(network, config)
@@ -1521,11 +1518,11 @@ def build_owlv2_trt_engine(
     dst_engine.write_bytes(bytes(serialized))
 
     cc = torch.cuda.get_device_capability(0) if torch.cuda.is_available() else (0, 0)
-    onnx_meta_path = src_onnx.with_suffix(".onnx.meta.json")
     param_count = 89_599_492
-    if onnx_meta_path.is_file():
-        onnx_meta = json.loads(onnx_meta_path.read_text(encoding="utf-8"))
-        param_count = int(onnx_meta.get("param_count", param_count))
+    with suppress(Exception):
+        onnx_meta = read_sidecar_meta(src_onnx)
+        if isinstance(onnx_meta, dict) and onnx_meta.get("param_count"):
+            param_count = int(onnx_meta["param_count"])
 
     meta = build_sidecar_meta(
         precision="fp16" if (fp16 and builder.platform_has_fast_fp16) else "fp32",
@@ -1533,7 +1530,7 @@ def build_owlv2_trt_engine(
         onnx_sha256=sha256_file(src_onnx),
         param_count=param_count,
         imgsz_hw=(h, w),
-        input_name="pixel_values",
+        input_name=str(in0.name),
         output_names=("image_feats", "pred_boxes"),
         input_shapes={
             "min": (1, 3, h, w),

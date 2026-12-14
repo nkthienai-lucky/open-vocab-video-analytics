@@ -13,9 +13,15 @@ import numpy as np
 import pytest
 from cv_edge_sdk.ingest.protocol import VideoFrame
 
-from ov_analytics.adapters.owlv2 import Owlv2Adapter, export_owlv2_vision_onnx
+from ov_analytics.adapters.owlv2 import (
+    Owlv2Adapter,
+    build_owlv2_trt_engine,
+    export_owlv2_vision_onnx,
+)
 from ov_analytics.adapters.smolvlm2 import SmolVLM2Adapter, _is_prequantized_local_dir
+from ov_analytics.api import RtspStreamManager
 from ov_analytics.api.app import ServiceState, _execute_query
+from ov_analytics.errors import ov_error
 from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.pipeline import HotPathPipeline
 from ov_analytics.schemas import (
@@ -218,9 +224,11 @@ def test_owlv2_ground_batch_true_batching_chunking_and_export_validation(
     class_pred_batches: list[int] = []
     _make_fake_owlv2_env(monkeypatch, batch_sizes_seen, class_pred_batches)
 
-    class _BatchedRunner:
+    class _TrtLikeMetaRunner:
+        """Mimics real TrtMultiTensorRunner storing sidecar dict in `_meta` (no `.metadata`)."""
+
         def __init__(self, max_bs: int) -> None:
-            self.metadata = {"input_shapes": {"min": [1, 3, 64, 64], "max": [max_bs, 3, 64, 64]}}
+            self._meta = {"input_shapes": {"min": [1, 3, 64, 64], "max": [max_bs, 3, 64, 64]}}
 
         def load(self) -> None:
             return None
@@ -237,13 +245,43 @@ def test_owlv2_ground_batch_true_batching_chunking_and_export_validation(
         def unload(self) -> None:
             return None
 
-    adapter = Owlv2Adapter(device="cpu", vision_runner=_BatchedRunner(max_bs=4))
+    class _TrtProfileOnlyRunner(_TrtLikeMetaRunner):
+        """Mimics runner where `_meta` lacks `input_shapes`, falling back to `_engine`."""
+
+        def __init__(self, max_bs: int) -> None:
+            super().__init__(max_bs)
+            self._meta = {}
+            self.input_names = ("pixel_values",)
+            self._engine = types.SimpleNamespace(
+                get_tensor_profile_shape=lambda _name, _idx: (
+                    (1, 3, 64, 64),
+                    (max_bs, 3, 64, 64),
+                    (max_bs, 3, 64, 64),
+                )
+            )
+
+    adapter = Owlv2Adapter(device="cpu", vision_runner=_TrtLikeMetaRunner(max_bs=4))
+    assert adapter._max_supported_batch_size() == 4
     frames = [np.full((120 + i * 10, 160 + i * 10, 3), 20 * i, dtype=np.uint8) for i in range(3)]
     out3 = adapter.ground_batch(frames, ["car"], score_threshold=0.25)
     assert len(out3) == 3
     assert batch_sizes_seen == [3]
     assert class_pred_batches == [3]
     assert all(len(dets) == 1 and dets[0].label == "car" for dets in out3)
+
+    # Multi-chunk prompts (`max_prompts_per_call=1`) with 2 prompts in _infer_batch_locked
+    batch_sizes_seen.clear()
+    class_pred_batches.clear()
+    adapter_chunked = Owlv2Adapter(
+        device="cpu",
+        vision_runner=_TrtProfileOnlyRunner(max_bs=4),
+        max_prompts_per_call=1,
+    )
+    assert adapter_chunked._max_supported_batch_size() == 4
+    out_multi = adapter_chunked.ground_batch(frames[:2], ["car", "truck"], score_threshold=0.25)
+    assert len(out_multi) == 2
+    assert batch_sizes_seen == [2]
+    assert class_pred_batches == [2, 2]
 
     # Chunking when len(frames) == 5 > max_bs == 4 -> [4] then [1]
     batch_sizes_seen.clear()
@@ -257,7 +295,7 @@ def test_owlv2_ground_batch_true_batching_chunking_and_export_validation(
     # Legacy B=1 runner falls back cleanly to per-frame calls
     batch_sizes_seen.clear()
     class_pred_batches.clear()
-    adapter_b1 = Owlv2Adapter(device="cpu", vision_runner=_BatchedRunner(max_bs=1))
+    adapter_b1 = Owlv2Adapter(device="cpu", vision_runner=_TrtLikeMetaRunner(max_bs=1))
     out_b1 = adapter_b1.ground_batch(frames, ["car"], score_threshold=0.25)
     assert len(out_b1) == 3
     assert batch_sizes_seen == [1, 1, 1]
@@ -266,6 +304,16 @@ def test_owlv2_ground_batch_true_batching_chunking_and_export_validation(
     for bad_bs in (True, 0, -2):
         with pytest.raises(ValueError, match="max_batch_size"):
             export_owlv2_vision_onnx(tmp_path / "m.onnx", max_batch_size=bad_bs)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_batch_size"):
+            build_owlv2_trt_engine(
+                tmp_path / "m.onnx",
+                tmp_path / "m.engine",
+                max_batch_size=bad_bs,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValueError, match="workspace_mb"):
+        build_owlv2_trt_engine(tmp_path / "m.onnx", tmp_path / "m.engine", workspace_mb=0)
+    with pytest.raises(ValueError, match="imgsz_hw"):
+        build_owlv2_trt_engine(tmp_path / "m.onnx", tmp_path / "m.engine", imgsz_hw=(0, 960))
 
 
 def test_semantic_store_not_exists_retention_and_calibration_fastpath(tmp_path: Path) -> None:
@@ -368,10 +416,29 @@ def test_smolvlm2_prequantized_local_dir_load_and_save(
     assert _is_prequantized_local_dir(str(pre_dir)) is False
 
     (pre_dir / "config.json").write_text(
-        json.dumps({"model_type": "idefics3", "quantization_config": {"load_in_4bit": True}}),
+        json.dumps(
+            {
+                "model_type": "idefics3",
+                "quantization_config": {
+                    "quant_method": "bitsandbytes",
+                    "load_in_4bit": True,
+                    "bnb_4bit_quant_type": "nf4",
+                },
+            }
+        ),
         encoding="utf-8",
     )
     assert _is_prequantized_local_dir(str(pre_dir)) is True
+
+    # Non-commercial local directory masquerading under neutral folder name must be blocked!
+    nc_dir = tmp_path / "neutral_vlm_dir"
+    nc_dir.mkdir(parents=True)
+    (nc_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen2_vl", "_name_or_path": "Qwen/Qwen2.5-VL-3B-Instruct"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(Exception, match="CV_VLM_001"):
+        SmolVLM2Adapter(model_id=str(nc_dir), allow_non_commercial_teacher=False)
 
     captured_kwargs: list[dict[str, Any]] = []
     saved_paths: list[tuple[str, str]] = []
@@ -425,16 +492,42 @@ def test_smolvlm2_prequantized_local_dir_load_and_save(
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
 
-    adapter = SmolVLM2Adapter(model_id=str(pre_dir), device="cuda:0", quantization="nf4_4bit")
+    # Mismatched quantization/CPU on pre-quantized NF4 dir fails fast with CV_VLM_001
+    with pytest.raises(Exception, match="CV_VLM_001"):
+        SmolVLM2Adapter(model_id=str(pre_dir), device="cuda:0", quantization="bf16").load()
+
+    governor_calls: list[str] = []
+
+    class _FakeGovernor:
+        def register_shed_handler(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def acquire_tier(self, tier: str, _vram: int) -> Any:
+            governor_calls.append(tier)
+            return nullcontext()
+
+        def record_oom_shedding(self, *_a: Any) -> None:
+            return None
+
+    adapter = SmolVLM2Adapter(
+        model_id=str(pre_dir),
+        device="cuda:0",
+        quantization="nf4_4bit",
+        governor=_FakeGovernor(),  # type: ignore[arg-type]
+    )
     adapter.load()
     assert adapter.active_quantization == "nf4_4bit"
     assert "quantization_config" not in captured_kwargs[-1]
     assert captured_kwargs[-1]["device_map"] == {"": "cuda:0"}
     assert captured_kwargs[-1]["local_files_only"] is True
 
+    with pytest.raises(ValueError, match="non-blank local path"):
+        adapter.save_prequantized("   ")
+
     export_dir = tmp_path / "saved_nf4"
     out = adapter.save_prequantized(export_dir)
     assert out == export_dir
+    assert governor_calls == ["vlm"]
     assert ("model", str(export_dir)) in saved_paths
     assert ("processor", str(export_dir)) in saved_paths
 
@@ -485,6 +578,8 @@ def test_hotpath_drain_async_and_post_close_embed_stats_preserved(tmp_path: Path
         )
         frame = np.full((96, 96, 3), 128, dtype=np.uint8)
         hp.process_frame(VideoFrame(0, 0, frame, "c-drain"), ["car"])
+        with pytest.raises(ValueError, match="timeout_sec"):
+            hp.drain_async(timeout_sec=-1.0)
         assert hp.drain_async(timeout_sec=2.0) is True
         hp.close()
         post = hp.async_embed_stats()
@@ -492,5 +587,53 @@ def test_hotpath_drain_async_and_post_close_embed_stats_preserved(tmp_path: Path
         assert post["submitted"] >= 1
         assert post["completed"] >= 1
         assert post["indexed_total"] >= 1
+
+        # Verify RtspStreamManager calls drain_async() before close() on natural EOF
+        drain_calls: list[float] = []
+
+        class _MockPipeline:
+            config = types.SimpleNamespace(cam_id="c-eof")
+
+            def process_frame(self, *_a: Any, **_kw: Any) -> Any:
+                return types.SimpleNamespace(
+                    gate_reason="keyframe", indexed_count=0, jpeg_bytes=None
+                )
+
+            def drain_async(self, timeout_sec: float = 5.0) -> bool:
+                drain_calls.append(timeout_sec)
+                return True
+
+            def close(self) -> None:
+                return None
+
+        class _SingleFrameSrc:
+            cam_id = "c-eof"
+            active_kind = "synthetic"
+            _read = False
+
+            def open(self) -> None:
+                self._read = False
+
+            def read(self) -> VideoFrame | None:
+                if self._read:
+                    return None
+                self._read = True
+                return VideoFrame(0, 0, frame, "c-eof")
+
+            def close(self) -> None:
+                return None
+
+        mgr = RtspStreamManager(
+            _SingleFrameSrc(),  # type: ignore[arg-type]
+            _MockPipeline(),  # type: ignore[arg-type]
+            prompts=["car"],
+            max_frames=1,
+            auto_reconnect=False,
+        )
+        mgr.start()
+        assert mgr._thread is not None
+        mgr._thread.join(timeout=3.0)
+        assert drain_calls == [3.0]
+        assert ov_error("CV_VLM_001", "x").code_str == "CV_VLM_001"
     finally:
         idx.close()
