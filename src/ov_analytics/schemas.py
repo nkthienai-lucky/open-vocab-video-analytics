@@ -177,7 +177,7 @@ class TrackMaskRecord(_StrictModel):
     frame_idx: int = Field(ge=0)
     ts_ms: int = Field(ge=0)
     class_label: str = Field(min_length=1)
-    bbox_xyxy: tuple[float, float, float, float]
+    bbox_xyxy: tuple[float, float, float, float] | None = None
     mask_rle: MaskRLE
     j_score: float | None = Field(default=None, ge=0.0, le=1.0)
     f_score: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -194,7 +194,9 @@ class TrackMaskRecord(_StrictModel):
 
     @field_validator("bbox_xyxy", mode="before")
     @classmethod
-    def _check_bbox(cls, value: Any) -> tuple[float, float, float, float]:
+    def _check_bbox(cls, value: Any) -> tuple[float, float, float, float] | None:
+        if value is None:
+            return None
         if not isinstance(value, (tuple, list)) or len(value) != 4:
             raise ValueError("bbox_xyxy must be a 4-element sequence")
         return _validate_xyxy((value[0], value[1], value[2], value[3]))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 from pathlib import Path
@@ -12,7 +13,7 @@ from cv_edge_sdk.reid.gallery import VectorGallery
 from cv_edge_sdk.runtime.sqlite_wal import SQLiteWalConnection
 
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
-from ov_analytics.schemas import NaturalLanguageQuery, QueryMatch
+from ov_analytics.schemas import NaturalLanguageQuery, QueryMatch, TrackMaskRecord
 
 
 def calibrated_sigmoid_score(
@@ -158,6 +159,55 @@ class SemanticVideoIndex:
         with self._lock:
             row = self._db.fetchone("SELECT COUNT(*) FROM observations")
             return int(row[0]) if row else 0
+
+    def mask_event_count(self) -> int:
+        with self._lock:
+            row = self._db.fetchone("SELECT COUNT(*) FROM mask_events")
+            return int(row[0]) if row else 0
+
+    def record_mask_event(
+        self,
+        *,
+        event_id: str,
+        cam_id: str,
+        record: TrackMaskRecord,
+    ) -> str:
+        """Persist a TrackMaskRecord (MaskRLE + J/F metadata) into SQLite WAL."""
+        if not isinstance(event_id, str):
+            raise TypeError(f"event_id must be str, got {type(event_id).__name__}")
+        if not isinstance(cam_id, str):
+            raise TypeError(f"cam_id must be str, got {type(cam_id).__name__}")
+        clean_event = event_id.strip()
+        clean_cam = cam_id.strip()
+        if not clean_event:
+            raise ValueError("event_id must not be blank")
+        if not clean_cam:
+            raise ValueError("cam_id must not be blank")
+        track_uid = f"{clean_cam}:{record.track_id}"
+        rle_json = json.dumps(record.mask_rle.model_dump())
+        size_h, size_w = record.mask_rle.size_hw
+
+        with self._lock, self._db.transaction():
+            self._db.execute(
+                """
+                INSERT OR REPLACE INTO mask_events (
+                    event_id, track_uid, frame_idx, ts_ms,
+                    size_h, size_w, rle_json, j_score, f_score
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_event,
+                    track_uid,
+                    int(record.frame_idx),
+                    int(record.ts_ms),
+                    int(size_h),
+                    int(size_w),
+                    rle_json,
+                    float(record.j_score) if record.j_score is not None else None,
+                    float(record.f_score) if record.f_score is not None else None,
+                ),
+            )
+        return clean_event
 
     def _validate_embedding_shape(self, embedding: np.ndarray) -> np.ndarray:
         arr = np.asarray(embedding)
