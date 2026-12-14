@@ -48,16 +48,42 @@ class AppearanceReIdLinker:
         ema_alpha: float = 0.30,
         max_area_ratio: float = 3.0,
     ) -> None:
-        if not (0.0 <= cos_threshold <= 1.0):
-            raise ValueError(f"cos_threshold must be in [0, 1], got {cos_threshold}")
-        if max_gap_frames < 1:
-            raise ValueError(f"max_gap_frames must be >= 1, got {max_gap_frames}")
-        if max_center_dist_ratio <= 0.0:
-            raise ValueError(f"max_center_dist_ratio must be > 0, got {max_center_dist_ratio}")
-        if not (0.0 < ema_alpha <= 1.0):
-            raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha}")
-        if max_area_ratio < 1.0:
-            raise ValueError(f"max_area_ratio must be >= 1.0, got {max_area_ratio}")
+        if (
+            isinstance(cos_threshold, bool)
+            or not isinstance(cos_threshold, (int, float))
+            or not math.isfinite(cos_threshold)
+            or not (0.0 <= cos_threshold <= 1.0)
+        ):
+            raise ValueError(f"cos_threshold must be finite in [0, 1], got {cos_threshold!r}")
+        if (
+            isinstance(max_gap_frames, bool)
+            or not isinstance(max_gap_frames, int)
+            or max_gap_frames < 1
+        ):
+            raise ValueError(f"max_gap_frames must be strict int >= 1, got {max_gap_frames!r}")
+        if (
+            isinstance(max_center_dist_ratio, bool)
+            or not isinstance(max_center_dist_ratio, (int, float))
+            or not math.isfinite(max_center_dist_ratio)
+            or max_center_dist_ratio <= 0.0
+        ):
+            raise ValueError(
+                f"max_center_dist_ratio must be finite > 0, got {max_center_dist_ratio!r}"
+            )
+        if (
+            isinstance(ema_alpha, bool)
+            or not isinstance(ema_alpha, (int, float))
+            or not math.isfinite(ema_alpha)
+            or not (0.0 < ema_alpha <= 1.0)
+        ):
+            raise ValueError(f"ema_alpha must be finite in (0, 1], got {ema_alpha!r}")
+        if (
+            isinstance(max_area_ratio, bool)
+            or not isinstance(max_area_ratio, (int, float))
+            or not math.isfinite(max_area_ratio)
+            or max_area_ratio < 1.0
+        ):
+            raise ValueError(f"max_area_ratio must be finite >= 1.0, got {max_area_ratio!r}")
 
         self.cos_threshold = cos_threshold
         self.max_gap_frames = max_gap_frames
@@ -154,7 +180,10 @@ class AppearanceReIdLinker:
             if cid not in new_active:
                 self._lost[cid] = entry
         for cid in list(self._lost.keys()):
-            if (frame_idx - self._lost[cid].last_frame_idx) > self.max_gap_frames:
+            if (
+                cid not in live_cids
+                and (frame_idx - self._lost[cid].last_frame_idx) > self.max_gap_frames
+            ):
                 self._lost.pop(cid, None)
 
         # Build valid candidate recovery pairs between new tracks and eligible lost entries.
@@ -204,7 +233,9 @@ class AppearanceReIdLinker:
                 )
             else:
                 if raw_id in live_cids or raw_id in seen_cids or raw_id in self._lost:
-                    self._max_seen_id = max(self._max_seen_id, *live_cids, *seen_cids) + 1
+                    self._max_seen_id = (
+                        max(self._max_seen_id, *live_cids, *seen_cids, *self._lost.keys()) + 1
+                    )
                     cid = self._max_seen_id
                 else:
                     cid = raw_id
@@ -220,7 +251,7 @@ class AppearanceReIdLinker:
             )
 
         self._active = new_active
-        kept_cids = set(self._active.keys()) | set(self._lost.keys())
+        kept_cids = set(self._active.keys()) | set(self._lost.keys()) | live_cids
         for raw_key, target_cid in list(self._raw_to_canonical.items()):
             if target_cid not in kept_cids:
                 self._raw_to_canonical.pop(raw_key, None)

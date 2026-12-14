@@ -108,7 +108,8 @@ class HotPathPipeline:
         self._tracker_backend: Literal["auto", "rust", "python"] = tracker_backend
         self._lock = threading.RLock()
         self._track_id_offset = 0
-        self._max_raw_track_id = 0
+        self._max_emitted_track_id = 0
+        self._live_raw_ids: set[int] = set()
 
         self._motion_gate = MotionGate(config.motion_gate)
         self._cmc = SparseFlowCMC(config.cmc) if config.enable_cmc else None
@@ -141,10 +142,10 @@ class HotPathPipeline:
                 self._reid.reset()
             self._last_foreground_boxes = []
             self._frames_since_ground = self.config.keyframe_interval
+            self._live_raw_ids.clear()
             self._tracker.reset()
             self._labels = DynamicLabelRegistry()
-            self._track_id_offset += self._max_raw_track_id
-            self._max_raw_track_id = 0
+            self._track_id_offset = self._max_emitted_track_id
 
     @property
     def active_track_count(self) -> int:
@@ -278,12 +279,11 @@ class HotPathPipeline:
             self._last_foreground_boxes = [
                 trk.xyxy for trk in raw_tracks if trk.time_since_update <= 2
             ]
+            for trk in raw_tracks:
+                self._live_raw_ids.add(int(trk.track_id))
+            for closed in self._tracker.pop_closed_tracks():
+                self._live_raw_ids.discard(int(closed.track_id))
 
-            if raw_tracks:
-                self._max_raw_track_id = max(
-                    self._max_raw_track_id,
-                    *(int(trk.track_id) for trk in raw_tracks),
-                )
             tracks = (
                 [
                     replace(trk, track_id=int(trk.track_id) + self._track_id_offset)
@@ -295,6 +295,12 @@ class HotPathPipeline:
 
             if ran_grounder:
                 valid_tracks, crops = self._extract_valid_crops(frame.frame_bgr, tracks)
+                valid_offset_ids = {int(t.track_id) for t in valid_tracks}
+                live_offset_ids = [
+                    rid + self._track_id_offset
+                    for rid in self._live_raw_ids
+                    if (rid + self._track_id_offset) not in valid_offset_ids
+                ]
                 if crops:
                     with self._governor.acquire_tier("hot"):
                         embeddings = self._encoder.encode_crops(crops)
@@ -304,9 +310,7 @@ class HotPathPipeline:
                             embeddings,
                             frame_idx=frame.frame_idx,
                             frame_wh=(w, h),
-                            live_raw_ids=[
-                                trk.track_id for trk in tracks if trk.time_since_update > 0
-                            ],
+                            live_raw_ids=live_offset_ids,
                         )
                         tracks = self._reid.remap_tracks(tracks)
                     for trk, emb in zip(valid_tracks, embeddings, strict=True):
@@ -327,11 +331,17 @@ class HotPathPipeline:
                         np.empty((0, self.config.embedding_dim), dtype=np.float32),
                         frame_idx=frame.frame_idx,
                         frame_wh=(w, h),
-                        live_raw_ids=[trk.track_id for trk in tracks],
+                        live_raw_ids=live_offset_ids,
                     )
                     tracks = self._reid.remap_tracks(tracks)
             elif self._reid is not None:
                 tracks = self._reid.remap_tracks(tracks)
+
+            if tracks:
+                self._max_emitted_track_id = max(
+                    self._max_emitted_track_id,
+                    *(int(trk.track_id) for trk in tracks),
+                )
 
             jpeg_bytes: bytes | None = None
             if self._publish_jpeg:

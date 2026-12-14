@@ -57,9 +57,57 @@ def _greedy_nms_indices(
         yy2 = np.minimum(y2[i], y2[rest])
         inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
         union = areas[i] + areas[rest] - inter
-        iou = np.where(union > 0.0, inter / union, 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            iou = np.where(union > 0.0, inter / union, 0.0)
         order = rest[iou < iou_threshold]
     return keep
+
+
+def _validate_nms_params(
+    iou_nms: float,
+    class_agnostic_nms_iou: float,
+    min_box_area_px: float,
+    max_box_area_ratio: float,
+    max_detections: int,
+) -> None:
+    if (
+        isinstance(iou_nms, bool)
+        or not isinstance(iou_nms, (int, float))
+        or not math.isfinite(iou_nms)
+        or not (0.0 < iou_nms <= 1.0)
+    ):
+        raise ValueError(f"iou_nms must be finite in (0.0, 1.0], got {iou_nms!r}")
+    if (
+        isinstance(class_agnostic_nms_iou, bool)
+        or not isinstance(class_agnostic_nms_iou, (int, float))
+        or not math.isfinite(class_agnostic_nms_iou)
+        or not (0.0 < class_agnostic_nms_iou <= 1.0)
+    ):
+        raise ValueError(
+            f"class_agnostic_nms_iou must be finite in (0.0, 1.0], got {class_agnostic_nms_iou!r}"
+        )
+    if (
+        isinstance(min_box_area_px, bool)
+        or not isinstance(min_box_area_px, (int, float))
+        or not math.isfinite(min_box_area_px)
+        or min_box_area_px < 0.0
+    ):
+        raise ValueError(f"min_box_area_px must be finite and >= 0, got {min_box_area_px!r}")
+    if (
+        isinstance(max_box_area_ratio, bool)
+        or not isinstance(max_box_area_ratio, (int, float))
+        or not math.isfinite(max_box_area_ratio)
+        or not (0.0 < max_box_area_ratio <= 1.0)
+    ):
+        raise ValueError(
+            f"max_box_area_ratio must be finite in (0.0, 1.0], got {max_box_area_ratio!r}"
+        )
+    if (
+        isinstance(max_detections, bool)
+        or not isinstance(max_detections, int)
+        or max_detections < 1
+    ):
+        raise ValueError(f"max_detections must be strict int >= 1, got {max_detections!r}")
 
 
 def filter_and_nms_detections(
@@ -73,8 +121,13 @@ def filter_and_nms_detections(
     max_detections: int = 40,
 ) -> list[OpenVocabDetection]:
     """Filter degenerate boxes and apply per-class + class-agnostic greedy NMS."""
-    if max_detections < 1:
-        raise ValueError(f"max_detections must be >= 1, got {max_detections}")
+    _validate_nms_params(
+        iou_nms,
+        class_agnostic_nms_iou,
+        min_box_area_px,
+        max_box_area_ratio,
+        max_detections,
+    )
     w, h = frame_wh
     if w <= 0 or h <= 0:
         return []
@@ -140,20 +193,21 @@ class Owlv2Adapter:
         max_box_area_ratio: float = 0.92,
         max_detections: int = 40,
     ) -> None:
-        if max_prompts_per_call < 1:
-            raise ValueError(f"max_prompts_per_call must be >= 1, got {max_prompts_per_call}")
-        if not (0.0 < iou_nms <= 1.0):
-            raise ValueError(f"iou_nms must be in (0.0, 1.0], got {iou_nms}")
-        if not (0.0 < class_agnostic_nms_iou <= 1.0):
+        if (
+            isinstance(max_prompts_per_call, bool)
+            or not isinstance(max_prompts_per_call, int)
+            or max_prompts_per_call < 1
+        ):
             raise ValueError(
-                f"class_agnostic_nms_iou must be in (0.0, 1.0], got {class_agnostic_nms_iou}"
+                f"max_prompts_per_call must be strict int >= 1, got {max_prompts_per_call!r}"
             )
-        if min_box_area_px < 0.0:
-            raise ValueError(f"min_box_area_px must be >= 0, got {min_box_area_px}")
-        if not (0.0 < max_box_area_ratio <= 1.0):
-            raise ValueError(f"max_box_area_ratio must be in (0.0, 1.0], got {max_box_area_ratio}")
-        if max_detections < 1:
-            raise ValueError(f"max_detections must be >= 1, got {max_detections}")
+        _validate_nms_params(
+            iou_nms,
+            class_agnostic_nms_iou,
+            min_box_area_px,
+            max_box_area_ratio,
+            max_detections,
+        )
         self.model_id = model_id
         self.device = device
         self.max_prompts_per_call = max_prompts_per_call

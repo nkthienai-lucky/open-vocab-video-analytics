@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from cv_edge_sdk.tracking.types import TrackOutput
@@ -312,8 +313,6 @@ def test_appearance_reid_linker_recovery_guards_and_reset() -> None:
 def test_hot_path_reid_recovers_canonical_id_and_resets_cleanly(tmp_path: Path) -> None:
     proto1 = np.zeros(768, dtype=np.float32)
     proto1[10] = 1.0
-    proto2 = np.zeros(768, dtype=np.float32)
-    proto2[20] = 1.0
 
     script = {
         # Frame 0: car at left.
@@ -352,7 +351,7 @@ def test_hot_path_reid_recovers_canonical_id_and_resets_cleanly(tmp_path: Path) 
     pipeline = HotPathPipeline(
         cfg,
         grounder=_ScriptedGrounder(script),
-        encoder=_ScriptedEncoder({1: proto1, 2: proto2}),
+        encoder=_ScriptedEncoder({1: proto1}),
         index=index,
         tracker_backend="auto",
         publish_jpeg=False,
@@ -397,3 +396,124 @@ def test_hot_path_reid_recovers_canonical_id_and_resets_cleanly(tmp_path: Path) 
         assert index.track_count() == 2
     finally:
         index.close()
+
+
+def test_hot_path_coasting_track_not_stolen_and_retains_alias(tmp_path: Path) -> None:
+    proto1 = np.zeros(768, dtype=np.float32)
+    proto1[15] = 1.0
+
+    script = {
+        # Frame 0: Car A spawns at (40, 100, 140, 200) -> confirmed raw_id=1.
+        0: [
+            OpenVocabDetection(
+                xyxy=(40.0, 100.0, 140.0, 200.0), conf=0.82, label="car", prompt_index=0
+            )
+        ],
+        # Frame 1: Car A occluded & coasting; Car B spawns beyond BIoU gate (230..330)
+        # within Re-ID spatial radius -> must get ID 2 (not steal coasting ID 1).
+        1: [
+            OpenVocabDetection(
+                xyxy=(230.0, 100.0, 330.0, 200.0), conf=0.82, label="car", prompt_index=0
+            )
+        ],
+        # Frame 4 (gap=4 > reid_max_gap_frames=2, within buffer=6): Car A rematches -> keeps ID 1.
+        4: [
+            OpenVocabDetection(
+                xyxy=(42.0, 100.0, 142.0, 200.0), conf=0.85, label="car", prompt_index=0
+            ),
+            OpenVocabDetection(
+                xyxy=(232.0, 100.0, 332.0, 200.0), conf=0.85, label="car", prompt_index=0
+            ),
+        ],
+    }
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-coast",
+        keyframe_interval=1,
+        adaptive_keyframe_stride=False,
+        enable_cmc=False,
+        enable_reid_recovery=True,
+        reid_cos_threshold=0.75,
+        reid_max_gap_frames=2,
+        tracker=PipelineConfig.for_open_vocab("x").tracker.model_copy(
+            update={"lost_track_buffer_frames": 6, "min_lost_buffer_frames": 6}
+        ),
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    index = SemanticVideoIndex(tmp_path / "coast.db", embedding_dim=768, gallery_backend="numpy")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ScriptedGrounder(script),
+        encoder=_ScriptedEncoder({1: proto1}),
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    try:
+        for idx in range(5):
+            f = np.full((320, 480, 3), 50, dtype=np.uint8)
+            f[0, 0, 0] = idx
+            res = pipeline.process_frame(
+                VideoFrame(frame_idx=idx, ts_ms=idx * 50, frame_bgr=f, cam_id="cam-coast"), ["car"]
+            )
+            if idx == 1:
+                assert [t.track_id for t in res.tracks] == [2]
+            elif idx == 4:
+                ids = sorted(t.track_id for t in res.tracks)
+                assert ids == [1, 2]
+        assert index.track_count() == 2
+    finally:
+        index.close()
+
+
+def test_reid_linker_preserves_recovered_alias_across_long_coasting() -> None:
+    linker = AppearanceReIdLinker(cos_threshold=0.80, max_gap_frames=2)
+    e1 = np.zeros(768, dtype=np.float32)
+    e1[3] = 1.0
+
+    # Frame 0: raw track 1 -> canonical 1.
+    out0 = linker.resolve_and_update(
+        [_make_track(1, (50.0, 50.0, 150.0, 150.0))],
+        np.stack([e1]),
+        frame_idx=0,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out0] == [1]
+
+    # Frame 2: track 1 expired & dropped, raw track 2 spawns -> recovers canonical 1.
+    out2 = linker.resolve_and_update(
+        [_make_track(2, (70.0, 50.0, 170.0, 150.0))],
+        np.stack([e1]),
+        frame_idx=2,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out2] == [1]
+
+    # Frame 8 (gap=6 > max_gap_frames=2): raw track 2 is coasting (in live_raw_ids).
+    # Neither its alias (2 -> 1) nor lost entry for canonical 1 may be evicted.
+    linker.resolve_and_update(
+        [],
+        np.empty((0, 768), dtype=np.float32),
+        frame_idx=8,
+        frame_wh=(640, 480),
+        live_raw_ids=[2],
+    )
+    out9 = linker.resolve_and_update(
+        [_make_track(2, (75.0, 50.0, 175.0, 150.0))],
+        np.stack([e1]),
+        frame_idx=9,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out9] == [1]
+
+
+def test_tracking_validators_reject_bool_and_non_finite() -> None:
+    with pytest.raises(ValueError, match="max_detections"):
+        filter_and_nms_detections([], (640, 480), max_detections=True)
+    with pytest.raises(ValueError, match="iou_nms"):
+        filter_and_nms_detections([], (640, 480), iou_nms=float("nan"))
+    with pytest.raises(ValueError, match="max_box_area_ratio"):
+        filter_and_nms_detections([], (640, 480), max_box_area_ratio=True)
+    with pytest.raises(ValueError, match="max_gap_frames"):
+        AppearanceReIdLinker(max_gap_frames=True)
+    with pytest.raises(ValueError, match="max_center_dist_ratio"):
+        AppearanceReIdLinker(max_center_dist_ratio=float("inf"))
