@@ -13,7 +13,7 @@
 |---|---|---|---|
 | **M0** | Khởi tạo repo, `LICENSE`, `.gitignore`, PR template, `README`, `STATUS` (`TBD`), `LESSONS`, `docs/01..03`, `ADR-001..004`, và **M1 Design Spec** qua Adversarial Spec Audit | **Done** | Toàn bộ docs & M1 Spec sạch finding Critical/Major; push `origin/main` Public repo + bật Branch Protection |
 | **M1** | **Guardrails First (`L6+L2+L7`) + `cv-edge-sdk` Bridge & Core Contracts:** `pyproject.toml`, `./ops/verify.sh`, CI, `TID251`, `mypy --strict`, `OV_ERROR_REGISTRY`, strict Pydantic schemas, `VramBudgetGovernor`, `SemanticVideoIndex` (`VectorGallery dim=768` + `SQLiteWalConnection`), `HotPathPipeline`, `MaskRLE` + `J&F` + `BoundedMemoryBankPolicy`, `hypothesis` & real-fixture MP4 tests | **Done** (`157fa9c`) | `./ops/verify.sh` PASS (`4.06s`, `38` formatted, `mypy --strict` 15 files, `26 passed`), `cv_edge_sdk_rs` `dim=768` parity `<= 2.65e-08`, `HotPath` & `hypothesis` suites PASS |
-| **M2** | **Open-Vocab Grounding & SigLIP 2 Semantic Index:** `Grounding-DINO-Tiny` / `OWLv2` keyframe-gated + `SigLIP 2 ViT-B/16` (`dim=768` + sigmoid calibration) | **Pending** | Benchmark thật trên `LVIS v1.0` minival & Text-to-Video Retrieval trên `VectorGallery` Rust SIMD; ghi số đo thật vào Ledger |
+| **M2** | **Open-Vocab Grounding & SigLIP 2 Semantic Index:** `Grounding-DINO-Tiny` / `OWLv2` keyframe-gated + `SigLIP 2 ViT-B/16` (`dim=768` + sigmoid calibration) | **Done** (`84c3aed`) | `./ops/verify.sh` PASS (`3.57s`, `47` formatted, `mypy --strict` 21 files, `31 passed`), `LVIS v1.0` minival `100` imgs (`OWLv2 AP=0.5687`, `DINO AP=0.4637`), `SigLIP 2` `R@1=0.7500 / R@5=0.8889`, Rust `10.20×` speedup |
 | **M3** | **Video Mask Tracking (`SAM 2.1 Hiera-Tiny`):** Streaming mask tracking với `BoundedMemoryBankPolicy` | **Pending** | Benchmark thật `J`, `F`, `J&F` trên `SA-V`, `Ref-YouTube-VOS`, `LVOS v2` + kiểm chứng không OOM trên chuỗi dài `>= 1,800` frames; ghi số đo thật vào Ledger |
 | **M4** | **Async Small VLM & Student Distillation:** `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) event verification + distilling sang classifier nhẹ | **Pending** | Ablation thật (Baseline rule vs VLM-verified vs Distilled student) + VRAM soak dưới `6656 MiB`; ghi số đo thật vào Ledger |
 | **M5** | **RTX 5060 `sm_120` Edge Optimization:** `ONNX CUDA` / `TRT 10.16 FP16`, `CV_MODEL_004` Precision Gate, Multi-Tensor Runner | **Pending** | Parity `PyTorch` vs `ONNX/TRT FP16` PASS, 3-Tier `VramBudgetGovernor` stress soak `<= 6656 MiB` peak VRAM; ghi số đo thật vào Ledger |
@@ -33,19 +33,19 @@
 | `HotPathPipeline` Real-Fixture Synthetic MP4 + `SQLiteWalConnection` Concurrency | **PASS** (`60` frames `640×360`: `620.61 FPS`, `tracker=rust`, `12` ground calls, `27` motion skips, `24` indexed; `6×50` WAL stress `journal_mode=wal`, `300/300` rows in `43.09 ms`) | `i7-10700` CPU (`Python 3.12.16`) | `157fa9c` / [m1_core_benchmark.json](./docs/benchmarks/m1_core_benchmark.json) |
 | `MaskRLE` / `J&F` / `VramBudgetGovernor` / `BoundedMemoryBankPolicy` `hypothesis` Property Suite | **PASS** (`test_vram_governor_properties.py` + `test_masks_and_memory_properties.py` + `test_errors_and_schemas.py`: `100%` pass inside `26 passed`) | `i7-10700` CPU (`Python 3.12.16`) | `157fa9c` / `tests/unit/` |
 
-### 2.2. M2 Open-Vocab Grounding (`LVIS v1.0` minival)
+### 2.2. M2 Open-Vocab Grounding (`LVIS v1.0` minival — tập con phân tầng `100` ảnh `COCO val2017`, `269` categories, mean `20.15` prompts/ảnh)
 
 | Model / Profile | Precision | `AP` | `APr` (Rare) | `APc` (Common) | `APf` (Freq) | Latency (ms/frame) | Peak VRAM (MiB) | Git SHA / Artifact |
 |---|---|---|---|---|---|---|---|---|
-| `IDEA-Research/grounding-dino-tiny` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `google/owlv2-base-patch16-ensemble` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `IDEA-Research/grounding-dino-tiny` (`score>=0.15`) | `BF16` (`RTX 5060`) | `0.4637` | `0.4906` | `0.3590` | `0.4891` | `491.92 ms` | `2074.6` Torch (`5847` NVML) | `84c3aed` / [m2_grounding_siglip2_benchmark.json](./docs/benchmarks/m2_grounding_siglip2_benchmark.json) |
+| `google/owlv2-base-patch16-ensemble` (`score>=0.10`) | `BF16` (`RTX 5060`) | `0.5687` | `0.5889` | `0.5659` | `0.5661` | `134.03 ms` | `751.3` Torch (`1225` NVML) | `84c3aed` / [m2_grounding_siglip2_benchmark.json](./docs/benchmarks/m2_grounding_siglip2_benchmark.json) |
 
-### 2.3. M2 `SigLIP 2` + `VectorGallery` Rust SIMD Text-to-Video Retrieval
+### 2.3. M2 `SigLIP 2` + `VectorGallery` Rust SIMD Text-to-Video Retrieval (`250` LVIS GT crops, `108` unique queries, `logit_scale=112.6689`, `logit_bias=-16.7717`)
 
 | Model / Backend | Dim | Dataset / Query Set | `Recall@1` | `Recall@5` | Encode Latency (ms) | Gallery Query (ms) | Rust vs Python Speedup | Git SHA / Artifact |
 |---|---|---|---|---|---|---|---|---|
-| `google/siglip2-base-patch16-224` (`PythonVectorGallery`) | `768` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `1.00×` | `TBD` |
-| `google/siglip2-base-patch16-224` (`cv_edge_sdk_rs`) | `768` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `google/siglip2-base-patch16-224` (`PythonVectorGallery`) | `768` | `LVIS minival` (`250` crops / `108` queries) | `0.7500` | `0.8889` | `5.741 ms/crop` (`66.44 ms` text) | `327.743 ms` total | `1.00×` | `84c3aed` / [m2_grounding_siglip2_benchmark.json](./docs/benchmarks/m2_grounding_siglip2_benchmark.json) |
+| `google/siglip2-base-patch16-224` (`cv_edge_sdk_rs`) | `768` | `LVIS minival` (`250` crops / `108` queries) | `0.7500` | `0.8889` | `1489.5` MiB Torch (`2227` NVML) | `32.132 ms` (`0.2975 ms/query`) | **`10.20×`** (`diff=2.55e-08`) | `84c3aed` / [m2_grounding_siglip2_benchmark.json](./docs/benchmarks/m2_grounding_siglip2_benchmark.json) |
 
 ### 2.4. M3 Video Mask Tracking (`SAM 2.1 Hiera-Tiny` + `BoundedMemoryBankPolicy`)
 
