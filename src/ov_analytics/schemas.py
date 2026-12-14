@@ -6,6 +6,7 @@ import math
 from typing import Annotated, Any, Literal
 
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
+from cv_edge_sdk.runtime.vram_governor import VramBudgetConfig
 from cv_edge_sdk.tracking.cmc import CMCConfig
 from cv_edge_sdk.tracking.kalman_nsa import KalmanConfig
 from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
@@ -342,50 +343,6 @@ class VlmVerificationOutput(_StrictModel):
         return _reject_bool_float(value)
 
 
-class VramBudgetConfig(_StrictModel):
-    """VRAM admission and shedding configuration tailored for RTX 5060 8GB."""
-
-    physical_vram_mb: int = Field(default=8151, gt=0)
-    hard_ceiling_mb: int = Field(default=6656, gt=0)
-    driver_safety_margin_mb: int = Field(default=512, ge=0)
-    hot_tier_mb: int = Field(default=2200, ge=0)
-    mask_tier_mb: int = Field(default=1800, ge=0)
-    vlm_tier_mb: int = Field(default=3500, ge=0)
-    shed_cooldown_sec: float = Field(default=5.0, ge=0.0)
-
-    @field_validator(
-        "physical_vram_mb",
-        "hard_ceiling_mb",
-        "driver_safety_margin_mb",
-        "hot_tier_mb",
-        "mask_tier_mb",
-        "vlm_tier_mb",
-        mode="before",
-    )
-    @classmethod
-    def _check_ints(cls, value: Any) -> int:
-        return _reject_bool_int(value)
-
-    @field_validator("shed_cooldown_sec", mode="before")
-    @classmethod
-    def _check_cooldown(cls, value: Any) -> float:
-        return _reject_bool_float(value)
-
-    @model_validator(mode="after")
-    def _check_ceilings(self) -> VramBudgetConfig:
-        if self.hard_ceiling_mb >= self.physical_vram_mb:
-            raise ValueError(
-                f"hard_ceiling_mb ({self.hard_ceiling_mb}) must be < "
-                f"physical_vram_mb ({self.physical_vram_mb})"
-            )
-        if self.driver_safety_margin_mb >= self.physical_vram_mb:
-            raise ValueError(
-                f"driver_safety_margin_mb ({self.driver_safety_margin_mb}) must be < "
-                f"physical_vram_mb ({self.physical_vram_mb})"
-            )
-        return self
-
-
 def open_vocab_tracker_preset(**overrides: Any) -> UnifiedTrackerConfig:
     """Return a UnifiedTrackerConfig tuned for noisy keyframe open-vocab detection."""
     defaults: dict[str, Any] = {
@@ -459,6 +416,7 @@ class PipelineConfig(_StrictModel):
     reindex_cooldown_frames: int = Field(default=0, ge=0)
     min_crop_size_px: int = Field(default=1, ge=1)
     min_crop_blur_var: float = Field(default=0.0, ge=0.0)
+    crop_context_margin: float = Field(default=0.0, ge=0.0, le=0.5)
 
     @field_validator("cam_id")
     @classmethod
@@ -490,6 +448,7 @@ class PipelineConfig(_StrictModel):
         "reid_max_center_dist_ratio",
         "reid_ema_alpha",
         "min_crop_blur_var",
+        "crop_context_margin",
         mode="before",
     )
     @classmethod
@@ -508,6 +467,7 @@ class PipelineConfig(_StrictModel):
             "reindex_cooldown_frames": 15,
             "min_crop_size_px": 20,
             "min_crop_blur_var": 15.0,
+            "crop_context_margin": 0.12,
             "tracker": open_vocab_tracker_preset(),
         }
         defaults.update(overrides)

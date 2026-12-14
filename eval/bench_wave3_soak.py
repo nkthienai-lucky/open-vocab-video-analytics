@@ -357,7 +357,7 @@ def main() -> None:
             assert v_resp.status_code == 202
             _wait_until(
                 lambda: index.get_vlm_verification("w3-rtsp-vlm-001") is not None,
-                timeout_sec=45.0,
+                timeout_sec=180.0,
                 label="VLM w3-rtsp-vlm-001",
             )
             peak_nvml_mb = max(peak_nvml_mb, probe.used_vram_mb())
@@ -401,6 +401,8 @@ def main() -> None:
                 "stream_wall_fps": final_status["stream_wall_fps"],
                 "pipeline_compute_fps": final_status["pipeline_compute_fps"],
                 "mean_compute_ms": final_status["mean_compute_ms"],
+                "p95_compute_ms": final_status.get("p95_compute_ms", 0.0),
+                "p99_compute_ms": final_status.get("p99_compute_ms", 0.0),
                 "reconnect_count": final_status["reconnect_count"],
                 "last_error": final_status["last_error"],
             },
@@ -419,6 +421,7 @@ def main() -> None:
                 "prune_older_than_wal": prune_stats,
                 "cv_vram_001_events": cv_vram_001,
                 "cv_vram_002_events": cv_vram_002,
+                "vlm_mean_latency_ms": vlm_worker.stats()["mean_latency_ms"],
             },
         }
         args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -31,10 +31,10 @@ ML_ALLOWED_FILES = frozenset(
         "src/ov_analytics/adapters/sam2_tracker.py",
         "src/ov_analytics/adapters/siglip2.py",
         "src/ov_analytics/adapters/smolvlm2.py",
-        "src/ov_analytics/runtime/multi_tensor_runner.py",
     }
 )
-NVML_ALLOWED_FILES = frozenset({"src/ov_analytics/runtime/nvml_probe.py"})
+# NVML pynvml is fully delegated to cv-edge-sdk.runtime.nvml_probe.
+NVML_ALLOWED_FILES: frozenset[str] = frozenset()
 
 
 def _iter_python_files() -> list[Path]:

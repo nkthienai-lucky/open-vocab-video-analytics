@@ -11,8 +11,7 @@ from cv_edge_sdk.observability.errors import AppError
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from ov_analytics.runtime.nvml_probe import NullGpuProbe
-from ov_analytics.runtime.vram_governor import TierName, VramBudgetGovernor
+from ov_analytics.runtime import NullGpuProbe, NvmlGpuProbe, TierName, VramBudgetGovernor
 from ov_analytics.schemas import VramBudgetConfig
 
 
@@ -104,8 +103,6 @@ def test_governor_oom_shedding_and_cooldown_recovery() -> None:
 
 
 def test_governor_oom_defers_shedding_until_active_lease_exits_and_nvml_fallback() -> None:
-    from ov_analytics.runtime.nvml_probe import NvmlGpuProbe
-
     probe = NvmlGpuProbe(device_index=0, fallback_total_mb=8151)
     assert probe.total_vram_mb() > 0
     assert probe.used_vram_mb() >= 0

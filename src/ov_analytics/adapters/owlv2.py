@@ -8,7 +8,7 @@ import math
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,11 +19,14 @@ from cv_edge_sdk.inference.runner import build_sidecar_meta, sha256_file, write_
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
-from ov_analytics.runtime.multi_tensor_runner import BaseMultiTensorRunner
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import BaseMultiTensorRunner, VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection
 
 DEFAULT_OWLV2_MODEL = "google/owlv2-base-patch16-ensemble"
+_OWLV2_PROMPT_TEMPLATES: tuple[str, ...] = (
+    "a photo of a {}",
+    "a camera view of a {}",
+)
 
 
 @dataclass(slots=True)
@@ -337,6 +340,7 @@ class Owlv2Adapter:
         same_class_nested_area_ratio: float = 0.65,
         cross_class_area_ratio_max: float = 1.8,
         vision_runner: BaseMultiTensorRunner | None = None,
+        enable_prompt_ensembling: bool = True,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -370,6 +374,7 @@ class Owlv2Adapter:
         self.cross_class_area_ratio_max = cross_class_area_ratio_max
         self._governor = governor
         self._vision_runner = vision_runner
+        self.enable_prompt_ensembling = bool(enable_prompt_ensembling)
         self._lock = threading.RLock()
         self._processor: Any = None
         self._model: Any = None
@@ -453,6 +458,19 @@ class Owlv2Adapter:
                 self._model = model
                 self._model_dtype = target_dtype
                 self._text_cache.clear()
+                if (
+                    self._vision_runner is not None
+                    and hasattr(model, "owlv2")
+                    and hasattr(model.owlv2, "get_text_features")
+                    and hasattr(model, "class_predictor")
+                ):
+                    with suppress(Exception):
+                        if hasattr(model.owlv2, "vision_model"):
+                            delattr(model.owlv2, "vision_model")
+                        if hasattr(model, "box_head"):
+                            delattr(model, "box_head")
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
             except Exception as exc:
                 if _is_cuda_oom(exc):
                     if self._governor is not None:
@@ -486,13 +504,19 @@ class Owlv2Adapter:
                 pass
 
     def _get_cached_text_features(self, chunk: Sequence[str]) -> tuple[Any, Any]:
-        key = tuple(chunk)
+        key = ("ens" if self.enable_prompt_ensembling else "raw", *chunk)
         cached = self._text_cache.get(key)
         if cached is not None:
             self._text_cache.move_to_end(key)
             return cached
 
-        text_inputs = self._processor(text=[list(chunk)], return_tensors="pt")
+        if self.enable_prompt_ensembling and _OWLV2_PROMPT_TEMPLATES:
+            flat_prompts = [
+                tmpl.format(prompt) for prompt in chunk for tmpl in _OWLV2_PROMPT_TEMPLATES
+            ]
+            text_inputs = self._processor(text=[flat_prompts], return_tensors="pt")
+        else:
+            text_inputs = self._processor(text=[list(chunk)], return_tensors="pt")
         input_ids = text_inputs["input_ids"].to(self.device)
         attn_mask = text_inputs.get("attention_mask")
         if attn_mask is not None:
@@ -507,10 +531,34 @@ class Owlv2Adapter:
             query_embeds = raw_embeds[0]
         else:
             query_embeds = raw_embeds
-        query_embeds = query_embeds.reshape(1, len(chunk), query_embeds.shape[-1])
+
+        num_t = len(_OWLV2_PROMPT_TEMPLATES)
+        expected_expanded = len(chunk) * num_t
+        if (
+            self.enable_prompt_ensembling
+            and num_t > 1
+            and len(query_embeds.shape) >= 2
+            and int(query_embeds.shape[0]) == expected_expanded
+            and hasattr(query_embeds, "norm")
+        ):
+            hidden_dim = int(query_embeds.shape[-1])
+            grouped = query_embeds.reshape(1, len(chunk), num_t, hidden_dim)
+            norms = grouped.norm(dim=-1, keepdim=True)
+            unit = grouped / norms.clamp(min=1e-6)
+            mean_unit = unit.mean(dim=2)
+            mean_unit = mean_unit / mean_unit.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+            avg_norm = norms.mean(dim=2)
+            query_embeds = mean_unit * avg_norm
+            if int(input_ids.shape[0]) == expected_expanded:
+                reshaped_ids = input_ids.reshape(1, len(chunk), num_t, input_ids.shape[-1])[:, :, 0]
+            else:
+                reshaped_ids = input_ids.reshape(1, len(chunk), input_ids.shape[-1])
+        else:
+            query_embeds = query_embeds.reshape(1, len(chunk), query_embeds.shape[-1])
+            reshaped_ids = input_ids.reshape(1, len(chunk), input_ids.shape[-1])
+
         if self._model_dtype is not None:
             query_embeds = query_embeds.to(dtype=self._model_dtype)
-        reshaped_ids = input_ids.reshape(1, len(chunk), input_ids.shape[-1])
         query_mask = reshaped_ids[..., 0] > 0
 
         self._text_cache[key] = (query_embeds, query_mask)
@@ -610,27 +658,59 @@ class Owlv2Adapter:
 
                         img_inputs = self._processor(images=pil_img, return_tensors="pt")
                         if self._vision_runner is not None:
-                            pv_np = np.ascontiguousarray(
-                                img_inputs["pixel_values"].detach().float().cpu().numpy(),
-                                dtype=np.float32,
-                            )
-                            runner_out = self._vision_runner.infer_multi({"pixel_values": pv_np})
-                            if "image_feats" not in runner_out or "pred_boxes" not in runner_out:
-                                raise ov_error(
-                                    "CV_MODEL_002",
-                                    "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
-                                )
                             out_dtype = (
                                 self._model_dtype
                                 if self._model_dtype is not None
                                 else torch.float32
                             )
-                            image_feats = torch.from_numpy(
-                                np.ascontiguousarray(runner_out["image_feats"])
-                            ).to(device=self.device, dtype=out_dtype)
-                            pred_boxes = torch.from_numpy(
-                                np.ascontiguousarray(runner_out["pred_boxes"])
-                            ).to(device=self.device, dtype=out_dtype)
+                            if hasattr(self._vision_runner, "infer_gpu_tensors"):
+                                pv_gpu = img_inputs["pixel_values"].to(
+                                    device=self.device,
+                                    dtype=torch.float32,
+                                )
+                                runner_out = self._vision_runner.infer_gpu_tensors(
+                                    {"pixel_values": pv_gpu}
+                                )
+                                if (
+                                    "image_feats" not in runner_out
+                                    or "pred_boxes" not in runner_out
+                                ):
+                                    raise ov_error(
+                                        "CV_MODEL_002",
+                                        "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
+                                    )
+                                image_feats = runner_out["image_feats"].to(
+                                    device=self.device, dtype=out_dtype
+                                )
+                                pred_boxes = runner_out["pred_boxes"].to(
+                                    device=self.device, dtype=out_dtype
+                                )
+                            else:
+                                pv_np = np.ascontiguousarray(
+                                    img_inputs["pixel_values"].detach().float().cpu().numpy(),
+                                    dtype=np.float32,
+                                )
+                                try:
+                                    runner_out = self._vision_runner.infer(
+                                        {"pixel_values": pv_np},
+                                        check_finite=False,
+                                    )
+                                except TypeError:
+                                    runner_out = self._vision_runner.infer({"pixel_values": pv_np})
+                                if (
+                                    "image_feats" not in runner_out
+                                    or "pred_boxes" not in runner_out
+                                ):
+                                    raise ov_error(
+                                        "CV_MODEL_002",
+                                        "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
+                                    )
+                                image_feats = torch.from_numpy(
+                                    np.ascontiguousarray(runner_out["image_feats"])
+                                ).to(device=self.device, dtype=out_dtype)
+                                pred_boxes = torch.from_numpy(
+                                    np.ascontiguousarray(runner_out["pred_boxes"])
+                                ).to(device=self.device, dtype=out_dtype)
                         else:
                             pixel_values = img_inputs["pixel_values"].to(
                                 self.device,
@@ -752,7 +832,11 @@ class Owlv2Adapter:
                     self._last_peak_vram_mb = float(
                         torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
                     )
-        except AppError:
+        except AppError as exc:
+            if exc.code_str == "CV_MODEL_003":
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
             raise
         except Exception as exc:
             if _is_cuda_oom(exc):

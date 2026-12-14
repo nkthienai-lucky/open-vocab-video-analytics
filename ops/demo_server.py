@@ -446,8 +446,10 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
             cv2.LINE_AA,
         )
 
-        ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-        jpeg_bytes = buf.tobytes() if ok else None
+        jpeg_bytes: bytes | None = None
+        if self._demo_live_hub.has_subscribers:
+            ok, buf = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            jpeg_bytes = buf.tobytes() if ok else None
         self._demo_live_hub.publish(
             {
                 "cam_id": self.config.cam_id,

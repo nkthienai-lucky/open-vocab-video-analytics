@@ -79,6 +79,11 @@ CREATE TABLE IF NOT EXISTS vlm_verifications (
     attrs_json TEXT NOT NULL,
     created_ts_ms INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_obs_track_ts ON observations (track_uid, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_obs_ts ON observations (ts_ms);
+CREATE INDEX IF NOT EXISTS idx_tracks_cam_ts ON tracks (cam_id, last_ts_ms);
+CREATE INDEX IF NOT EXISTS idx_mask_ts ON mask_events (ts_ms);
+CREATE INDEX IF NOT EXISTS idx_vlm_ts ON vlm_verifications (created_ts_ms);
 """
 
 
@@ -146,6 +151,17 @@ class SemanticVideoIndex:
         with self._lock:
             # sqlite3.executescript() implicitly issues COMMIT first, so call outside transaction().
             self._db.executescript(_DDL_SCRIPT)
+            self._sync_counts_locked()
+
+    def _sync_counts_locked(self) -> None:
+        self._track_count = int((self._db.fetchone("SELECT COUNT(*) FROM tracks") or (0,))[0])
+        self._obs_count = int((self._db.fetchone("SELECT COUNT(*) FROM observations") or (0,))[0])
+        self._mask_event_count = int(
+            (self._db.fetchone("SELECT COUNT(*) FROM mask_events") or (0,))[0]
+        )
+        self._vlm_count = int(
+            (self._db.fetchone("SELECT COUNT(*) FROM vlm_verifications") or (0,))[0]
+        )
 
     @property
     def dim(self) -> int:
@@ -184,18 +200,15 @@ class SemanticVideoIndex:
 
     def track_count(self) -> int:
         with self._lock:
-            row = self._db.fetchone("SELECT COUNT(*) FROM tracks")
-            return int(row[0]) if row else 0
+            return self._track_count
 
     def observation_count(self) -> int:
         with self._lock:
-            row = self._db.fetchone("SELECT COUNT(*) FROM observations")
-            return int(row[0]) if row else 0
+            return self._obs_count
 
     def mask_event_count(self) -> int:
         with self._lock:
-            row = self._db.fetchone("SELECT COUNT(*) FROM mask_events")
-            return int(row[0]) if row else 0
+            return self._mask_event_count
 
     def record_mask_event(
         self,
@@ -219,26 +232,32 @@ class SemanticVideoIndex:
         rle_json = json.dumps(record.mask_rle.model_dump())
         size_h, size_w = record.mask_rle.size_hw
 
-        with self._lock, self._db.transaction():
-            self._db.execute(
-                """
-                INSERT OR REPLACE INTO mask_events (
-                    event_id, track_uid, frame_idx, ts_ms,
-                    size_h, size_w, rle_json, j_score, f_score
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clean_event,
-                    track_uid,
-                    int(record.frame_idx),
-                    int(record.ts_ms),
-                    int(size_h),
-                    int(size_w),
-                    rle_json,
-                    float(record.j_score) if record.j_score is not None else None,
-                    float(record.f_score) if record.f_score is not None else None,
-                ),
-            )
+        with self._lock:
+            with self._db.transaction():
+                exists = self._db.fetchone(
+                    "SELECT 1 FROM mask_events WHERE event_id = ?", (clean_event,)
+                )
+                self._db.execute(
+                    """
+                    INSERT OR REPLACE INTO mask_events (
+                        event_id, track_uid, frame_idx, ts_ms,
+                        size_h, size_w, rle_json, j_score, f_score
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_event,
+                        track_uid,
+                        int(record.frame_idx),
+                        int(record.ts_ms),
+                        int(size_h),
+                        int(size_w),
+                        rle_json,
+                        float(record.j_score) if record.j_score is not None else None,
+                        float(record.f_score) if record.f_score is not None else None,
+                    ),
+                )
+            if exists is None:
+                self._mask_event_count += 1
         return clean_event
 
     def _validate_embedding_shape(self, embedding: np.ndarray) -> np.ndarray:
@@ -305,13 +324,27 @@ class SemanticVideoIndex:
 
         obs_uids = [obs_uid for _track_uid, obs_uid, _item, _emb_arr in validated]
         with self._lock:
+            obs_delta = 0
+            trk_delta = 0
+            evicted_uids: list[str] = []
+            trk_deleted = 0
             with self._db.transaction():
+                seen_new_tracks: set[str] = set()
                 for track_uid, obs_uid, item, _emb_arr in validated:
                     exists = self._db.fetchone(
                         "SELECT 1 FROM observations WHERE uid = ?",
                         (obs_uid,),
                     )
                     inc_obs = 0 if exists is not None else 1
+                    obs_delta += inc_obs
+                    if track_uid not in seen_new_tracks:
+                        trk_exists = self._db.fetchone(
+                            "SELECT 1 FROM tracks WHERE track_uid = ?",
+                            (track_uid,),
+                        )
+                        if trk_exists is None:
+                            seen_new_tracks.add(track_uid)
+                            trk_delta += 1
                     x1, y1, x2, y2 = item.bbox_xyxy
                     self._db.execute(
                         """
@@ -353,7 +386,12 @@ class SemanticVideoIndex:
                             float(item.conf),
                         ),
                     )
-                evicted_uids = self._enforce_observation_retention_sql_locked()
+                evicted_uids, trk_deleted = self._enforce_observation_retention_sql_locked(
+                    projected_obs=self._obs_count + obs_delta
+                )
+
+            self._obs_count = max(0, self._obs_count + obs_delta - len(evicted_uids))
+            self._track_count = max(0, self._track_count + trk_delta - trk_deleted)
 
             evicted_set = set(evicted_uids)
             if evicted_uids:
@@ -373,20 +411,25 @@ class SemanticVideoIndex:
                 )
         return obs_uids
 
-    def _enforce_observation_retention_sql_locked(self) -> list[str]:
+    def _enforce_observation_retention_sql_locked(
+        self, *, projected_obs: int | None = None
+    ) -> tuple[list[str], int]:
         if self._retention_max_observations is None:
-            return []
-        total_obs = self.observation_count()
+            return [], 0
+        total_obs = projected_obs if projected_obs is not None else self._obs_count
         excess = total_obs - self._retention_max_observations
         if excess <= 0:
-            return []
+            return [], 0
+        # Prune down by a bounded below-cap slack so large DBs avoid DELETE per frame.
+        slack = min(50, self._retention_max_observations // 10)
+        to_delete = min(total_obs, excess + slack)
         rows = self._db.fetchall(
             "SELECT uid FROM observations ORDER BY ts_ms ASC, rowid ASC LIMIT ?",
-            (excess,),
+            (to_delete,),
         )
         old_uids = [str(r[0]) for r in rows]
         if not old_uids:
-            return []
+            return [], 0
         for start in range(0, len(old_uids), 500):
             chunk = old_uids[start : start + 500]
             placeholders = ",".join("?" for _ in chunk)
@@ -394,13 +437,13 @@ class SemanticVideoIndex:
                 f"DELETE FROM observations WHERE uid IN ({placeholders})",
                 chunk,
             )
-        self._db.execute(
+        trk_cur = self._db.execute(
             """
             DELETE FROM tracks
             WHERE track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
             """
         )
-        return old_uids
+        return old_uids, max(0, int(trk_cur.rowcount or 0))
 
     def prune_older_than(
         self,
@@ -435,6 +478,10 @@ class SemanticVideoIndex:
                 mask_del = max(0, int(mask_cur.rowcount or 0))
                 vlm_del = max(0, int(vlm_cur.rowcount or 0))
                 trk_del = max(0, int(trk_cur.rowcount or 0))
+            self._obs_count = max(0, self._obs_count - obs_del)
+            self._mask_event_count = max(0, self._mask_event_count - mask_del)
+            self._vlm_count = max(0, self._vlm_count - vlm_del)
+            self._track_count = max(0, self._track_count - trk_del)
             gallery_evicted = int(self._gallery.evict_older_than(cutoff_ts_ms))
             if checkpoint_wal:
                 self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -551,8 +598,7 @@ class SemanticVideoIndex:
 
     def vlm_verification_count(self) -> int:
         with self._lock:
-            row = self._db.fetchone("SELECT COUNT(*) FROM vlm_verifications")
-            return int(row[0]) if row else 0
+            return self._vlm_count
 
     def record_vlm_verification(
         self,
@@ -568,22 +614,29 @@ class SemanticVideoIndex:
         ):
             raise ValueError(f"created_ts_ms must be non-negative int, got {created_ts_ms!r}")
         attrs_json = json.dumps(list(output.detected_attributes))
-        with self._lock, self._db.transaction():
-            self._db.execute(
-                """
-                INSERT OR REPLACE INTO vlm_verifications (
-                    event_id, verified, confidence, reasoning, attrs_json, created_ts_ms
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    output.event_id,
-                    1 if output.verified else 0,
-                    float(output.confidence),
-                    output.reasoning,
-                    attrs_json,
-                    int(created_ts_ms),
-                ),
-            )
+        with self._lock:
+            with self._db.transaction():
+                exists = self._db.fetchone(
+                    "SELECT 1 FROM vlm_verifications WHERE event_id = ?",
+                    (output.event_id,),
+                )
+                self._db.execute(
+                    """
+                    INSERT OR REPLACE INTO vlm_verifications (
+                        event_id, verified, confidence, reasoning, attrs_json, created_ts_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        output.event_id,
+                        1 if output.verified else 0,
+                        float(output.confidence),
+                        output.reasoning,
+                        attrs_json,
+                        int(created_ts_ms),
+                    ),
+                )
+            if exists is None:
+                self._vlm_count += 1
         return output.event_id
 
     def get_vlm_verification(self, event_id: str) -> VlmVerificationOutput | None:

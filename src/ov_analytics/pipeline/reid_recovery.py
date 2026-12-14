@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from cv_edge_sdk.tracking.types import TrackOutput
@@ -52,6 +52,34 @@ def _warp_xyxy(
     return (nx1, ny1, nx2, ny2)
 
 
+def _quality_weighted_alpha(
+    base_alpha: float,
+    conf: float,
+    area: float,
+    *,
+    ref_area: float = 4096.0,
+) -> float:
+    q_conf = min(1.0, max(0.1, float(conf)))
+    q_size = min(1.0, max(0.25, math.sqrt(max(1.0, area) / ref_area)))
+    eff = base_alpha * (0.5 + q_conf * q_size)
+    return min(0.85, max(0.05, eff))
+
+
+def _update_class_votes(
+    prev_votes: Mapping[int, float] | None,
+    new_class_id: int,
+    conf: float,
+    dt: int,
+    *,
+    decay: float = 0.85,
+) -> tuple[int, dict[int, float]]:
+    factor = decay ** max(1, dt)
+    votes: dict[int, float] = {k: v * factor for k, v in (prev_votes or {}).items()}
+    votes[new_class_id] = votes.get(new_class_id, 0.0) + max(0.2, float(conf))
+    dominant = max(votes.items(), key=lambda kv: (kv[1], kv[0] == new_class_id))[0]
+    return dominant, votes
+
+
 @dataclass(slots=True)
 class TrackAppearanceEntry:
     """EMA appearance prototype and last spatiotemporal state for a canonical track ID."""
@@ -61,6 +89,7 @@ class TrackAppearanceEntry:
     last_xyxy: tuple[float, float, float, float]
     last_frame_idx: int
     class_id: int
+    class_votes: dict[int, float] = field(default_factory=dict)
 
 
 class AppearanceReIdLinker:
@@ -218,7 +247,8 @@ class AppearanceReIdLinker:
                 ema_embedding=prev.ema_embedding,
                 last_xyxy=trk.xyxy,
                 last_frame_idx=frame_idx,
-                class_id=trk.class_id,
+                class_id=prev.class_id,
+                class_votes=dict(prev.class_votes),
             )
             seen_cids.add(mapped)
 
@@ -235,21 +265,31 @@ class AppearanceReIdLinker:
             prev = self._active.get(mapped)
             if prev is None:
                 prev = self._lost.pop(mapped, None)
+            _cx, _cy, trk_area = _box_center_and_area(trk.xyxy)
+            eff_alpha = _quality_weighted_alpha(self.ema_alpha, trk.conf, trk_area)
             if prev is not None and float(np.linalg.norm(norm_emb)) > 0.0:
                 blended = _l2_normalize(
-                    (1.0 - self.ema_alpha) * prev.ema_embedding + self.ema_alpha * norm_emb
+                    (1.0 - eff_alpha) * prev.ema_embedding + eff_alpha * norm_emb
                 )
             elif prev is not None:
                 blended = prev.ema_embedding
             else:
                 blended = norm_emb
 
+            dt_cls = frame_idx - prev.last_frame_idx if prev is not None else 1
+            dom_cls, next_votes = _update_class_votes(
+                prev.class_votes if prev is not None else None,
+                trk.class_id,
+                trk.conf,
+                dt_cls,
+            )
             new_active[mapped] = TrackAppearanceEntry(
                 canonical_id=mapped,
                 ema_embedding=blended,
                 last_xyxy=trk.xyxy,
                 last_frame_idx=frame_idx,
-                class_id=trk.class_id,
+                class_id=dom_cls,
+                class_votes=next_votes,
             )
             seen_cids.add(mapped)
 
@@ -341,12 +381,20 @@ class AppearanceReIdLinker:
             trk = tracks[idx]
             raw_id = int(trk.track_id)
             norm_emb = norm_embs[idx]
+            _cx, _cy, trk_area = _box_center_and_area(trk.xyxy)
             recovered_cid = matched_unknown.get(idx)
             if recovered_cid is not None:
                 prev = self._lost.pop(recovered_cid)
                 cid = recovered_cid
+                eff_alpha = _quality_weighted_alpha(self.ema_alpha, trk.conf, trk_area)
                 blended = _l2_normalize(
-                    (1.0 - self.ema_alpha) * prev.ema_embedding + self.ema_alpha * norm_emb
+                    (1.0 - eff_alpha) * prev.ema_embedding + eff_alpha * norm_emb
+                )
+                dom_cls, next_votes = _update_class_votes(
+                    prev.class_votes,
+                    trk.class_id,
+                    trk.conf,
+                    frame_idx - prev.last_frame_idx,
                 )
             else:
                 if raw_id in live_cids or raw_id in seen_cids or raw_id in self._lost:
@@ -357,6 +405,7 @@ class AppearanceReIdLinker:
                 else:
                     cid = raw_id
                 blended = norm_emb
+                dom_cls, next_votes = _update_class_votes(None, trk.class_id, trk.conf, 1)
             self._raw_to_canonical[raw_id] = cid
             seen_cids.add(cid)
             new_active[cid] = TrackAppearanceEntry(
@@ -364,7 +413,8 @@ class AppearanceReIdLinker:
                 ema_embedding=blended,
                 last_xyxy=trk.xyxy,
                 last_frame_idx=frame_idx,
-                class_id=trk.class_id,
+                class_id=dom_cls,
+                class_votes=next_votes,
             )
 
         if len(self._lost) > self.max_lost_entries:

@@ -19,7 +19,7 @@ from ov_analytics.adapters.protocols import BaseOpenVocabGrounder
 from ov_analytics.errors import ov_error
 from ov_analytics.masks.memory_policy import BoundedMemoryBankPolicy
 from ov_analytics.masks.rle import encode_mask_rle
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import (
     BoxPromptSpec,
     PointPromptSpec,

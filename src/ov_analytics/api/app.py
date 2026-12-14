@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 import math
 import threading
+import time
 from collections.abc import AsyncIterator
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import cv2
+from cv_edge_sdk.observability import PrometheusMetricsBuilder
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
 from fastapi import FastAPI, Query, Request
@@ -94,6 +98,8 @@ class StreamStatusResponse(_StrictApiModel):
     stream_wall_fps: float = 0.0
     pipeline_compute_fps: float = 0.0
     mean_compute_ms: float = 0.0
+    p95_compute_ms: float = 0.0
+    p99_compute_ms: float = 0.0
 
 
 class ReadinessResponse(_StrictApiModel):
@@ -192,22 +198,6 @@ def _error_payload(
         "message": str(scrub_ov_secrets(message)),
         "details": scrub_ov_secrets(details) if details is not None else {},
     }
-
-
-def _prom_escape(val: str) -> str:
-    return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-
-
-def _append_prom_metric(
-    lines: list[str],
-    name: str,
-    mtype: Literal["gauge", "counter"],
-    value: int | float,
-    *,
-    cam_label: str,
-) -> None:
-    lines.append(f"# TYPE {name} {mtype}")
-    lines.append(f'{name}{{cam_id="{cam_label}"}} {value}')
 
 
 def _execute_query(state: ServiceState, query: NaturalLanguageQuery) -> QueryResponse:
@@ -350,191 +340,93 @@ def create_app(state: ServiceState) -> FastAPI:
 
     @app.get("/metrics", response_class=PlainTextResponse)
     def prometheus_metrics() -> PlainTextResponse:
-        cam_lbl = _prom_escape(state.cam_id)
-        lines: list[str] = []
-        _append_prom_metric(
-            lines, "ov_index_tracks", "gauge", state.index.track_count(), cam_label=cam_lbl
-        )
-        _append_prom_metric(
-            lines,
-            "ov_index_observations",
-            "gauge",
-            state.index.observation_count(),
-            cam_label=cam_lbl,
-        )
-        _append_prom_metric(
-            lines,
-            "ov_index_vlm_verifications",
-            "gauge",
-            state.index.vlm_verification_count(),
-            cam_label=cam_lbl,
+        labels = {"cam_id": state.cam_id}
+        mb = PrometheusMetricsBuilder()
+        mb.add_gauge("ov_index_tracks", state.index.track_count(), labels=labels)
+        mb.add_gauge("ov_index_observations", state.index.observation_count(), labels=labels)
+        mb.add_gauge(
+            "ov_index_vlm_verifications", state.index.vlm_verification_count(), labels=labels
         )
 
         if state.stream_manager is not None:
             st = state.stream_manager.status()
-            _append_prom_metric(
-                lines,
-                "ov_stream_running",
-                "gauge",
-                1 if st.get("running") else 0,
-                cam_label=cam_lbl,
+            mb.add_gauge("ov_stream_running", 1 if st.get("running") else 0, labels=labels)
+            mb.add_gauge(
+                "ov_stream_reconnecting", 1 if st.get("reconnecting") else 0, labels=labels
             )
-            _append_prom_metric(
-                lines,
-                "ov_stream_reconnecting",
-                "gauge",
-                1 if st.get("reconnecting") else 0,
-                cam_label=cam_lbl,
-            )
-            _append_prom_metric(
-                lines,
+            mb.add_counter(
                 "ov_stream_frames_processed_total",
-                "counter",
                 int(st.get("frames_processed", 0)),
-                cam_label=cam_lbl,
+                labels=labels,
             )
-            _append_prom_metric(
-                lines,
+            mb.add_counter(
                 "ov_stream_keyframe_ground_calls_total",
-                "counter",
                 int(st.get("keyframe_ground_calls", 0)),
-                cam_label=cam_lbl,
+                labels=labels,
             )
-            _append_prom_metric(
-                lines,
-                "ov_stream_motion_skips_total",
-                "counter",
-                int(st.get("motion_skips", 0)),
-                cam_label=cam_lbl,
+            mb.add_counter(
+                "ov_stream_motion_skips_total", int(st.get("motion_skips", 0)), labels=labels
             )
-            _append_prom_metric(
-                lines,
-                "ov_stream_reconnects_total",
-                "counter",
-                int(st.get("reconnect_count", 0)),
-                cam_label=cam_lbl,
+            mb.add_counter(
+                "ov_stream_reconnects_total", int(st.get("reconnect_count", 0)), labels=labels
             )
-            _append_prom_metric(
-                lines,
-                "ov_stream_consecutive_errors",
-                "gauge",
-                int(st.get("consecutive_errors", 0)),
-                cam_label=cam_lbl,
+            mb.add_gauge(
+                "ov_stream_consecutive_errors", int(st.get("consecutive_errors", 0)), labels=labels
             )
-            _append_prom_metric(
-                lines,
+            mb.add_gauge(
                 "ov_stream_pipeline_compute_fps",
-                "gauge",
                 float(st.get("pipeline_compute_fps", 0.0)),
-                cam_label=cam_lbl,
+                labels=labels,
             )
-            _append_prom_metric(
-                lines,
-                "ov_stream_wall_fps",
-                "gauge",
-                float(st.get("stream_wall_fps", 0.0)),
-                cam_label=cam_lbl,
+            mb.add_gauge("ov_stream_wall_fps", float(st.get("stream_wall_fps", 0.0)), labels=labels)
+            mb.add_gauge(
+                "ov_stream_mean_compute_ms", float(st.get("mean_compute_ms", 0.0)), labels=labels
             )
-            _append_prom_metric(
-                lines,
-                "ov_stream_mean_compute_ms",
-                "gauge",
-                float(st.get("mean_compute_ms", 0.0)),
-                cam_label=cam_lbl,
+            mb.add_gauge(
+                "ov_stream_p95_compute_ms", float(st.get("p95_compute_ms", 0.0)), labels=labels
+            )
+            mb.add_gauge(
+                "ov_stream_p99_compute_ms", float(st.get("p99_compute_ms", 0.0)), labels=labels
             )
 
         if state.vlm_worker is not None:
             vst = state.vlm_worker.stats()
-            _append_prom_metric(
-                lines,
-                "ov_vlm_running",
-                "gauge",
-                1 if vst.get("running") else 0,
-                cam_label=cam_lbl,
-            )
-            _append_prom_metric(
-                lines,
-                "ov_vlm_queue_pending",
-                "gauge",
-                int(vst.get("pending", 0)),
-                cam_label=cam_lbl,
-            )
-            _append_prom_metric(
-                lines,
-                "ov_vlm_submitted_total",
-                "counter",
-                int(vst.get("submitted", 0)),
-                cam_label=cam_lbl,
-            )
-            _append_prom_metric(
-                lines,
-                "ov_vlm_completed_total",
-                "counter",
-                int(vst.get("completed", 0)),
-                cam_label=cam_lbl,
-            )
-            _append_prom_metric(
-                lines,
-                "ov_vlm_failed_total",
-                "counter",
-                int(vst.get("failed", 0)),
-                cam_label=cam_lbl,
-            )
-            _append_prom_metric(
-                lines,
-                "ov_vlm_dropped_total",
-                "counter",
-                int(vst.get("dropped", 0)),
-                cam_label=cam_lbl,
-            )
-            _append_prom_metric(
-                lines,
-                "ov_vlm_mean_latency_ms",
-                "gauge",
-                float(vst.get("mean_latency_ms", 0.0)),
-                cam_label=cam_lbl,
+            mb.add_gauge("ov_vlm_running", 1 if vst.get("running") else 0, labels=labels)
+            mb.add_gauge("ov_vlm_queue_pending", int(vst.get("pending", 0)), labels=labels)
+            mb.add_counter("ov_vlm_submitted_total", int(vst.get("submitted", 0)), labels=labels)
+            mb.add_counter("ov_vlm_completed_total", int(vst.get("completed", 0)), labels=labels)
+            mb.add_counter("ov_vlm_failed_total", int(vst.get("failed", 0)), labels=labels)
+            mb.add_counter("ov_vlm_dropped_total", int(vst.get("dropped", 0)), labels=labels)
+            mb.add_gauge(
+                "ov_vlm_mean_latency_ms", float(vst.get("mean_latency_ms", 0.0)), labels=labels
             )
 
         if state.probe is not None:
-            _append_prom_metric(
-                lines,
-                "ov_vram_used_mb",
-                "gauge",
-                int(state.probe.used_vram_mb()),
-                cam_label=cam_lbl,
-            )
+            mb.add_gauge("ov_vram_used_mb", int(state.probe.used_vram_mb()), labels=labels)
         if state.governor is not None:
-            _append_prom_metric(
-                lines,
+            mb.add_gauge(
                 "ov_vram_hard_ceiling_mb",
-                "gauge",
                 int(state.governor.config.hard_ceiling_mb),
-                cam_label=cam_lbl,
+                labels=labels,
             )
-            _append_prom_metric(
-                lines,
+            mb.add_gauge(
                 "ov_vram_resident_hot_mb",
-                "gauge",
                 int(state.governor.resident_mb_for("hot")),
-                cam_label=cam_lbl,
+                labels=labels,
             )
-            _append_prom_metric(
-                lines,
+            mb.add_gauge(
                 "ov_vram_resident_mask_mb",
-                "gauge",
                 int(state.governor.resident_mb_for("mask")),
-                cam_label=cam_lbl,
+                labels=labels,
             )
-            _append_prom_metric(
-                lines,
+            mb.add_gauge(
                 "ov_vram_resident_vlm_mb",
-                "gauge",
                 int(state.governor.resident_mb_for("vlm")),
-                cam_label=cam_lbl,
+                labels=labels,
             )
 
         return PlainTextResponse(
-            content="\n".join(lines) + "\n",
+            content=mb.render(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
@@ -545,6 +437,17 @@ def create_app(state: ServiceState) -> FastAPI:
     @app.get("/api/v1/live/snapshot", response_model=LiveSnapshotResponse)
     def live_snapshot(include_frame: bool = Query(default=True)) -> LiveSnapshotResponse:
         seq, snap = state.live_hub.snapshot(include_frame=include_frame)
+        if (
+            include_frame
+            and snap is not None
+            and "jpeg_b64" not in snap
+            and state.stream_manager is not None
+        ):
+            latest_frames = state.stream_manager.latest_clip_frames(max_frames=1)
+            if latest_frames:
+                ok, buf = cv2.imencode(".jpg", latest_frames[-1])
+                if ok:
+                    snap["jpeg_b64"] = base64.b64encode(buf.tobytes()).decode("ascii")
         return LiveSnapshotResponse(seq=seq, payload=snap)
 
     @app.get("/api/v1/live/mjpeg")
@@ -556,38 +459,43 @@ def create_app(state: ServiceState) -> FastAPI:
         async def _frame_stream() -> AsyncIterator[bytes]:
             last_seq = 0
             emitted = 0
-            consecutive_idle = 0
+            idle_since = time.monotonic()
             slice_timeout = min(float(timeout_sec), 0.5)
-            max_idle_slices = max(1, math.ceil(float(timeout_sec) / slice_timeout))
 
-            while not state._shutdown_event.is_set():
-                if await request.is_disconnected():
-                    break
-                new_seq, jpeg_bytes = await run_in_threadpool(
-                    state.live_hub.wait_for_jpeg,
-                    last_seq,
-                    slice_timeout,
-                )
-                if new_seq > last_seq:
-                    # Advance sequence even when jpeg_bytes is None so MJPEG never busy-spins.
-                    last_seq = new_seq
-                    if jpeg_bytes is not None:
-                        consecutive_idle = 0
-                        emitted += 1
-                        yield (
-                            b"--frame\r\n"
-                            b"Content-Type: image/jpeg\r\n"
-                            + f"Content-Length: {len(jpeg_bytes)}\r\n\r\n".encode("ascii")
-                            + jpeg_bytes
-                            + b"\r\n"
-                        )
-                        if max_frames is not None and emitted >= max_frames:
-                            break
-                        continue
+            with state.live_hub.subscribe():
+                while not state._shutdown_event.is_set():
+                    if await request.is_disconnected():
+                        break
+                    new_seq, jpeg_bytes = await run_in_threadpool(
+                        state.live_hub.wait_for_jpeg,
+                        last_seq,
+                        slice_timeout,
+                    )
+                    if new_seq > last_seq:
+                        # Advance sequence even when jpeg_bytes is None so MJPEG never busy-spins.
+                        last_seq = new_seq
+                        if jpeg_bytes is not None:
+                            idle_since = time.monotonic()
+                            emitted += 1
+                            yield (
+                                b"--frame\r\n"
+                                b"Content-Type: image/jpeg\r\n"
+                                + f"Content-Length: {len(jpeg_bytes)}\r\n\r\n".encode("ascii")
+                                + jpeg_bytes
+                                + b"\r\n"
+                            )
+                            if max_frames is not None and emitted >= max_frames:
+                                break
+                            continue
+                        if max_frames is None or (time.monotonic() - idle_since) < float(
+                            timeout_sec
+                        ):
+                            continue
 
-                consecutive_idle += 1
-                if max_frames is not None and consecutive_idle >= max_idle_slices:
-                    break
+                    if max_frames is not None and (time.monotonic() - idle_since) >= float(
+                        timeout_sec
+                    ):
+                        break
 
         return StreamingResponse(
             _frame_stream(),

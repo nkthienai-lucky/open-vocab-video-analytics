@@ -153,31 +153,31 @@ def test_onnx_multi_tensor_runner_real_execution_and_sha_tamper(tmp_path: Path) 
 
     x = np.array([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=np.float32)
     y = np.array([[0.5, 1.0, 1.5, 2.0], [1.0, 1.0, 1.0, 1.0]], dtype=np.float32)
-    out = runner.infer_multi({"x": x, "y": y})
+    out = runner.infer({"x": x, "y": y})
     assert np.allclose(out["out_sum"], x + y)
     assert np.allclose(out["out_diff"], x - y)
 
     # Missing/extra inputs & NaN fail cleanly with CV_MODEL_002.
     with pytest.raises(AppError) as exc_miss:
-        runner.infer_multi({"x": x})
+        runner.infer({"x": x})
     assert exc_miss.value.code_str == "CV_MODEL_002"
 
     bad_x = x.copy()
     bad_x[0, 0] = float("inf")
     with pytest.raises(AppError) as exc_inf:
-        runner.infer_multi({"x": bad_x, "y": y})
+        runner.infer({"x": bad_x, "y": y})
     assert exc_inf.value.code_str == "CV_MODEL_002"
 
     # Uncastable object dtype fails inside CV_MODEL_002 rather than raw ValueError.
     obj_x = np.array([["bad", "1", "2", "3"]], dtype=object)
     obj_y = np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)
     with pytest.raises(AppError) as exc_cast:
-        runner.infer_multi({"x": obj_x, "y": obj_y})
+        runner.infer({"x": obj_x, "y": obj_y})
     assert exc_cast.value.code_str == "CV_MODEL_002"
 
     runner.close()
     with pytest.raises(AppError) as exc_ort_closed:
-        runner.infer_multi({"x": x, "y": y})
+        runner.infer({"x": x, "y": y})
     assert exc_ort_closed.value.code_str == "CV_MODEL_002"
 
     # Tampered sidecar SHA-256 fails cleanly with CV_MODEL_001.
@@ -290,7 +290,11 @@ def test_trt_multi_tensor_runner_lifecycle_and_validation_with_stubs(tmp_path: P
         def numpy(self) -> np.ndarray:
             return self._arr
 
-    fake_stream = types.SimpleNamespace(cuda_stream=999, synchronize=lambda: None)
+    fake_stream = types.SimpleNamespace(
+        cuda_stream=999,
+        synchronize=lambda: None,
+        wait_stream=lambda _other: None,
+    )
     fake_torch = types.SimpleNamespace(
         float32=np.float32,
         float16=np.float16,
@@ -302,8 +306,9 @@ def test_trt_multi_tensor_runner_lifecycle_and_validation_with_stubs(tmp_path: P
             np.zeros(shape, dtype=np.float32), "c_out"
         ),
         cuda=types.SimpleNamespace(
-            is_available=lambda: False,
+            is_available=lambda: True,
             current_stream=lambda _dev: fake_stream,
+            Stream=lambda device: fake_stream,
         ),
     )
 
@@ -331,11 +336,11 @@ def test_trt_multi_tensor_runner_lifecycle_and_validation_with_stubs(tmp_path: P
     assert runner.output_names == ("c",)
     a = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
     b = np.array([[0.5, 0.5, 0.5], [1.0, 1.0, 1.0]], dtype=np.float32)
-    res = runner.infer_multi({"a": a, "b": b})
+    res = runner.infer({"a": a, "b": b})
     assert np.allclose(res["c"], a * 2.0 + b)
     runner.close()
     with pytest.raises(AppError) as exc_closed:
-        runner.infer_multi({"a": a, "b": b})
+        runner.infer({"a": a, "b": b})
     assert exc_closed.value.code_str == "CV_MODEL_002"
 
 
@@ -521,9 +526,12 @@ def test_trt_bf16_output_and_edge_error_paths_with_stubs(tmp_path: Path) -> None
             np.zeros(shape, dtype=np.float32), key="y_out", store=t_store
         ),
         cuda=types.SimpleNamespace(
-            is_available=lambda: False,
+            is_available=lambda: True,
             current_stream=lambda _d: types.SimpleNamespace(
-                cuda_stream=1, synchronize=lambda: None
+                cuda_stream=1, synchronize=lambda: None, wait_stream=lambda _other: None
+            ),
+            Stream=lambda device: types.SimpleNamespace(
+                cuda_stream=2, synchronize=lambda: None, wait_stream=lambda _other: None
             ),
         ),
     )
@@ -535,23 +543,23 @@ def test_trt_bf16_output_and_edge_error_paths_with_stubs(tmp_path: Path) -> None
         torch_mod=fake_torch,
         trt_logger=object(),
     )
-    out = runner.infer_multi({"x": np.ones((2, 4), dtype=np.float32)})
+    out = runner.infer({"x": np.ones((2, 4), dtype=np.float32)})
     assert np.allclose(out["y"], 2.0)
 
     # Trigger set_input_shape=False, unresolved output=-1, and execute_async_v3=False.
     with pytest.raises(AppError) as e_shape:
-        runner.infer_multi({"x": np.ones((99, 4), dtype=np.float32)})
+        runner.infer({"x": np.ones((99, 4), dtype=np.float32)})
     assert e_shape.value.code_str == "CV_MODEL_002"
 
     fake_ctx.unresolved_out = True
     with pytest.raises(AppError) as e_unres:
-        runner.infer_multi({"x": np.ones((2, 4), dtype=np.float32)})
+        runner.infer({"x": np.ones((2, 4), dtype=np.float32)})
     assert e_unres.value.code_str == "CV_MODEL_002"
     fake_ctx.unresolved_out = False
 
     fake_ctx.fail_exec = True
     with pytest.raises(AppError) as e_exec:
-        runner.infer_multi({"x": np.ones((2, 4), dtype=np.float32)})
+        runner.infer({"x": np.ones((2, 4), dtype=np.float32)})
     assert e_exec.value.code_str == "CV_MODEL_002"
     runner.close()
 

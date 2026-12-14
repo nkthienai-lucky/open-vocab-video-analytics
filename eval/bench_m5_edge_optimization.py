@@ -286,8 +286,8 @@ def main() -> None:
     rng = np.random.default_rng(77)
     x_in = rng.normal(size=(4, 16)).astype(np.float32)
     y_in = rng.normal(size=(4, 16)).astype(np.float32)
-    out_onnx = m_onnx.infer_multi({"x": x_in, "y": y_in})
-    out_trt = m_trt.infer_multi({"x": x_in, "y": y_in})
+    out_onnx = m_onnx.infer({"x": x_in, "y": y_in})
+    out_trt = m_trt.infer({"x": x_in, "y": y_in})
     m_onnx.close()
     m_trt.close()
     multi_rep, multi_sum = evaluate_embedding_parity(
