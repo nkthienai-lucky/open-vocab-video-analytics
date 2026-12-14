@@ -16,7 +16,7 @@ import pytest
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.adapters import BaseVideoVlm, SmolVLM2Adapter
-from ov_analytics.adapters.smolvlm2 import parse_vlm_verification_json
+from ov_analytics.adapters.smolvlm2 import _build_vqa_yesno_prompt, parse_vlm_verification_json
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.pipeline import (
     AsyncVlmWorker,
@@ -677,3 +677,27 @@ def test_distillation_trainer_student_save_load_and_metrics(tmp_path: Path) -> N
     assert all_tn.event_f1 == 1.0 and all_tn.false_alarm_rate == 0.0
     all_fp = compute_event_metrics([False, False], [True, False])
     assert all_fp.event_f1 == 0.0 and all_fp.false_alarm_rate == 0.5
+
+
+def test_vqa_yesno_prompt_handles_interrogatives_and_noun_phrases() -> None:
+    for q in (
+        "Is a person performing sports in this clip?",
+        '"Isn\'t a cow standing on the road?"',
+        "Doesn't the car turn left?",
+        "Should we alert operators?",
+        "Can a person enter the gate?",
+    ):
+        prompt = _build_vqa_yesno_prompt(q)
+        assert "Does this video show" not in prompt, f"Unexpected prefix doubling for {q}: {prompt}"
+
+    for noun_q in (
+        "a brown bear walking outdoors",
+        "can of soda",
+        "can on a table",
+    ):
+        prompt = _build_vqa_yesno_prompt(noun_q)
+        assert f"Does this video show {noun_q}?" in prompt
+
+    with pytest.raises(AppError) as exc_empty:
+        _build_vqa_yesno_prompt("???")
+    assert exc_empty.value.code_str == "CV_VLM_003"

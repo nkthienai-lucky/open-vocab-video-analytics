@@ -198,10 +198,26 @@ def _build_verification_prompt(question: str) -> str:
     )
 
 
+_INTERROGATIVE_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:is|isn't|are|aren't|was|wasn't|were|weren't|"
+    r"does|doesn't|do|don't|did|didn't|"
+    r"has|hasn't|have|haven't|"
+    r"could|couldn't|should|shouldn't|would|wouldn't|will|won't|can't)\b"
+    r"|can\s+(?:you|we|they|it|there|anyone|someone|people|a|an|the|this|that)\b"
+    r")"
+)
+
+
 def _build_vqa_yesno_prompt(question: str) -> str:
-    q = question.strip().rstrip("?.!")
+    cleaned = question.strip().strip("\"'“”‘’").strip()
+    core = cleaned.rstrip("?.! ").strip()
+    if not core:
+        raise ov_error("CV_VLM_003", "VLM verification question must contain non-punctuation text")
+    if _INTERROGATIVE_PREFIX_RE.match(core.lower()) is not None:
+        return f"Look at these video frames carefully. {core}? Answer strictly Yes or No."
     return (
-        f"Look at these video frames carefully. Does this video show {q}? "
+        f"Look at these video frames carefully. Does this video show {core}? "
         "Answer strictly Yes or No."
     )
 
