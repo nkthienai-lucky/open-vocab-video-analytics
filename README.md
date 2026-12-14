@@ -2,7 +2,7 @@
 
 **Project 3 (`AI-Engineer-CV`) — Multimodal Open-Vocabulary Video Analytics, Video Mask Tracking & Small VLM Distillation trên RTX 5060 8GB VRAM**
 
-> **Trạng thái hiện tại:** `M4 Async Small VLM & Distillation Complete` (`27f9d6c`, `DAVIS-2017 val` ablation: Baseline `F1=0.6957` -> `SmolVLM2 4-bit NF4` `F1=0.8571` -> Distilled Student CPU `F1=0.9286`; chuẩn bị sang **M5** — RTX 5060 `ONNX CUDA` / `TRT 10.16 FP16`).  
+> **Trạng thái hiện tại:** `M4 Async Small VLM & Distillation Complete` (`7c9fd38`, `DAVIS-2017 val` ablation: Baseline `F1=0.6957` -> `SmolVLM2 4-bit NF4` `F1=0.8889` -> Distilled Student CPU `F1=0.9286`; chuẩn bị sang **M5** — RTX 5060 `ONNX CUDA` / `TRT 10.16 FP16`).  
 > **Nền tảng tái sử dụng:** Xây dựng trực tiếp trên [**`cv-edge-sdk v0.1.0`**](https://github.com/nkthienai-lucky/cv-edge-sdk) (`ba592bca457641d4506b2970bba999a5e4f8d105`) và tuân thủ [`AI-Engineer-CV-Roadmap/CONVENTIONS.md`](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap/blob/main/CONVENTIONS.md).
 
 ---
@@ -75,7 +75,7 @@ flowchart LR
 | **M1** | **Layer 6+2 first** (`pyproject.toml`, `./ops/verify.sh`, CI + `cv_edge_sdk_rs`, `TID251`, `mypy --strict`, `AGENTS.md`), `OV_ERROR_REGISTRY`, Pydantic schemas, `VramBudgetGovernor`, `SemanticVideoIndex` (`VectorGallery` + `SQLiteWalConnection`), `HotPathPipeline`, `MaskRLE` + `J&F` + `BoundedMemoryBankPolicy` + `hypothesis` & real-fixture tests | **Done** (`157fa9c`) |
 | **M2** | Open-Vocab Grounding (`Grounding-DINO-Tiny` / `OWLv2`) & `SigLIP 2` (`dim=768` + sigmoid calibration) — Benchmark `LVIS v1.0` minival (`100` ảnh phân tầng, ứng viên theo ảnh) & Retrieval trên `VectorGallery` Rust SIMD | **Done** (`7ca2413`) |
 | **M3** | Video Mask Tracking với `SAM 2.1 Hiera-Tiny` + `BoundedMemoryBankPolicy` — Benchmark `DAVIS-2017 val` ($\mathcal{J}\&\mathcal{F}=0.8333$) + `1,800`-frame soak (`432.3 MiB`); `SA-V`, `Ref-YouTube-VOS`, `LVOS v2` chờ archive | **Done** (`b6942a0`, core + `DAVIS-2017` + soak) |
-| **M4** | Async `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) Event Verification + Student Distillation & Ablation (`Baseline F1=0.6957` -> `SmolVLM2 F1=0.8571` -> `Student CPU F1=0.9286`, `0 MiB` extra VRAM) | **Done** (`27f9d6c`) |
+| **M4** | Async `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) Event Verification + Student Distillation & Ablation (`Baseline F1=0.6957` -> `SmolVLM2 F1=0.8889` -> `Student CPU F1=0.9286`, `0 MiB` extra VRAM) | **Done** (`7c9fd38`) |
 | **M5** | RTX 5060 `sm_120` Optimization (`ONNX CUDA` / `TRT 10.16 FP16`, `CV_MODEL_004` Precision Gate, Soak Test `VramBudgetGovernor` 3-Tier) | **Pending** |
 | **M6** | FastAPI Query/Ingest Service + `LiveFrameHub` + `MediaMTX` RTSP/WebRTC Integration + Final E2E Audit | **Pending** |
 
