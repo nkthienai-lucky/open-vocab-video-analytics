@@ -24,6 +24,7 @@ class EmbedIndexJob:
     """Single bounded crop batch queued for asynchronous encoding & indexing."""
 
     epoch: int
+    pipeline_epoch: int
     frame_idx: int
     ts_ms: int
     frame_wh: tuple[int, int]
@@ -77,12 +78,14 @@ class AsyncEmbedIndexWorker:
     def _start_locked(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             if not self._stop_event.is_set() and self._running:
+                self._closed_explicitly = False
                 return
             raise ov_error(
                 "CV_GROUND_002",
                 "Cannot restart AsyncEmbedIndexWorker while previous worker thread is still "
                 "stopping",
             )
+        self._closed_explicitly = False
         self._stop_event = threading.Event()
         self._running = True
         evt = self._stop_event
@@ -98,7 +101,6 @@ class AsyncEmbedIndexWorker:
     def start(self) -> None:
         """Start the background embed/index thread idempotently."""
         with self._cond:
-            self._closed_explicitly = False
             self._start_locked()
 
     def stop(self, timeout_sec: float = 5.0) -> None:
@@ -170,21 +172,20 @@ class AsyncEmbedIndexWorker:
                             self._completed += 1
                             self._indexed_total += max(0, indexed_n)
                             self._total_embed_ms += elapsed_ms
-                            self._last_error = None
                             self._busy = False
                             self._cond.notify_all()
                     else:
-                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
                         with self._cond:
-                            self._total_embed_ms += elapsed_ms
                             self._busy = False
                             self._cond.notify_all()
                 except Exception as exc:
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     with self._cond:
                         self._failed += 1
-                        self._total_embed_ms += elapsed_ms
-                        if not stop_evt.is_set() and job.epoch == self._epoch:
+                        if (
+                            not stop_evt.is_set()
+                            and job.epoch == self._epoch
+                            and self._last_error is None
+                        ):
                             self._last_error = exc
                         self._busy = False
                         self._cond.notify_all()
@@ -207,6 +208,7 @@ class AsyncEmbedIndexWorker:
         unencoded_active: Sequence[TrackOutput],
         live_offset_ids: Sequence[int],
         class_labels: Sequence[str] = (),
+        pipeline_epoch: int = 0,
     ) -> bool:
         """Copy small crops and enqueue job (drop-oldest when queue full)."""
         if len(selected_tracks) != len(selected_crops):
@@ -228,6 +230,7 @@ class AsyncEmbedIndexWorker:
                 self._start_locked()
             job = EmbedIndexJob(
                 epoch=self._epoch,
+                pipeline_epoch=int(pipeline_epoch),
                 frame_idx=int(frame_idx),
                 ts_ms=int(ts_ms),
                 frame_wh=(int(frame_wh[0]), int(frame_wh[1])),
@@ -268,10 +271,17 @@ class AsyncEmbedIndexWorker:
 
     def drain(self, timeout_sec: float = 2.0) -> bool:
         """Wait until queued and in-flight jobs finish (best-effort helper)."""
+        if (
+            isinstance(timeout_sec, bool)
+            or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(float(timeout_sec))
+            or float(timeout_sec) <= 0.0
+        ):
+            raise ValueError(f"timeout_sec must be finite > 0.0, got {timeout_sec!r}")
         deadline = time.monotonic() + float(timeout_sec)
         with self._cond:
             while (self._queue or self._busy) and time.monotonic() < deadline:
-                remaining = max(0.01, deadline - time.monotonic())
+                remaining = max(1e-4, deadline - time.monotonic())
                 self._cond.wait(timeout=min(0.05, remaining))
             return not self._queue and not self._busy
 

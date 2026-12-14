@@ -186,6 +186,7 @@ class HotPathPipeline:
         self._cmc_warp_history: deque[tuple[int, np.ndarray | None]] = deque(maxlen=64)
         self._async_grounder: AsyncKeyframeGrounder | None = None
         self._async_embedder: AsyncEmbedIndexWorker | None = None
+        self._embed_epoch = 0
         self._closed = False
         self._tracker = UnifiedTracker(
             config.tracker,
@@ -197,7 +198,9 @@ class HotPathPipeline:
     def close(self) -> None:
         """Stop background async grounder & embed workers (if enabled) idempotently."""
         with self._lock:
-            self._closed = True
+            with self._reid_lock:
+                self._closed = True
+                self._embed_epoch += 1
             ag = self._async_grounder
             ae = self._async_embedder
             self._async_grounder = None
@@ -205,6 +208,12 @@ class HotPathPipeline:
         if ag is not None:
             ag.stop()
         if ae is not None:
+            unpopped = ae.pop_last_error()
+            if unpopped is not None:
+                self._logger.warning(
+                    f"AsyncEmbedIndexWorker had pending error during close(): {unpopped}",
+                    cam_id=self.config.cam_id,
+                )
             ae.stop()
 
     def async_embed_stats(self) -> dict[str, Any]:
@@ -225,12 +234,15 @@ class HotPathPipeline:
             self._motion_gate.reset()
             if self._cmc is not None:
                 self._cmc.reset()
-            if self._reid is not None:
-                self._reid.reset()
             if self._async_grounder is not None:
                 self._async_grounder.reset_pending()
             if self._async_embedder is not None:
                 self._async_embedder.reset_pending()
+            with self._reid_lock:
+                self._embed_epoch += 1
+                if self._reid is not None:
+                    self._reid.reset()
+                self._last_indexed_frame.clear()
             self._cmc_warp_history.clear()
             self._last_async_prompts = None
             self._async_epoch_min_frame = -1
@@ -238,7 +250,6 @@ class HotPathPipeline:
             self._frames_since_ground = self.config.keyframe_interval
             self._ground_step = 0
             self._live_raw_ids.clear()
-            self._last_indexed_frame.clear()
             self._tracker.reset()
             self._labels = DynamicLabelRegistry()
             self._track_id_offset = self._max_emitted_track_id
@@ -290,14 +301,21 @@ class HotPathPipeline:
             return None
         h, w = frame_bgr.shape[:2]
         max_w = self.config.cmc_max_width
-        if max_w <= 0 or max(w, h) <= max_w:
+        if max_w <= 0:
             return self._cmc.estimate(
                 frame_bgr,
                 mask_boxes=self._last_foreground_boxes,
                 frame_id=frame_idx,
                 ts_ms=ts_ms,
             )
-        scale = float(max_w) / float(max(w, h))
+        scale = min(float(self.config.cmc.downscale), float(max_w) / float(max(w, h)))
+        if scale >= 1.0 - 1e-6:
+            return self._cmc.estimate(
+                frame_bgr,
+                mask_boxes=self._last_foreground_boxes,
+                frame_id=frame_idx,
+                ts_ms=ts_ms,
+            )
         sw = max(16, int(round(w * scale)))
         sh = max(16, int(round(h * scale)))
         sx = float(sw) / float(w)
@@ -321,11 +339,11 @@ class HotPathPipeline:
         return full
 
     def _on_async_embed_complete(self, job: EmbedIndexJob, embeddings: np.ndarray) -> int:
-        selected_tracks = list(job.selected_tracks)
-        if not selected_tracks:
-            return 0
-        if self._reid is not None:
-            with self._reid_lock:
+        with self._reid_lock:
+            if self._closed or job.pipeline_epoch != self._embed_epoch:
+                return 0
+            selected_tracks = list(job.selected_tracks)
+            if self._reid is not None:
                 selected_tracks = self._reid.resolve_and_update(
                     selected_tracks,
                     embeddings,
@@ -334,6 +352,10 @@ class HotPathPipeline:
                     live_raw_ids=job.live_offset_ids,
                     unencoded_active_tracks=job.unencoded_active,
                 )
+            if not selected_tracks:
+                return 0
+            for trk in selected_tracks:
+                self._last_indexed_frame[int(trk.track_id)] = job.frame_idx
         batch_items = [
             ObservationBatchItem(
                 track_id=trk.track_id,
@@ -689,27 +711,20 @@ class HotPathPipeline:
                     if (rid + self._track_id_offset) in active_now_raw_ids
                     and (rid + self._track_id_offset) not in encoded_or_unencoded_ids
                 ]
-                if selected_crops:
-                    if self.config.async_embedding:
-                        if self._async_embedder is None:
-                            self._async_embedder = AsyncEmbedIndexWorker(
-                                self._encoder,
-                                self._on_async_embed_complete,
-                                governor=self._governor,
-                            )
-                            self._async_embedder.start()
-                        class_labels = tuple(
-                            self._labels.label_for(trk.class_id) for trk in selected_tracks
+                if self.config.async_embedding and (selected_crops or self._reid is not None):
+                    if self._async_embedder is None:
+                        self._async_embedder = AsyncEmbedIndexWorker(
+                            self._encoder,
+                            self._on_async_embed_complete,
+                            governor=self._governor,
                         )
-                        for trk in selected_tracks:
-                            with self._reid_lock:
-                                cid = (
-                                    self._reid.canonical_id_for(trk.track_id)
-                                    if self._reid is not None
-                                    else trk.track_id
-                                )
-                            self._last_indexed_frame[int(cid)] = frame.frame_idx
-                        self._async_embedder.submit(
+                        self._async_embedder.start()
+                    class_labels = tuple(
+                        self._labels.label_for(trk.class_id) for trk in selected_tracks
+                    )
+                    with self._reid_lock:
+                        pipeline_epoch = self._embed_epoch
+                        accepted = self._async_embedder.submit(
                             frame_idx=frame.frame_idx,
                             ts_ms=frame.ts_ms,
                             frame_wh=(w, h),
@@ -718,46 +733,66 @@ class HotPathPipeline:
                             unencoded_active=unencoded_active,
                             live_offset_ids=live_offset_ids,
                             class_labels=class_labels,
+                            pipeline_epoch=pipeline_epoch,
                         )
-                        if self._reid is not None:
-                            with self._reid_lock:
-                                tracks = self._reid.remap_tracks(tracks)
-                    else:
-                        with self._tier_ctx(self._encoder):
-                            embeddings = self._encoder.encode_crops(selected_crops)
-                        if self._reid is not None:
-                            with self._reid_lock:
-                                selected_tracks = self._reid.resolve_and_update(
-                                    selected_tracks,
-                                    embeddings,
-                                    frame_idx=frame.frame_idx,
-                                    frame_wh=(w, h),
-                                    live_raw_ids=live_offset_ids,
-                                    unencoded_active_tracks=unencoded_active,
+                        if accepted:
+                            for trk in selected_tracks:
+                                cid = (
+                                    self._reid.canonical_id_for(trk.track_id)
+                                    if self._reid is not None
+                                    else trk.track_id
                                 )
-                                tracks = self._reid.remap_tracks(tracks)
-                        batch_items = [
-                            ObservationBatchItem(
-                                track_id=trk.track_id,
-                                cam_id=self.config.cam_id,
-                                class_label=self._labels.label_for(trk.class_id),
+                                self._last_indexed_frame[int(cid)] = frame.frame_idx
+                        if self._reid is not None:
+                            tracks = self._reid.remap_tracks(tracks)
+                    if len(self._last_indexed_frame) > 4096:
+                        with self._reid_lock:
+                            prune_before = frame.frame_idx - max(cooldown * 4, 500)
+                            for k in [
+                                cid
+                                for cid, lf in self._last_indexed_frame.items()
+                                if lf < prune_before
+                            ]:
+                                self._last_indexed_frame.pop(k, None)
+                elif selected_crops:
+                    with self._tier_ctx(self._encoder):
+                        embeddings = self._encoder.encode_crops(selected_crops)
+                    if self._reid is not None:
+                        with self._reid_lock:
+                            selected_tracks = self._reid.resolve_and_update(
+                                selected_tracks,
+                                embeddings,
                                 frame_idx=frame.frame_idx,
-                                ts_ms=frame.ts_ms,
-                                bbox_xyxy=trk.xyxy,
-                                conf=trk.conf,
-                                embedding=emb,
+                                frame_wh=(w, h),
+                                live_raw_ids=live_offset_ids,
+                                unencoded_active_tracks=unencoded_active,
                             )
-                            for trk, emb in zip(selected_tracks, embeddings, strict=True)
-                        ]
-                        indexed_count = len(self._index.upsert_observations_batch(batch_items))
+                            tracks = self._reid.remap_tracks(tracks)
+                    batch_items = [
+                        ObservationBatchItem(
+                            track_id=trk.track_id,
+                            cam_id=self.config.cam_id,
+                            class_label=self._labels.label_for(trk.class_id),
+                            frame_idx=frame.frame_idx,
+                            ts_ms=frame.ts_ms,
+                            bbox_xyxy=trk.xyxy,
+                            conf=trk.conf,
+                            embedding=emb,
+                        )
+                        for trk, emb in zip(selected_tracks, embeddings, strict=True)
+                    ]
+                    indexed_count = len(self._index.upsert_observations_batch(batch_items))
+                    with self._reid_lock:
                         for trk in selected_tracks:
                             self._last_indexed_frame[int(trk.track_id)] = frame.frame_idx
-                    if len(self._last_indexed_frame) > 4096:
-                        prune_before = frame.frame_idx - max(cooldown * 4, 500)
-                        for k in [
-                            cid for cid, lf in self._last_indexed_frame.items() if lf < prune_before
-                        ]:
-                            self._last_indexed_frame.pop(k, None)
+                        if len(self._last_indexed_frame) > 4096:
+                            prune_before = frame.frame_idx - max(cooldown * 4, 500)
+                            for k in [
+                                cid
+                                for cid, lf in self._last_indexed_frame.items()
+                                if lf < prune_before
+                            ]:
+                                self._last_indexed_frame.pop(k, None)
                 elif self._reid is not None:
                     with self._reid_lock:
                         self._reid.resolve_and_update(
@@ -770,10 +805,6 @@ class HotPathPipeline:
                         )
                         tracks = self._reid.remap_tracks(tracks)
             elif self._reid is not None:
-                if self._async_embedder is not None:
-                    embed_err = self._async_embedder.pop_last_error()
-                    if embed_err is not None:
-                        raise embed_err
                 with self._reid_lock:
                     tracks = self._reid.remap_tracks(tracks)
 
@@ -878,6 +909,7 @@ class HotPathPipeline:
         motion_skips = 0
         tracks_emitted = 0
         embeddings_indexed = 0
+        async_start_indexed = int(self.async_embed_stats().get("indexed_total", 0))
 
         for frame in source:
             if max_frames is not None and frames_read >= max_frames:
@@ -890,6 +922,16 @@ class HotPathPipeline:
                 motion_skips += 1
             tracks_emitted += len(res.tracks)
             embeddings_indexed += res.indexed_count
+
+        with self._lock:
+            ae = self._async_embedder
+        if ae is not None:
+            ae.drain(timeout_sec=5.0)
+            embed_err = ae.pop_last_error()
+            if embed_err is not None:
+                raise embed_err
+            async_end_indexed = int(ae.stats().get("indexed_total", 0))
+            embeddings_indexed += max(0, async_end_indexed - async_start_indexed)
 
         return HotPathSummary(
             frames_read=frames_read,

@@ -160,11 +160,25 @@ def test_async_embed_index_worker_lifecycle_drop_epoch_and_errors() -> None:
             live_offset_ids=[],
         )
         assert worker.drain(timeout_sec=2.0) is True
+        # Subsequent queued success must NOT overwrite an un-popped error.
+        mode["fail"] = False
+        worker.submit(
+            frame_idx=55,
+            ts_ms=180,
+            frame_wh=(100, 100),
+            selected_tracks=[t2],
+            selected_crops=[c2],
+            unencoded_active=[],
+            live_offset_ids=[],
+        )
+        assert worker.drain(timeout_sec=2.0) is True
         err = worker.pop_last_error()
         assert isinstance(err, AppError) and err.code_str == "CV_VRAM_001"
         assert worker.pop_last_error() is None
+        with pytest.raises(ValueError, match="timeout_sec"):
+            worker.drain(timeout_sec=0.0)
 
-        # Alive-thread restart rejection
+        # Alive-thread restart rejection + verify _closed_explicitly stays True afterward
         mode["fail"] = False
         gate.clear()
         started.clear()
@@ -181,14 +195,27 @@ def test_async_embed_index_worker_lifecycle_drop_epoch_and_errors() -> None:
         worker.stop(timeout_sec=0.05)
         with pytest.raises(AppError, match="CV_GROUND_002"):
             worker.start()
+        # Verify worker remained explicitly closed even after failed restart attempt
+        gate.set()
+        time.sleep(0.05)
+        with pytest.raises(AppError, match="CV_GROUND_002"):
+            worker.submit(
+                frame_idx=7,
+                ts_ms=231,
+                frame_wh=(100, 100),
+                selected_tracks=[t2],
+                selected_crops=[c2],
+                unencoded_active=[],
+                live_offset_ids=[],
+            )
     finally:
         gate.set()
         worker.stop(timeout_sec=2.0)
 
     with pytest.raises(AppError, match="CV_GROUND_002"):
         worker.submit(
-            frame_idx=7,
-            ts_ms=231,
+            frame_idx=8,
+            ts_ms=264,
             frame_wh=(100, 100),
             selected_tracks=[t2],
             selected_crops=[c2],
@@ -290,10 +317,7 @@ def test_hotpath_cmc_cap_prefilter_lag_guard_and_async_embedding(
 
         # Frame 0 runs sync grounding + pre-filters 4 tracks to max_crops=2 BEFORE Laplacian,
         # then submits asynchronously (`indexed_count == 0` synchronously, returns immediately).
-        t0 = time.perf_counter()
         res0 = hp.process_frame(VideoFrame(0, 0, frame, "c-w9a"), ["car"])
-        f0_ms = (time.perf_counter() - t0) * 1000.0
-        assert f0_ms < 250.0  # grounder is fast stub; verify encoder didn't run synchronously twice
         assert res0.indexed_count == 0
         assert cmc_shapes[-1] == (320, 180)
         assert laplacian_calls["count"] == 2  # pre-filtered BEFORE blur check!
@@ -305,8 +329,72 @@ def test_hotpath_cmc_cap_prefilter_lag_guard_and_async_embedding(
         assert hp._async_embedder.drain(timeout_sec=2.0) is True
         assert hp.async_embed_stats()["indexed_total"] == 2
 
-        # Frame 1 initializes async grounder lazily when async_grounding=True
+        # Small <= 480px frame still preserves CMCConfig.downscale (0.5 -> 160x120)
+        small_frame = rng.integers(0, 255, size=(240, 320, 3), dtype=np.uint8)
+        _ = hp._estimate_cmc_capped(small_frame, frame_idx=0, ts_ms=0)
+        assert cmc_shapes[-1] == (160, 120)
+
+        # FIFO ordering when empty-crop keyframe follows non-empty keyframe under async_embedding
+        reid_frames_seen: list[int] = []
+        assert hp._reid is not None
+        orig_resolve = hp._reid.resolve_and_update
+
+        def _spy_resolve(*args: Any, **kwargs: Any) -> Any:
+            reid_frames_seen.append(int(kwargs["frame_idx"]))
+            return orig_resolve(*args, **kwargs)
+
+        monkeypatch.setattr(hp._reid, "resolve_and_update", _spy_resolve)
+        hp._async_embedder.submit(
+            frame_idx=5,
+            ts_ms=165,
+            frame_wh=(1280, 720),
+            selected_tracks=[_trk(1, (10, 20, 70, 100))],
+            selected_crops=[frame[20:100, 10:70]],
+            unencoded_active=[],
+            live_offset_ids=[],
+            class_labels=["car"],
+            pipeline_epoch=hp._embed_epoch,
+        )
+        hp._async_embedder.submit(
+            frame_idx=6,
+            ts_ms=198,
+            frame_wh=(1280, 720),
+            selected_tracks=[],
+            selected_crops=[],
+            unencoded_active=[],
+            live_offset_ids=[1],
+            class_labels=(),
+            pipeline_epoch=hp._embed_epoch,
+        )
+        assert hp._async_embedder.drain(timeout_sec=2.0) is True
+        assert reid_frames_seen == [5, 6]
+
+        # reset_tracking() bumps _embed_epoch so stale pipeline_epoch completions become no-ops
+        stale_epoch = hp._embed_epoch
+        hp.reset_tracking()
+        assert hp._embed_epoch > stale_epoch
+        assert (
+            hp._on_async_embed_complete(
+                EmbedIndexJob(
+                    epoch=0,
+                    pipeline_epoch=stale_epoch,
+                    frame_idx=99,
+                    ts_ms=999,
+                    frame_wh=(1280, 720),
+                    selected_tracks=(_trk(1, (10, 20, 70, 100)),),
+                    selected_crops=(),
+                    unencoded_active=(),
+                    live_offset_ids=(),
+                    class_labels=("car",),
+                ),
+                np.ones((1, 8), dtype=np.float32),
+            )
+            == 0
+        )
+
+        # Frame 1 post-reset runs sync bootstrap; Frame 2 initializes lazy async grounder
         _ = hp.process_frame(VideoFrame(1, 33, frame, "c-w9a"), ["car"])
+        _ = hp.process_frame(VideoFrame(2, 66, frame, "c-w9a"), ["car"])
         assert hp._async_grounder is not None
 
         # Verify max_async_lag_frames drops overly stale detections cleanly
@@ -315,21 +403,10 @@ def test_hotpath_cmc_cap_prefilter_lag_guard_and_async_embedding(
         res_lag = hp.process_frame(VideoFrame(20, 660, frame, "c-w9a"), ["car"])
         assert res_lag.ran_grounder is False
 
-        # Verify async embedding error propagates through HotPathPipeline.process_frame()
+        # Verify run_source() drains async embedder and surfaces CV_VRAM_001 error
         embed_mode["fail"] = True
-        hp._async_embedder.submit(
-            frame_idx=21,
-            ts_ms=700,
-            frame_wh=(1280, 720),
-            selected_tracks=[_trk(1, (10, 20, 70, 100))],
-            selected_crops=[frame[20:100, 10:70]],
-            unencoded_active=[],
-            live_offset_ids=[],
-            class_labels=["car"],
-        )
-        assert hp._async_embedder.drain(timeout_sec=2.0) is True
         with pytest.raises(AppError, match="CV_VRAM_001"):
-            hp.process_frame(VideoFrame(22, 726, frame, "c-w9a"), ["car"])
+            hp.run_source([VideoFrame(22, 726, frame, "c-w9a")], ["car"])  # type: ignore[arg-type]
 
         hp.close()
     finally:

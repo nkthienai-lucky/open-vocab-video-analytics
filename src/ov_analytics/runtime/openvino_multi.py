@@ -19,7 +19,7 @@ from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
 PerformanceHint = Literal["LATENCY", "THROUGHPUT"]
 
 _SUPPORTED_SUFFIXES = frozenset({".onnx", ".xml"})
-_OV_CORE_LOCK = threading.Lock()
+_OV_CORE_LOCK = threading.RLock()
 _SHARED_OV_CORE: Any = None
 
 
@@ -275,13 +275,6 @@ class OpenVinoMultiTensorRunner:
 
             try:
                 ov = self._ov_mod
-                if ov is None:
-                    import openvino as _ov_runtime
-
-                    ov = _ov_runtime
-                    core = _get_shared_ov_core(ov)
-                else:
-                    core = ov.Core()
                 ov_config: dict[str, Any] = {"PERFORMANCE_HINT": self._performance_hint}
                 if self._num_streams is not None:
                     ov_config["NUM_STREAMS"] = str(self._num_streams)
@@ -294,7 +287,19 @@ class OpenVinoMultiTensorRunner:
                 if self._inference_precision:
                     ov_config["INFERENCE_PRECISION_HINT"] = self._inference_precision
 
-                compiled = core.compile_model(os.fspath(self._model_path), self._device, ov_config)
+                if ov is None:
+                    import openvino as _ov_runtime
+
+                    with _OV_CORE_LOCK:
+                        core = _get_shared_ov_core(_ov_runtime)
+                        compiled = core.compile_model(
+                            os.fspath(self._model_path), self._device, ov_config
+                        )
+                else:
+                    core = ov.Core()
+                    compiled = core.compile_model(
+                        os.fspath(self._model_path), self._device, ov_config
+                    )
                 ports_in = list(compiled.inputs)
                 ports_out = list(compiled.outputs)
                 if not ports_in or not ports_out:

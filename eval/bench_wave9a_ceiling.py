@@ -76,8 +76,14 @@ def _bench_pipeline_with_async_drain(
         elapsed_sec = time.perf_counter() - t_all0
 
         if pipeline._async_embedder is not None:
-            pipeline._async_embedder.drain(timeout_sec=3.0)
+            drained = pipeline._async_embedder.drain(timeout_sec=3.0)
+            if not drained:
+                raise RuntimeError(
+                    f"AsyncEmbedIndexWorker failed to drain within 3.0s for {cam_id}"
+                )
         embed_stats = pipeline.async_embed_stats()
+        if int(embed_stats.get("failed", 0)) > 0:
+            raise RuntimeError(f"AsyncEmbedIndexWorker recorded failures: {embed_stats}")
     finally:
         pipeline.close()
 
