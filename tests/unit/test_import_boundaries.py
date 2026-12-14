@@ -30,6 +30,7 @@ ML_ALLOWED_FILES = frozenset(
         "src/ov_analytics/adapters/owlv2.py",
         "src/ov_analytics/adapters/sam2_tracker.py",
         "src/ov_analytics/adapters/siglip2.py",
+        "src/ov_analytics/adapters/smolvlm2.py",
     }
 )
 NVML_ALLOWED_FILES = frozenset({"src/ov_analytics/runtime/nvml_probe.py"})

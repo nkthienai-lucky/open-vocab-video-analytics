@@ -13,7 +13,12 @@ from cv_edge_sdk.reid.gallery import VectorGallery
 from cv_edge_sdk.runtime.sqlite_wal import SQLiteWalConnection
 
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
-from ov_analytics.schemas import NaturalLanguageQuery, QueryMatch, TrackMaskRecord
+from ov_analytics.schemas import (
+    NaturalLanguageQuery,
+    QueryMatch,
+    TrackMaskRecord,
+    VlmVerificationOutput,
+)
 
 
 def calibrated_sigmoid_score(
@@ -351,3 +356,74 @@ class SemanticVideoIndex:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+    def vlm_verification_count(self) -> int:
+        with self._lock:
+            row = self._db.fetchone("SELECT COUNT(*) FROM vlm_verifications")
+            return int(row[0]) if row else 0
+
+    def record_vlm_verification(
+        self,
+        *,
+        output: VlmVerificationOutput,
+        created_ts_ms: int,
+    ) -> str:
+        """Persist a VlmVerificationOutput into SQLite WAL vlm_verifications table."""
+        if (
+            isinstance(created_ts_ms, bool)
+            or not isinstance(created_ts_ms, int)
+            or created_ts_ms < 0
+        ):
+            raise ValueError(f"created_ts_ms must be non-negative int, got {created_ts_ms!r}")
+        attrs_json = json.dumps(list(output.detected_attributes))
+        with self._lock, self._db.transaction():
+            self._db.execute(
+                """
+                INSERT OR REPLACE INTO vlm_verifications (
+                    event_id, verified, confidence, reasoning, attrs_json, created_ts_ms
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    output.event_id,
+                    1 if output.verified else 0,
+                    float(output.confidence),
+                    output.reasoning,
+                    attrs_json,
+                    int(created_ts_ms),
+                ),
+            )
+        return output.event_id
+
+    def get_vlm_verification(self, event_id: str) -> VlmVerificationOutput | None:
+        """Fetch a persisted VlmVerificationOutput by event_id, returning None if absent."""
+        if not isinstance(event_id, str):
+            raise TypeError(f"event_id must be str, got {type(event_id).__name__}")
+        clean_id = event_id.strip()
+        if not clean_id:
+            raise ValueError("event_id must not be blank")
+        with self._lock:
+            row = self._db.fetchone(
+                """
+                SELECT event_id, verified, confidence, reasoning, attrs_json
+                FROM vlm_verifications
+                WHERE event_id = ?
+                """,
+                (clean_id,),
+            )
+        if row is None:
+            return None
+        raw_verified = row[1]
+        if raw_verified not in (0, 1):
+            raise ov_error(
+                "CV_VLM_003",
+                f"Corrupted SQLite verified value {raw_verified!r} for event_id={clean_id}",
+            )
+        attrs_loaded = json.loads(str(row[4]))
+        attrs = tuple(str(item) for item in attrs_loaded) if isinstance(attrs_loaded, list) else ()
+        return VlmVerificationOutput(
+            event_id=str(row[0]),
+            verified=bool(raw_verified),
+            confidence=float(row[2]),
+            reasoning=str(row[3]),
+            detected_attributes=attrs,
+        )

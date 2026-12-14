@@ -14,6 +14,7 @@ from ov_analytics.adapters.protocols import (
 )
 from ov_analytics.adapters.sam2_tracker import Sam2VideoTrackerAdapter
 from ov_analytics.adapters.siglip2 import Siglip2Encoder
+from ov_analytics.adapters.smolvlm2 import SmolVLM2Adapter
 
 __all__ = [
     "BaseEmbeddingEncoder",
@@ -24,6 +25,7 @@ __all__ = [
     "Owlv2Adapter",
     "Sam2VideoTrackerAdapter",
     "Siglip2Encoder",
+    "SmolVLM2Adapter",
     "SyntheticEmbeddingEncoder",
     "SyntheticGrounder",
 ]
