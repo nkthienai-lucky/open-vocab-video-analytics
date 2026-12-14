@@ -365,6 +365,10 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
         self._latest_frame: np.ndarray | None = None
         self._latest_boxes: list[tuple[int, str, tuple[float, float, float, float], float]] = []
 
+    @property
+    def live_hub(self) -> LiveFrameHub:
+        return self._demo_live_hub
+
     def reset_for_scene(self) -> None:
         with self._demo_lock:
             self._latest_boxes = []
