@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -14,6 +14,7 @@ from cv_edge_sdk.inference.runner import build_sidecar_meta, sha256_file, write_
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
+from ov_analytics.runtime.precision_gate import l2_normalize_rows
 from ov_analytics.runtime.vram_governor import VramBudgetGovernor
 
 DEFAULT_SIGLIP2_MODEL = "google/siglip2-base-patch16-224"
@@ -22,13 +23,6 @@ DEFAULT_SIGLIP2_MODEL = "google/siglip2-base-patch16-224"
 def _is_cuda_oom(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return "out of memory" in msg or "cudaerrormemoryallocation" in msg
-
-
-def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
-    arr = np.asarray(mat, dtype=np.float64)
-    norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    norms = np.maximum(norms, 1e-12)
-    return np.asarray(arr / norms, dtype=np.float32)
 
 
 class Siglip2Encoder:
@@ -144,18 +138,11 @@ class Siglip2Encoder:
         except Exception:
             pass
 
-    def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
-        """Encode BGR image crops into L2-normalized float32 embeddings (N, 768)."""
-        if not crops_bgr:
-            return np.zeros((0, self._dim), dtype=np.float32)
-
-        for idx, crop in enumerate(crops_bgr):
-            if crop.ndim != 3 or crop.shape[0] <= 0 or crop.shape[1] <= 0:
-                raise ov_error(
-                    "CV_GROUND_003",
-                    f"Crop[{idx}] must be non-empty 3-channel BGR, got {crop.shape}",
-                )
-
+    def _run_vision_pixel_batches(
+        self,
+        total_items: int,
+        make_pixel_values: Callable[[int, int], Any],
+    ) -> np.ndarray:
         lease_ctx = (
             self._governor.acquire_tier("hot", self.estimated_vram_mb)
             if self._governor is not None
@@ -166,7 +153,6 @@ class Siglip2Encoder:
             with lease_ctx:
                 self.load()
                 import torch
-                from PIL import Image
 
                 use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
                 if use_cuda_bf16:
@@ -178,14 +164,9 @@ class Siglip2Encoder:
                         if use_cuda_bf16
                         else nullcontext()
                     )
-                    for start in range(0, len(crops_bgr), self.batch_size):
-                        batch_bgr = crops_bgr[start : start + self.batch_size]
-                        pil_images = [
-                            Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
-                            for crop in batch_bgr
-                        ]
-                        inputs = self._processor(images=pil_images, return_tensors="pt")
-                        pixel_values = inputs["pixel_values"].to(self.device)
+                    for start in range(0, total_items, self.batch_size):
+                        end = min(total_items, start + self.batch_size)
+                        pixel_values = make_pixel_values(start, end)
                         with amp_ctx:
                             feats = self._model.get_image_features(pixel_values=pixel_values)
                         if not isinstance(feats, torch.Tensor):
@@ -206,7 +187,47 @@ class Siglip2Encoder:
                 raise ov_error("CV_VRAM_002", f"CUDA OOM in SigLIP 2 image encode: {exc}") from exc
             raise ov_error("CV_REID_001", f"SigLIP 2 image encode failed: {exc}") from exc
 
-        return _l2_normalize_rows(np.concatenate(chunks, axis=0))
+        return l2_normalize_rows(np.concatenate(chunks, axis=0))
+
+    def encode_preprocessed_nchw(self, pixel_values: np.ndarray) -> np.ndarray:
+        """Encode pre-resized NCHW float32 tensor (N, 3, H, W) into L2-normalized embeddings."""
+        arr = np.asarray(pixel_values, dtype=np.float32)
+        if arr.ndim != 4 or arr.shape[1] != 3:
+            raise ov_error("CV_MODEL_002", f"Expected NCHW (N, 3, H, W), got {arr.shape}")
+        if arr.shape[0] == 0:
+            return np.zeros((0, self._dim), dtype=np.float32)
+
+        def _batch_tensor(start: int, end: int) -> Any:
+            import torch
+
+            batch = np.ascontiguousarray(arr[start:end], dtype=np.float32)
+            return torch.from_numpy(batch).to(self.device)
+
+        return self._run_vision_pixel_batches(int(arr.shape[0]), _batch_tensor)
+
+    def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
+        """Encode BGR image crops into L2-normalized float32 embeddings (N, 768)."""
+        if not crops_bgr:
+            return np.zeros((0, self._dim), dtype=np.float32)
+
+        for idx, crop in enumerate(crops_bgr):
+            if crop.ndim != 3 or crop.shape[0] <= 0 or crop.shape[1] <= 0:
+                raise ov_error(
+                    "CV_GROUND_003",
+                    f"Crop[{idx}] must be non-empty 3-channel BGR, got {crop.shape}",
+                )
+
+        def _batch_pil(start: int, end: int) -> Any:
+            from PIL import Image
+
+            pil_images = [
+                Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+                for crop in crops_bgr[start:end]
+            ]
+            inputs = self._processor(images=pil_images, return_tensors="pt")
+            return inputs["pixel_values"].to(self.device)
+
+        return self._run_vision_pixel_batches(len(crops_bgr), _batch_pil)
 
     def encode_text(self, texts: Sequence[str]) -> np.ndarray:
         """Encode natural-language strings into L2-normalized float32 embeddings (M, 768)."""
@@ -271,7 +292,7 @@ class Siglip2Encoder:
                 raise ov_error("CV_VRAM_002", f"CUDA OOM in SigLIP 2 text encode: {exc}") from exc
             raise ov_error("CV_REID_001", f"SigLIP 2 text encode failed: {exc}") from exc
 
-        return _l2_normalize_rows(np.concatenate(chunks, axis=0))
+        return l2_normalize_rows(np.concatenate(chunks, axis=0))
 
 
 def export_siglip2_vision_onnx(

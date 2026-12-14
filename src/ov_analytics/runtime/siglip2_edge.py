@@ -10,16 +10,13 @@ from typing import Literal
 
 import cv2
 import numpy as np
-from cv_edge_sdk.inference.runner import (
-    TensorRunner,
-    create_tensor_runner,
-    read_sidecar_meta,
-    sha256_file,
-)
+from cv_edge_sdk.inference.runner import TensorRunner, create_tensor_runner
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
+from ov_analytics.runtime.multi_tensor_runner import verify_sidecar_sha256
+from ov_analytics.runtime.precision_gate import l2_normalize_rows
 from ov_analytics.runtime.vram_governor import VramBudgetGovernor
 
 EdgeBackendName = Literal["onnx_cpu", "onnx_cuda", "trt_fp16", "trt_int8"]
@@ -51,6 +48,11 @@ def preprocess_siglip2_crops(
                 "CV_GROUND_003",
                 f"Crop[{idx}] must be non-empty 3-channel BGR, got {getattr(crop, 'shape', None)}",
             )
+        if crop.dtype != np.uint8:
+            raise ov_error(
+                "CV_GROUND_003",
+                f"Crop[{idx}] must have uint8 dtype, got {crop.dtype}",
+            )
         src_h, src_w = int(crop.shape[0]), int(crop.shape[1])
         # INTER_AREA matches PIL anti-aliased downsampling; INTER_LINEAR for upsampling.
         interp = cv2.INTER_AREA if (src_h > target_h or src_w > target_w) else cv2.INTER_LINEAR
@@ -63,13 +65,6 @@ def preprocess_siglip2_crops(
         normalized = rgb.astype(np.float32) / 127.5 - 1.0
         batch[idx] = np.transpose(normalized, (2, 0, 1))
     return np.ascontiguousarray(batch, dtype=np.float32)
-
-
-def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
-    arr = np.asarray(mat, dtype=np.float64)
-    norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    norms = np.maximum(norms, 1e-12)
-    return np.asarray(arr / norms, dtype=np.float32)
 
 
 class Siglip2EdgeVisionEncoder:
@@ -140,32 +135,13 @@ class Siglip2EdgeVisionEncoder:
         return self._runner is not None
 
     def _verify_sidecar_if_requested(self) -> None:
-        if not self.model_path.is_file():
-            raise ov_error("CV_MODEL_001", f"Edge model artifact not found: {self.model_path}")
-        if not self.verify_sha256 and not self.strict_meta:
-            return
-        meta = read_sidecar_meta(self.model_path)
-        if self.strict_meta and not meta:
-            raise ov_error("CV_MODEL_001", f"Missing required sidecar meta for {self.model_path}")
-        if self.verify_sha256:
-            sha_key = (
-                "onnx_sha256" if self.backend in ("onnx_cpu", "onnx_cuda") else "engine_sha256"
-            )
-            expected = meta.get(sha_key)
-            if expected is None:
-                if self.strict_meta:
-                    raise ov_error(
-                        "CV_MODEL_001",
-                        f"Missing '{sha_key}' in metadata for {self.model_path}",
-                    )
-            else:
-                actual = sha256_file(self.model_path)
-                if str(expected).lower() != actual.lower():
-                    raise ov_error(
-                        "CV_MODEL_001",
-                        f"SHA-256 mismatch for {self.model_path.name}: "
-                        f"expected={expected}, actual={actual}",
-                    )
+        sha_key = "onnx_sha256" if self.backend in ("onnx_cpu", "onnx_cuda") else "engine_sha256"
+        verify_sidecar_sha256(
+            self.model_path,
+            sha_key=sha_key,
+            verify_sha256=self.verify_sha256,
+            strict_meta=self.strict_meta,
+        )
 
     def load(self) -> None:
         if self._runner is not None:
@@ -184,9 +160,15 @@ class Siglip2EdgeVisionEncoder:
     def unload(self) -> None:
         runner = self._runner
         self._runner = None
-        if runner is not None and hasattr(runner, "close"):
-            with suppress(Exception):
-                runner.close()
+        if runner is not None:
+            if hasattr(runner, "close"):
+                with suppress(Exception):
+                    runner.close()
+            for attr in ("_context", "_engine", "_runtime", "_session"):
+                if hasattr(runner, attr):
+                    with suppress(Exception):
+                        setattr(runner, attr, None)
+            del runner
         gc.collect()
 
     def encode_preprocessed_nchw(self, pixel_values: np.ndarray) -> np.ndarray:
@@ -215,13 +197,15 @@ class Siglip2EdgeVisionEncoder:
                         arr[start : start + self.batch_size], dtype=np.float32
                     )
                     out = np.asarray(self._runner.infer(batch), dtype=np.float32)
-                    if out.ndim != 2 or out.shape[1] != self._dim:
-                        raise ov_error(
-                            "CV_MODEL_002",
-                            f"Edge runner output shape {out.shape} != (N, {self._dim})",
-                        )
+                    exp = (int(batch.shape[0]), self._dim)
+                    if out.ndim != 2 or out.shape != exp:
+                        raise ov_error("CV_MODEL_002", f"Runner output {out.shape} != {exp}")
                     chunks.append(out)
-        except AppError:
+        except AppError as exc:
+            if exc.code_str == "CV_MODEL_003":
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
             raise
         except Exception as exc:
             raise ov_error(
@@ -229,7 +213,7 @@ class Siglip2EdgeVisionEncoder:
                 f"Siglip2EdgeVisionEncoder inference failed ({self.backend}): {exc}",
             ) from exc
 
-        return _l2_normalize_rows(np.concatenate(chunks, axis=0))
+        return l2_normalize_rows(np.concatenate(chunks, axis=0))
 
     def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
         if not crops_bgr:

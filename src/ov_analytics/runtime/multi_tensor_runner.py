@@ -13,7 +13,7 @@ import numpy as np
 from cv_edge_sdk.inference.runner import read_sidecar_meta, sha256_file
 from cv_edge_sdk.observability.errors import AppError
 
-from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
+from ov_analytics.errors import ov_error
 
 _logger = logging.getLogger(__name__)
 
@@ -22,6 +22,7 @@ MultiBackendName = Literal["onnx_cpu", "onnx_cuda", "trt_fp16", "trt_int8"]
 _ORT_TYPE_TO_DTYPE: dict[str, np.dtype[Any]] = {
     "tensor(float)": np.dtype(np.float32),
     "tensor(float16)": np.dtype(np.float16),
+    "tensor(double)": np.dtype(np.float64),
     "tensor(int64)": np.dtype(np.int64),
     "tensor(int32)": np.dtype(np.int32),
     "tensor(uint8)": np.dtype(np.uint8),
@@ -74,16 +75,25 @@ def _validate_inputs_mapping(
             raise ov_error("CV_MODEL_002", f"Input '{name}' contains NaN or Inf values")
 
 
-def _verify_sidecar_sha256(
+def verify_sidecar_sha256(
     model_path: Path,
     *,
     sha_key: str,
     verify_sha256: bool,
     strict_meta: bool,
 ) -> dict[str, Any]:
+    """Validate artifact existence, sidecar JSON integrity, and optional SHA-256 digest."""
     if not model_path.is_file():
         raise ov_error("CV_MODEL_001", f"Model artifact not found: {model_path}")
-    meta = read_sidecar_meta(model_path)
+    if not verify_sha256 and not strict_meta:
+        return {}
+    try:
+        meta = read_sidecar_meta(model_path)
+    except (ValueError, OSError) as exc:
+        raise ov_error(
+            "CV_MODEL_001",
+            f"Corrupt or unreadable sidecar metadata for {model_path.name}: {exc}",
+        ) from exc
     if strict_meta and not meta:
         raise ov_error("CV_MODEL_001", f"Missing required sidecar metadata for {model_path}")
     if verify_sha256:
@@ -92,7 +102,12 @@ def _verify_sidecar_sha256(
             if strict_meta:
                 raise ov_error("CV_MODEL_001", f"Missing '{sha_key}' in metadata for {model_path}")
         else:
-            actual_sha = sha256_file(model_path)
+            try:
+                actual_sha = sha256_file(model_path)
+            except OSError as exc:
+                raise ov_error(
+                    "CV_MODEL_001", f"Failed hashing artifact {model_path.name}: {exc}"
+                ) from exc
             if str(expected_sha).lower() != actual_sha.lower():
                 raise ov_error(
                     "CV_MODEL_001",
@@ -119,7 +134,7 @@ class OnnxMultiTensorRunner:
         self._use_cuda = bool(use_cuda)
         self._require_cuda = bool(require_cuda)
         self._lock = threading.RLock()
-        self._meta = _verify_sidecar_sha256(
+        self._meta = verify_sidecar_sha256(
             self._model_path,
             sha_key="onnx_sha256",
             verify_sha256=verify_sha256,
@@ -159,12 +174,23 @@ class OnnxMultiTensorRunner:
             self._session: Any = session
             meta_inputs = list(session.get_inputs())
             meta_outputs = list(session.get_outputs())
+            if not meta_inputs or not meta_outputs:
+                raise ov_error(
+                    "CV_MODEL_001",
+                    f"ONNX model {self._model_path.name} must expose >=1 input and >=1 output",
+                )
             self._input_names = tuple(str(inp.name) for inp in meta_inputs)
             self._output_names = tuple(str(out.name) for out in meta_outputs)
-            self._input_dtypes: dict[str, np.dtype[Any]] = {
-                str(inp.name): _ORT_TYPE_TO_DTYPE.get(str(inp.type), np.dtype(np.float32))
-                for inp in meta_inputs
-            }
+            input_dtypes: dict[str, np.dtype[Any]] = {}
+            for inp in meta_inputs:
+                inp_type = str(inp.type)
+                if inp_type not in _ORT_TYPE_TO_DTYPE:
+                    raise ov_error(
+                        "CV_MODEL_002",
+                        f"Unsupported ONNX input dtype '{inp_type}' for '{inp.name}'",
+                    )
+                input_dtypes[str(inp.name)] = _ORT_TYPE_TO_DTYPE[inp_type]
+            self._input_dtypes = input_dtypes
         except AppError:
             raise
         except Exception as exc:
@@ -189,11 +215,11 @@ class OnnxMultiTensorRunner:
             if self._session is None:
                 raise ov_error("CV_MODEL_002", "OnnxMultiTensorRunner is closed")
             _validate_inputs_mapping(inputs, self._input_names)
-            feed: dict[str, np.ndarray] = {}
-            for name in self._input_names:
-                target_dt = self._input_dtypes.get(name, np.dtype(np.float32))
-                feed[name] = np.ascontiguousarray(inputs[name], dtype=target_dt)
             try:
+                feed: dict[str, np.ndarray] = {
+                    name: np.ascontiguousarray(inputs[name], dtype=self._input_dtypes[name])
+                    for name in self._input_names
+                }
                 raw_outputs = self._session.run(list(self._output_names), feed)
             except Exception as exc:
                 raise ov_error("CV_MODEL_002", f"ONNXRuntime infer_multi failed: {exc}") from exc
@@ -251,13 +277,14 @@ class TrtMultiTensorRunner:
         self._backend_name = backend_name
         self._device = device
         self._lock = threading.RLock()
-        self._meta = _verify_sidecar_sha256(
+        self._meta = verify_sidecar_sha256(
             self._engine_path,
             sha_key="engine_sha256",
             verify_sha256=verify_sha256,
             strict_meta=strict_meta,
         )
 
+        self._trt_logger: Any = None
         self._runtime: Any = None
         self._engine: Any = None
         self._context: Any = None
@@ -287,6 +314,7 @@ class TrtMultiTensorRunner:
                 from cv_edge_sdk.inference.trt import get_trt_logger
 
                 logger_obj = get_trt_logger()
+            self._trt_logger = logger_obj
 
             if strict_meta:
                 meta_ver = self._meta.get("trt_version")
@@ -306,32 +334,37 @@ class TrtMultiTensorRunner:
                             f"SM capability mismatch: engine={meta_sm}, device={actual_sm}",
                         )
 
-            runtime = trt.Runtime(logger_obj)
-            engine = runtime.deserialize_cuda_engine(self._engine_path.read_bytes())
+            self._runtime = trt.Runtime(logger_obj)
+            engine = self._runtime.deserialize_cuda_engine(self._engine_path.read_bytes())
             if engine is None:
                 raise ov_error(
                     "CV_MODEL_001", f"Failed to deserialize TRT engine {self._engine_path}"
                 )
-            context = engine.create_execution_context()
+            self._engine = engine
+            context = self._engine.create_execution_context()
             if context is None:
                 raise ov_error("CV_MODEL_001", "Failed to create TRT execution context")
+            self._context = context
 
             in_names: list[str] = []
             out_names: list[str] = []
-            for idx in range(int(engine.num_io_tensors)):
-                t_name = str(engine.get_tensor_name(idx))
-                mode = engine.get_tensor_mode(t_name)
+            for idx in range(int(self._engine.num_io_tensors)):
+                t_name = str(self._engine.get_tensor_name(idx))
+                mode = self._engine.get_tensor_mode(t_name)
                 if mode == trt.TensorIOMode.INPUT:
                     in_names.append(t_name)
                 elif mode == trt.TensorIOMode.OUTPUT:
                     out_names.append(t_name)
+            if not in_names or not out_names:
+                raise ov_error(
+                    "CV_MODEL_001",
+                    f"TRT engine {self._engine_path.name} must expose >=1 input and >=1 output",
+                )
 
-            self._runtime = runtime
-            self._engine = engine
-            self._context = context
             self._input_names = tuple(in_names)
             self._output_names = tuple(out_names)
         except AppError:
+            self.close()
             raise
         except Exception as exc:
             self.close()
@@ -395,10 +428,14 @@ class TrtMultiTensorRunner:
                     raise ov_error("CV_MODEL_002", "TensorRT execute_async_v3 returned False")
                 stream.synchronize()
 
-                return {
-                    name: np.asarray(tensor.detach().cpu().numpy())
-                    for name, tensor in out_tensors.items()
-                }
+                bf16 = getattr(self._torch, "bfloat16", None)
+                results: dict[str, np.ndarray] = {}
+                for name, tensor in out_tensors.items():
+                    t_out = tensor.detach()
+                    if bf16 is not None and getattr(t_out, "dtype", None) == bf16:
+                        t_out = t_out.float()
+                    results[name] = np.asarray(t_out.cpu().numpy())
+                return results
             except AppError:
                 raise
             except Exception as exc:
@@ -411,6 +448,7 @@ class TrtMultiTensorRunner:
             self._context = None
             self._engine = None
             self._runtime = None
+            self._trt_logger = None
 
 
 def create_multi_tensor_runner(
@@ -423,7 +461,6 @@ def create_multi_tensor_runner(
     strict_meta: bool = False,
 ) -> BaseMultiTensorRunner:
     """Create a multi-input/output ONNX or TensorRT runner with OV_ERROR_REGISTRY errors."""
-    _ = OV_ERROR_REGISTRY
     if backend == "onnx_cpu":
         return OnnxMultiTensorRunner(
             model_path,

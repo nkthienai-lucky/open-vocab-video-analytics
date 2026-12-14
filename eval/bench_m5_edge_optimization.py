@@ -163,9 +163,15 @@ def main() -> None:
             registry=OV_ERROR_REGISTRY,
         )
 
-    # 2. Benchmark PyTorch BF16 vs ONNX CUDA vs TensorRT 10.16 FP16 on 64 DAVIS frames.
+    # Benchmark 2a (tensor-only): pre-resized (64, 3, 224, 224) across all 3 backends.
+    # Benchmark 2b (end-to-end): 854x480 BGR crops (including CPU resize/normalize) across all 3.
     pt_encoder = Siglip2Encoder(batch_size=8)
-    pt_embs, pt_fps, pt_ms, pt_nvml = _bench_vision_encoder(
+    pt_tensor_embs, pt_tensor_fps, pt_tensor_ms, pt_tensor_nvml = _bench_vision_encoder(
+        lambda: pt_encoder.encode_preprocessed_nchw(nchw_frames),
+        len(frames),
+        probe,
+    )
+    pt_e2e_embs, pt_e2e_fps, pt_e2e_ms, pt_e2e_nvml = _bench_vision_encoder(
         lambda: pt_encoder.encode_crops(frames),
         len(frames),
         probe,
@@ -182,12 +188,16 @@ def main() -> None:
         verify_sha256=True,
         strict_meta=True,
     )
-    onnx_embs, onnx_fps, onnx_ms, onnx_nvml = _bench_vision_encoder(
+    onnx_tensor_embs, onnx_tensor_fps, onnx_tensor_ms, onnx_tensor_nvml = _bench_vision_encoder(
         lambda: onnx_encoder.encode_preprocessed_nchw(nchw_frames),
         len(frames),
         probe,
     )
-    onnx_e2e_embs = onnx_encoder.encode_crops(frames)
+    onnx_e2e_embs, onnx_e2e_fps, onnx_e2e_ms, onnx_e2e_nvml = _bench_vision_encoder(
+        lambda: onnx_encoder.encode_crops(frames),
+        len(frames),
+        probe,
+    )
     onnx_encoder.unload()
 
     trt_encoder = Siglip2EdgeVisionEncoder(
@@ -198,29 +208,43 @@ def main() -> None:
         verify_sha256=True,
         strict_meta=True,
     )
-    trt_embs, trt_fps, trt_ms, trt_nvml = _bench_vision_encoder(
+    trt_tensor_embs, trt_tensor_fps, trt_tensor_ms, trt_tensor_nvml = _bench_vision_encoder(
         lambda: trt_encoder.encode_preprocessed_nchw(nchw_frames),
         len(frames),
         probe,
     )
-    trt_e2e_embs = trt_encoder.encode_crops(frames)
+    trt_e2e_embs, trt_e2e_fps, trt_e2e_ms, trt_e2e_nvml = _bench_vision_encoder(
+        lambda: trt_encoder.encode_crops(frames),
+        len(frames),
+        probe,
+    )
     trt_encoder.unload()
 
-    # Numerical backend parity (FP32 ONNX CUDA vs FP16 TensorRT on identical NCHW tensor).
+    # Numerical backend parity (FP32 ONNX CUDA vs FP16 TensorRT vs BF16 PyTorch on identical NCHW).
     num_rep, num_sum = evaluate_embedding_parity(
-        "siglip2_vision_backend_fp16_vs_fp32",
-        onnx_embs,
-        trt_embs,
+        "siglip2_vision_backend_trt_vs_onnx",
+        onnx_tensor_embs,
+        trt_tensor_embs,
         max_cosine_drop=0.005,
         candidate_backend="trt_fp16",
         fallback_backend="onnx_cuda",
     )
     assert_precision_gate_passed(num_rep)
 
+    pt_vs_onnx_tensor_rep, pt_vs_onnx_tensor_sum = evaluate_embedding_parity(
+        "siglip2_vision_tensor_onnx_vs_pt",
+        pt_tensor_embs,
+        onnx_tensor_embs,
+        max_cosine_drop=0.005,
+        candidate_backend="onnx_cuda",
+        fallback_backend="pytorch_bf16",
+    )
+    assert_precision_gate_passed(pt_vs_onnx_tensor_rep)
+
     # End-to-end preprocessing parity (PyTorch BF16 PIL vs OpenCV INTER_AREA + ONNX/TRT).
     onnx_e2e_rep, onnx_e2e_sum = evaluate_embedding_parity(
         "siglip2_vision_e2e_onnx_vs_pt",
-        pt_embs,
+        pt_e2e_embs,
         onnx_e2e_embs,
         max_cosine_drop=0.030,
         candidate_backend="onnx_cuda",
@@ -233,7 +257,7 @@ def main() -> None:
 
     trt_e2e_rep, trt_e2e_sum = evaluate_embedding_parity(
         "siglip2_vision_e2e_trt_vs_pt",
-        pt_embs,
+        pt_e2e_embs,
         trt_e2e_embs,
         max_cosine_drop=0.030,
         candidate_backend="trt_fp16",
@@ -267,7 +291,7 @@ def main() -> None:
     m_onnx.close()
     m_trt.close()
     multi_rep, multi_sum = evaluate_embedding_parity(
-        "multi_tensor_runner_2io",
+        "multi_tensor_runner_2io_sum_proj",
         out_onnx["sum_proj"],
         out_trt["sum_proj"],
         max_cosine_drop=0.005,
@@ -275,6 +299,12 @@ def main() -> None:
         fallback_backend="onnx_cuda",
     )
     assert_precision_gate_passed(multi_rep)
+    assert np.all(np.isfinite(out_trt["sum_proj"])) and np.all(np.isfinite(out_trt["diff_act"]))
+    diff_act_raw_max = float(np.max(np.abs(out_onnx["diff_act"] - out_trt["diff_act"])))
+    multi_raw_max_diff = max(multi_sum.raw_max_abs_diff, diff_act_raw_max)
+    assert multi_raw_max_diff <= 0.01, (
+        f"MultiTensorRunner raw FP16 drift exceeded 0.01: {multi_raw_max_diff}"
+    )
 
     # 4. 5-cycle 3-Tier VramBudgetGovernor Stress Soak (<= 6656 MiB NVML, zero CV_VRAM_001/002).
     soak_cfg = VramBudgetConfig(
@@ -369,40 +399,66 @@ def main() -> None:
         "siglip2_vision_224": {
             "num_frames": len(frames),
             "batch_size": 8,
-            "pytorch_bf16": {
-                "fps": pt_fps,
-                "mean_latency_ms": pt_ms,
-                "peak_torch_vram_mb": pt_torch_mb,
-                "peak_nvml_vram_mb": pt_nvml,
+            "tensor_only": {
+                "pytorch_bf16": {
+                    "fps": pt_tensor_fps,
+                    "mean_latency_ms": pt_tensor_ms,
+                    "peak_torch_vram_mb": pt_torch_mb,
+                    "peak_nvml_vram_mb": pt_tensor_nvml,
+                },
+                "onnx_cuda": {
+                    "fps": onnx_tensor_fps,
+                    "mean_latency_ms": onnx_tensor_ms,
+                    "peak_nvml_vram_mb": onnx_tensor_nvml,
+                    "speedup_vs_pytorch": round(onnx_tensor_fps / max(pt_tensor_fps, 1e-6), 2),
+                    "min_cosine_vs_pytorch": round(pt_vs_onnx_tensor_sum.min_cosine_sim, 6),
+                    "gate_passed": pt_vs_onnx_tensor_rep.passed,
+                },
+                "trt_fp16": {
+                    "fps": trt_tensor_fps,
+                    "mean_latency_ms": trt_tensor_ms,
+                    "peak_nvml_vram_mb": trt_tensor_nvml,
+                    "speedup_vs_pytorch": round(trt_tensor_fps / max(pt_tensor_fps, 1e-6), 2),
+                    "speedup_vs_onnx": round(trt_tensor_fps / max(onnx_tensor_fps, 1e-6), 2),
+                    "backend_min_cosine_vs_onnx": round(num_sum.min_cosine_sim, 6),
+                    "backend_mean_cosine_vs_onnx": round(num_sum.mean_cosine_sim, 6),
+                    "backend_max_abs_diff_vs_onnx": round(num_sum.raw_max_abs_diff, 6),
+                    "backend_gate_passed": num_rep.passed,
+                },
             },
-            "onnx_cuda": {
-                "fps": onnx_fps,
-                "mean_latency_ms": onnx_ms,
-                "peak_nvml_vram_mb": onnx_nvml,
-                "speedup_vs_pytorch": round(onnx_fps / max(pt_fps, 1e-6), 2),
-                "e2e_min_cosine_sim": round(onnx_e2e_sum.min_cosine_sim, 6),
-                "e2e_mean_cosine_sim": round(onnx_e2e_sum.mean_cosine_sim, 6),
-                "e2e_gate_passed": onnx_e2e_rep.passed,
-            },
-            "trt_fp16": {
-                "fps": trt_fps,
-                "mean_latency_ms": trt_ms,
-                "peak_nvml_vram_mb": trt_nvml,
-                "speedup_vs_pytorch": round(trt_fps / max(pt_fps, 1e-6), 2),
-                "backend_min_cosine_vs_onnx": round(num_sum.min_cosine_sim, 6),
-                "backend_mean_cosine_vs_onnx": round(num_sum.mean_cosine_sim, 6),
-                "backend_max_abs_diff_vs_onnx": round(num_sum.max_abs_diff, 6),
-                "backend_gate_passed": num_rep.passed,
-                "e2e_min_cosine_sim": round(trt_e2e_sum.min_cosine_sim, 6),
-                "e2e_mean_cosine_sim": round(trt_e2e_sum.mean_cosine_sim, 6),
-                "e2e_gate_passed": trt_e2e_rep.passed,
+            "e2e_crops_854x480": {
+                "pytorch_bf16_pil": {
+                    "fps": pt_e2e_fps,
+                    "mean_latency_ms": pt_e2e_ms,
+                    "peak_nvml_vram_mb": pt_e2e_nvml,
+                },
+                "onnx_cuda_opencv": {
+                    "fps": onnx_e2e_fps,
+                    "mean_latency_ms": onnx_e2e_ms,
+                    "peak_nvml_vram_mb": onnx_e2e_nvml,
+                    "speedup_vs_pytorch": round(onnx_e2e_fps / max(pt_e2e_fps, 1e-6), 2),
+                    "e2e_min_cosine_sim": round(onnx_e2e_sum.min_cosine_sim, 6),
+                    "e2e_mean_cosine_sim": round(onnx_e2e_sum.mean_cosine_sim, 6),
+                    "e2e_gate_passed": onnx_e2e_rep.passed,
+                },
+                "trt_fp16_opencv": {
+                    "fps": trt_e2e_fps,
+                    "mean_latency_ms": trt_e2e_ms,
+                    "peak_nvml_vram_mb": trt_e2e_nvml,
+                    "speedup_vs_pytorch": round(trt_e2e_fps / max(pt_e2e_fps, 1e-6), 2),
+                    "e2e_min_cosine_sim": round(trt_e2e_sum.min_cosine_sim, 6),
+                    "e2e_mean_cosine_sim": round(trt_e2e_sum.mean_cosine_sim, 6),
+                    "e2e_gate_passed": trt_e2e_rep.passed,
+                },
             },
         },
         "multi_tensor_runner_parity": {
             "inputs": ["x(4,16)", "y(4,16)"],
             "outputs": ["sum_proj(4,16)", "diff_act(4,16)"],
-            "min_cosine_sim": round(multi_sum.min_cosine_sim, 6),
-            "max_abs_diff": round(multi_sum.max_abs_diff, 6),
+            "sum_proj_min_cosine_sim": round(multi_sum.min_cosine_sim, 6),
+            "sum_proj_raw_max_abs_diff": round(multi_sum.raw_max_abs_diff, 6),
+            "diff_act_raw_max_abs_diff": round(diff_act_raw_max, 6),
+            "max_raw_abs_diff_all_outputs": round(multi_raw_max_diff, 6),
             "gate_passed": multi_rep.passed,
         },
         "vram_governor_3tier_soak": {
@@ -418,7 +474,7 @@ def main() -> None:
 
     out_path = Path("docs/benchmarks/m5_edge_optimization_benchmark.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
 
 
