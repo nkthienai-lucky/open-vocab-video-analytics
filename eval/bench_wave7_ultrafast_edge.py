@@ -259,8 +259,6 @@ def main() -> None:
         ).get("parity_vs_fp32", {}).get("passed_0_985_gate", False)
         cpu_siglip_path = siglip_int8_path if use_int8_e2e else siglip_fp32_path
         cpu_siglip_backend = "openvino_cpu"
-        if "error" in report["cpu_siglip2_micro"].get("openvino_cpu_int8", {}) and use_int8_e2e:
-            cpu_siglip_backend = "onnx_cpu"
 
         # 2. Pure CPU E2E Open-Vocab Pipeline (target >= 30 FPS on i7-10700)
         cpu_text_enc = Siglip2Encoder(device="cpu", batch_size=8, estimated_vram_mb=0)

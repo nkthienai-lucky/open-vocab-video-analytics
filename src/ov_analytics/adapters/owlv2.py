@@ -745,13 +745,10 @@ class Owlv2Adapter:
             pv_np: np.ndarray | None = None
             pv_tensor: Any = None
             pv_gpu_pre: Any = None
-            runner_has_gpu = (
-                self._vision_runner is not None
-                and hasattr(self._vision_runner, "infer_gpu_tensors")
-                and self.device.startswith("cuda")
-                and torch_mod.cuda.is_available()
+            cuda_pre_ok = (
+                use_fast and self.device.startswith("cuda") and torch_mod.cuda.is_available()
             )
-            if use_fast and runner_has_gpu:
+            if cuda_pre_ok:
                 if self._cuda_mean_std is None:
                     self._cuda_mean_std = (
                         torch_mod.tensor(
@@ -802,8 +799,9 @@ class Owlv2Adapter:
                     pred_boxes = runner_out["pred_boxes"].to(device=self.device, dtype=out_dtype)
                 else:
                     if pv_np is None:
+                        src_t = pv_gpu_pre if pv_gpu_pre is not None else pv_tensor
                         pv_np = np.ascontiguousarray(
-                            pv_tensor.detach().float().cpu().numpy(),
+                            src_t.detach().float().cpu().numpy(),
                             dtype=np.float32,
                         )
                     try:
@@ -825,7 +823,11 @@ class Owlv2Adapter:
                         np.ascontiguousarray(runner_out["pred_boxes"])
                     ).to(device=self.device, dtype=out_dtype)
             else:
-                pv_src = torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor
+                pv_src = (
+                    pv_gpu_pre
+                    if pv_gpu_pre is not None
+                    else (torch_mod.from_numpy(pv_np) if pv_np is not None else pv_tensor)
+                )
                 pixel_values = pv_src.to(
                     self.device,
                     dtype=self._model_dtype if self._model_dtype is not None else pv_src.dtype,

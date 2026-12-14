@@ -1032,6 +1032,7 @@ def main() -> None:
             vision_encoder = gpu_siglip
         grounder.load()
 
+        pipeline: AnnotatedDemoHotPathPipeline | None = None
         pipeline = AnnotatedDemoHotPathPipeline(
             cfg,
             grounder=grounder,
@@ -1233,6 +1234,8 @@ def main() -> None:
     finally:
         if stream_mgr is not None:
             stream_mgr.stop()
+        if "pipeline" in locals() and pipeline is not None:
+            pipeline.close()
         if vlm_worker is not None:
             vlm_worker.stop()
         if sam2 is not None:

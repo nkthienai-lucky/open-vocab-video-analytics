@@ -352,3 +352,214 @@ def test_edge_grounder_and_cuda_preprocess_math_parity(monkeypatch: pytest.Monke
             device="cuda:0",
             torch_mod=fake_torch,  # type: ignore[arg-type]
         )
+
+
+def test_wave7_pr18_review_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # (a) Cross-epoch drop on reset_tracking(), CV_VRAM_001 error propagation, and close() guard.
+    gate1 = threading.Event()
+    started1 = threading.Event()
+    mode = {"call": 0, "raise_oom": False}
+
+    class _EpochGrounder:
+        def ground(
+            self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+        ) -> list[OpenVocabDetection]:
+            _ = (frame_bgr, prompts, score_threshold)
+            mode["call"] += 1
+            if mode["call"] == 1:
+                return []  # frame 0 synchronous warmup
+            if mode["call"] == 2:
+                started1.set()
+                gate1.wait(timeout=2.0)
+                return [
+                    OpenVocabDetection(
+                        xyxy=(10.0, 10.0, 60.0, 60.0),
+                        conf=0.95,
+                        label="stale_car",
+                        prompt_index=0,
+                    )
+                ]
+            if mode["raise_oom"]:
+                from ov_analytics.errors import ov_error
+
+                raise ov_error("CV_VRAM_001", "vram ceiling")
+            return []
+
+    class _StubEncoder:
+        dim = 8
+
+        def encode_crops(self, crops: Sequence[np.ndarray]) -> np.ndarray:
+            return np.ones((len(crops), 8), dtype=np.float32)
+
+        def encode_text(self, texts: Sequence[str]) -> np.ndarray:
+            return np.ones((len(texts), 8), dtype=np.float32)
+
+    idx = SemanticVideoIndex(tmp_path / "epoch_idx.sqlite3", embedding_dim=8)
+    try:
+        cfg_ep = PipelineConfig(
+            cam_id="c-ep",
+            embedding_dim=8,
+            keyframe_interval=1,
+            enable_cmc=False,
+            motion_gate=MotionGateConfig(enabled=False),
+            async_grounding=True,
+        )
+        hp = HotPathPipeline(
+            cfg_ep,
+            grounder=_EpochGrounder(),
+            encoder=_StubEncoder(),
+            index=idx,
+            tracker_backend="python",
+            publish_jpeg=False,
+        )
+        frame = np.full((120, 160, 3), 80, dtype=np.uint8)
+        hp.process_frame(VideoFrame(0, 0, frame, "c-ep"), ["car"])
+        hp.process_frame(VideoFrame(1, 33, frame, "c-ep"), ["car"])
+        assert started1.wait(timeout=2.0)
+        hp.reset_tracking()
+        gate1.set()
+        for i in range(2, 10):
+            res = hp.process_frame(VideoFrame(i, i * 33, frame, "c-ep"), ["car"])
+            assert all(t.label != "stale_car" for t in res.tracks)
+            if i == 3:
+                assert hp._async_grounder is not None
+                hp._async_grounder.reset_pending()
+            time.sleep(0.01)
+
+        # Next submission triggers CV_VRAM_001 and must propagate cleanly.
+        mode["raise_oom"] = True
+        with pytest.raises(AppError, match="CV_VRAM_001"):
+            for i in range(10, 40):
+                hp.process_frame(VideoFrame(i, i * 33, frame, "c-ep"), ["car"])
+                time.sleep(0.01)
+
+        hp.close()
+        with pytest.raises(AppError, match="CV_GROUND_002"):
+            hp.process_frame(VideoFrame(99, 999, frame, "c-ep"), ["car"])
+    finally:
+        idx.close()
+
+    # (b) AsyncKeyframeGrounder alive-thread restart rejection + submit() dtype validation.
+    stuck_gate = threading.Event()
+    stuck_started = threading.Event()
+
+    class _SlowGrounder:
+        def ground(
+            self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+        ) -> list[OpenVocabDetection]:
+            _ = (frame_bgr, prompts, score_threshold)
+            stuck_started.set()
+            stuck_gate.wait(timeout=2.0)
+            return []
+
+    ag = AsyncKeyframeGrounder(_SlowGrounder(), tier_name="hot")  # type: ignore[arg-type]
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        ag.submit(0, np.zeros((32, 32, 3), dtype=np.float32), ["car"])
+    ag.start()
+    try:
+        assert ag.submit(0, np.zeros((32, 32, 3), dtype=np.uint8), ["car"]) is True
+        assert stuck_started.wait(timeout=2.0)
+        ag.stop(timeout_sec=0.05)
+        with pytest.raises(AppError, match="CV_GROUND_002"):
+            ag.start()
+    finally:
+        stuck_gate.set()
+        ag.stop(timeout_sec=2.0)
+
+    # (c) Valid execution of _preprocess_owlv2_bgr_to_cuda_tensor with mock Torch ops.
+    class _CudaSimTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = np.asarray(arr)
+
+        def to(self, *_a: Any, dtype: Any = None, **_k: Any) -> _CudaSimTensor:
+            if dtype is not None:
+                return _CudaSimTensor(self.arr.astype(dtype))
+            return self
+
+        def flip(self, axis: int) -> _CudaSimTensor:
+            return _CudaSimTensor(np.flip(self.arr, axis=axis).copy())
+
+        def permute(self, *dims: int) -> _CudaSimTensor:
+            return _CudaSimTensor(np.transpose(self.arr, dims))
+
+        def unsqueeze(self, dim: int) -> _CudaSimTensor:
+            return _CudaSimTensor(np.expand_dims(self.arr, axis=dim))
+
+        def mul_(self, val: float) -> _CudaSimTensor:
+            self.arr = self.arr * val
+            return self
+
+        def sub_(self, other: _CudaSimTensor) -> _CudaSimTensor:
+            self.arr = self.arr - other.arr
+            return self
+
+        def div_(self, other: _CudaSimTensor) -> _CudaSimTensor:
+            self.arr = self.arr / other.arr
+            return self
+
+        def contiguous(self) -> _CudaSimTensor:
+            return _CudaSimTensor(np.ascontiguousarray(self.arr, dtype=np.float32))
+
+    def _pad(x: _CudaSimTensor, pad: tuple[int, int, int, int], **_k: Any) -> _CudaSimTensor:
+        pl, pr, pt, pb = pad
+        return _CudaSimTensor(
+            np.pad(
+                x.arr,
+                ((0, 0), (0, 0), (pt, pb), (pl, pr)),
+                mode="constant",
+                constant_values=float(_k.get("value", 0.0)),
+            )
+        )
+
+    def _interp(x: _CudaSimTensor, *, size: tuple[int, int], **_k: Any) -> _CudaSimTensor:
+        th, tw = size
+        n, c, _h, _w = x.arr.shape
+        out = np.full((n, c, th, tw), float(x.arr[0, 0, 0, 0]), dtype=np.float32)
+        for ch in range(c):
+            out[:, ch, :, :] = float(x.arr[0, ch, 0, 0])
+        return _CudaSimTensor(out)
+
+    mock_torch = types.ModuleType("torch")
+    mock_torch.float32 = np.float32  # type: ignore[attr-defined]
+    mock_torch.bfloat16 = np.float32  # type: ignore[attr-defined]
+    mock_torch.from_numpy = lambda arr: _CudaSimTensor(arr)  # type: ignore[attr-defined]
+    mock_torch.tensor = lambda data, **_k: _CudaSimTensor(np.asarray(data, dtype=np.float32))  # type: ignore[attr-defined]
+    mock_torch.nn = types.SimpleNamespace(  # type: ignore[attr-defined]
+        functional=types.SimpleNamespace(pad=_pad, interpolate=_interp)
+    )
+
+    bgr = np.zeros((16, 24, 3), dtype=np.uint8)
+    bgr[:, :, 0] = 255  # Blue -> RGB=(0, 0, 255)
+    out_t = _preprocess_owlv2_bgr_to_cuda_tensor(
+        bgr, size_hw=(32, 32), device="cuda:0", torch_mod=mock_torch
+    )
+    assert out_t.arr.shape == (1, 3, 32, 32)
+    assert out_t.arr.dtype == np.float32
+    assert out_t.arr[0, 0, 0, 0] < 0.0
+    assert out_t.arr[0, 2, 0, 0] > 0.0
+
+    # (d) EdgeOpenVocabAdapter: CUDA default estimated_vram_mb=800, legacy torch_dtype & OOM shed.
+    mock_torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)  # type: ignore[attr-defined]
+    mock_torch.inference_mode = lambda: __import__("contextlib").nullcontext()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", mock_torch)
+
+    def _legacy_from_pretrained(
+        model_id: str, *, local_files_only: bool = True, torch_dtype: Any = None
+    ) -> Any:
+        _ = (model_id, local_files_only, torch_dtype)
+        raise RuntimeError("CUDA out of memory")
+
+    fake_tr2 = types.ModuleType("transformers")
+    fake_tr2.AutoProcessor = types.SimpleNamespace(from_pretrained=lambda *_a, **_k: object())  # type: ignore[attr-defined]
+    fake_tr2.AutoModelForZeroShotObjectDetection = types.SimpleNamespace(  # type: ignore[attr-defined]
+        from_pretrained=_legacy_from_pretrained
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_tr2)
+
+    gov = VramBudgetGovernor(probe=NullGpuProbe())
+    edge_cuda = EdgeOpenVocabAdapter(device="cuda:0", governor=gov)
+    assert edge_cuda.estimated_vram_mb == 800
+    with pytest.raises(AppError, match="CV_VRAM_002"):
+        edge_cuda.load()
+    assert gov.state == "SHEDDING"
+    edge_cuda.unload()

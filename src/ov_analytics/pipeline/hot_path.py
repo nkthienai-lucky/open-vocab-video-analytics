@@ -171,8 +171,10 @@ class HotPathPipeline:
         self._frames_since_ground = config.keyframe_interval
         self._ground_step = 0
         self._async_epoch_min_frame = 0
+        self._last_async_prompts: tuple[str, ...] | None = None
         self._cmc_warp_history: deque[tuple[int, np.ndarray | None]] = deque(maxlen=64)
         self._async_grounder: AsyncKeyframeGrounder | None = None
+        self._closed = False
         self._tracker = UnifiedTracker(
             config.tracker,
             backend=self._tracker_backend,
@@ -183,10 +185,17 @@ class HotPathPipeline:
     def close(self) -> None:
         """Stop background async grounder worker (if enabled) idempotently."""
         with self._lock:
+            self._closed = True
             ag = self._async_grounder
             self._async_grounder = None
         if ag is not None:
             ag.stop()
+
+    def __enter__(self) -> HotPathPipeline:
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        self.close()
 
     def reset_tracking(self) -> None:
         """Atomically reset MotionGate, CMC, Re-ID linker, tracker, and labels."""
@@ -199,6 +208,7 @@ class HotPathPipeline:
             if self._async_grounder is not None:
                 self._async_grounder.reset_pending()
             self._cmc_warp_history.clear()
+            self._last_async_prompts = None
             self._async_epoch_min_frame = -1
             self._last_foreground_boxes = []
             self._frames_since_ground = self.config.keyframe_interval
@@ -288,6 +298,8 @@ class HotPathPipeline:
         h, w = frame.frame_bgr.shape[:2]
 
         with self._lock:
+            if self._closed:
+                raise ov_error("CV_GROUND_002", "HotPathPipeline has been closed")
             gate_decision = self._motion_gate.evaluate(frame.frame_bgr)
             affine_warp: np.ndarray | None = None
             if self._cmc is not None and gate_decision.reason != "static_skip":
@@ -339,6 +351,17 @@ class HotPathPipeline:
                         self._grounder, governor=self._governor
                     )
                     self._async_grounder.start()
+                prompts_tuple = tuple(valid_prompts)
+                if (
+                    self._last_async_prompts is not None
+                    and prompts_tuple != self._last_async_prompts
+                ):
+                    self._async_grounder.reset_pending()
+                self._last_async_prompts = prompts_tuple
+
+                worker_err = self._async_grounder.pop_last_error()
+                if worker_err is not None:
+                    raise worker_err
 
                 async_res: AsyncGroundResult | None = self._async_grounder.poll_result()
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
@@ -396,6 +419,7 @@ class HotPathPipeline:
                 ran_grounder = True
                 self._frames_since_ground = 0
                 self._ground_step += 1
+                self._last_async_prompts = tuple(valid_prompts)
                 with self._governor.acquire_tier("hot"):
                     detections = self._grounder.ground(
                         frame.frame_bgr,
@@ -602,6 +626,17 @@ class HotPathPipeline:
         frame_wh: tuple[int, int],
     ) -> list[tuple[tuple[float, float, float, float], float, str]]:
         """Project async detections forward from `source_frame_idx` via accumulated CMC warps."""
+        if (
+            len(self._cmc_warp_history) == self._cmc_warp_history.maxlen
+            and self._cmc_warp_history
+            and self._cmc_warp_history[0][0] > source_frame_idx + 1
+        ):
+            self._logger.warning(
+                "CMC warp history truncated before async detection arrived; "
+                "compensation may be partial",
+                cam_id=self.config.cam_id,
+                frame_id=source_frame_idx,
+            )
         mat = np.eye(3, dtype=np.float64)
         for fidx, warp in self._cmc_warp_history:
             if fidx <= source_frame_idx or warp is None:

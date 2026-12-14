@@ -16,49 +16,16 @@ import numpy as np
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.adapters.owlv2 import (
-    _greedy_nms_indices,
     _is_cuda_oom,
     _validate_nms_params,
     _validate_owlv2_bgr_frame,
+    filter_and_nms_detections,
 )
 from ov_analytics.errors import ov_error
 from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection
 
 DEFAULT_EDGE_GROUNDER_MODEL = "google/owlvit-base-patch32"
-
-
-def _clamp_box_xyxy(
-    box: Any,
-    *,
-    width: int,
-    height: int,
-    min_area_px: float,
-    max_area_ratio: float,
-) -> tuple[float, float, float, float] | None:
-    x1 = max(0.0, min(float(width), float(box[0])))
-    y1 = max(0.0, min(float(height), float(box[1])))
-    x2 = max(0.0, min(float(width), float(box[2])))
-    y2 = max(0.0, min(float(height), float(box[3])))
-    if x2 - x1 < 1.0 or y2 - y1 < 1.0:
-        return None
-    area = (x2 - x1) * (y2 - y1)
-    frame_area = float(max(1, width * height))
-    if area < min_area_px or (area / frame_area) > max_area_ratio:
-        return None
-    return (x1, y1, x2, y2)
-
-
-def _apply_nms(
-    dets: Sequence[OpenVocabDetection], iou_threshold: float
-) -> list[OpenVocabDetection]:
-    if not dets:
-        return []
-    ordered = sorted(dets, key=lambda d: d.conf, reverse=True)
-    boxes = np.asarray([d.xyxy for d in ordered], dtype=np.float32)
-    scores = np.asarray([d.conf for d in ordered], dtype=np.float32)
-    keep = _greedy_nms_indices(boxes, scores, iou_threshold)
-    return [ordered[i] for i in keep]
 
 
 class EdgeOpenVocabAdapter:
@@ -69,7 +36,7 @@ class EdgeOpenVocabAdapter:
         *,
         model_id: str = DEFAULT_EDGE_GROUNDER_MODEL,
         device: str = "cpu",
-        estimated_vram_mb: int = 0,
+        estimated_vram_mb: int | None = None,
         governor: VramBudgetGovernor | None = None,
         iou_nms: float = 0.55,
         class_agnostic_nms_iou: float = 0.75,
@@ -84,20 +51,16 @@ class EdgeOpenVocabAdapter:
             max_box_area_ratio,
             max_detections,
         )
-        if (
-            isinstance(estimated_vram_mb, bool)
-            or not isinstance(estimated_vram_mb, int)
-            or estimated_vram_mb < 0
-        ):
-            raise ValueError(
-                f"estimated_vram_mb must be strict int >= 0, got {estimated_vram_mb!r}"
-            )
+        default_mb = 800 if str(device).startswith("cuda") else 0
+        resolved_mb = default_mb if estimated_vram_mb is None else estimated_vram_mb
+        if isinstance(resolved_mb, bool) or not isinstance(resolved_mb, int) or resolved_mb < 0:
+            raise ValueError(f"estimated_vram_mb must be strict int >= 0, got {resolved_mb!r}")
         if not isinstance(model_id, str) or not model_id.strip():
             raise ValueError("model_id must be a non-blank string")
 
         self.model_id = model_id.strip()
         self.device = str(device)
-        self.estimated_vram_mb = int(estimated_vram_mb)
+        self.estimated_vram_mb = int(resolved_mb)
         self._governor = governor
         self.iou_nms = float(iou_nms)
         self.class_agnostic_nms_iou = float(class_agnostic_nms_iou)
@@ -139,6 +102,15 @@ class EdgeOpenVocabAdapter:
                 model_dtype = torch.bfloat16 if has_cuda else torch.float32
                 self._model_dtype = model_dtype
 
+                from_pretrained_params = inspect.signature(
+                    AutoModelForZeroShotObjectDetection.from_pretrained
+                ).parameters
+                dtype_kw: dict[str, Any] = (
+                    {"dtype": model_dtype}
+                    if "dtype" in from_pretrained_params
+                    else {"torch_dtype": model_dtype}
+                )
+
                 local_only = Path(self.model_id).exists()
                 attempts = (True,) if local_only else (True, False)
                 last_exc: Exception | None = None
@@ -151,8 +123,8 @@ class EdgeOpenVocabAdapter:
                         )
                         model = AutoModelForZeroShotObjectDetection.from_pretrained(
                             self.model_id,
-                            dtype=model_dtype,
                             local_files_only=lfo,
+                            **dtype_kw,
                         )
                         break
                     except Exception as exc:
@@ -279,25 +251,30 @@ class EdgeOpenVocabAdapter:
                         conf = float(scores[idx])
                         if conf < float(score_threshold):
                             continue
-                        clamped = _clamp_box_xyxy(
-                            boxes[idx],
-                            width=w,
-                            height=h,
-                            min_area_px=self.min_box_area_px,
-                            max_area_ratio=self.max_box_area_ratio,
-                        )
-                        if clamped is None:
+                        x1 = max(0.0, min(float(w), float(boxes[idx][0])))
+                        y1 = max(0.0, min(float(h), float(boxes[idx][1])))
+                        x2 = max(0.0, min(float(w), float(boxes[idx][2])))
+                        y2 = max(0.0, min(float(h), float(boxes[idx][3])))
+                        if x2 - x1 < 1.0 or y2 - y1 < 1.0:
                             continue
-                        lbl_raw = raw_labels[idx] if idx < len(raw_labels) else 0
+                        if idx >= len(raw_labels):
+                            continue
+                        lbl_raw = raw_labels[idx]
                         if isinstance(lbl_raw, str):
-                            prompt_idx = cleaned.index(lbl_raw) if lbl_raw in cleaned else 0
-                            label_str = lbl_raw
+                            lbl_clean = lbl_raw.strip()
+                            if lbl_clean not in cleaned:
+                                continue
+                            prompt_idx = cleaned.index(lbl_clean)
+                            label_str = lbl_clean
                         else:
-                            prompt_idx = max(0, min(len(cleaned) - 1, int(lbl_raw)))
+                            int_idx = int(lbl_raw)
+                            if int_idx < 0 or int_idx >= len(cleaned):
+                                continue
+                            prompt_idx = int_idx
                             label_str = cleaned[prompt_idx]
                         raw_dets.append(
                             OpenVocabDetection(
-                                xyxy=clamped,
+                                xyxy=(x1, y1, x2, y2),
                                 conf=min(1.0, max(0.0, conf)),
                                 label=label_str,
                                 prompt_index=prompt_idx,
@@ -317,16 +294,15 @@ class EdgeOpenVocabAdapter:
                 raise ov_error("CV_VRAM_002", f"CUDA OOM in edge grounder: {exc}") from exc
             raise ov_error("CV_GROUND_002", f"Edge grounder inference failed: {exc}") from exc
 
-        if not raw_dets:
-            return []
-        by_prompt: dict[int, list[OpenVocabDetection]] = {}
-        for det in raw_dets:
-            by_prompt.setdefault(det.prompt_index, []).append(det)
-        filtered: list[OpenVocabDetection] = []
-        for group in by_prompt.values():
-            filtered.extend(_apply_nms(group, self.iou_nms))
-        agnostic = _apply_nms(filtered, self.class_agnostic_nms_iou)
-        return agnostic[: self.max_detections]
+        return filter_and_nms_detections(
+            raw_dets,
+            (w, h),
+            iou_nms=self.iou_nms,
+            class_agnostic_nms_iou=self.class_agnostic_nms_iou,
+            min_box_area_px=self.min_box_area_px,
+            max_box_area_ratio=self.max_box_area_ratio,
+            max_detections=self.max_detections,
+        )
 
 
 __all__ = ["DEFAULT_EDGE_GROUNDER_MODEL", "EdgeOpenVocabAdapter"]

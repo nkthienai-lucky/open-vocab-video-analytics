@@ -27,6 +27,7 @@ class AsyncGroundResult:
     frame_idx: int
     detections: list[OpenVocabDetection]
     infer_ms: float
+    epoch: int = 0
 
 
 @dataclass(slots=True)
@@ -35,6 +36,7 @@ class _GroundJob:
     frame_bgr: np.ndarray
     prompts: tuple[str, ...]
     score_threshold: float
+    epoch: int
 
 
 class AsyncKeyframeGrounder:
@@ -54,10 +56,12 @@ class AsyncKeyframeGrounder:
         self._cond = threading.Condition()
         self._pending_job: _GroundJob | None = None
         self._latest_result: AsyncGroundResult | None = None
+        self._last_error: Exception | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._running = False
         self._closed_explicitly = False
+        self._epoch = 0
 
         self._submitted = 0
         self._completed = 0
@@ -66,9 +70,14 @@ class AsyncKeyframeGrounder:
         self._total_infer_ms = 0.0
 
     def _start_locked(self) -> None:
-        if self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set():
-            self._running = True
-            return
+        if self._thread is not None and self._thread.is_alive():
+            if not self._stop_event.is_set():
+                self._running = True
+                return
+            raise ov_error(
+                "CV_GROUND_002",
+                "AsyncKeyframeGrounder previous worker thread is still shutting down",
+            )
         stop_evt = threading.Event()
         self._stop_event = stop_evt
         self._running = True
@@ -97,10 +106,12 @@ class AsyncKeyframeGrounder:
             raise ValueError(f"timeout_sec must be finite > 0.0, got {timeout_sec!r}")
         with self._cond:
             self._closed_explicitly = True
+            self._epoch += 1
             self._stop_event.set()
             self._running = False
             self._pending_job = None
             self._latest_result = None
+            self._last_error = None
             thread = self._thread
             self._cond.notify_all()
         if thread is not None and thread is not threading.current_thread():
@@ -109,6 +120,17 @@ class AsyncKeyframeGrounder:
                 with self._cond:
                     if self._thread is thread:
                         self._thread = None
+
+    def _acquire_governor_ctx(self) -> Any:
+        if self._governor is None:
+            return nullcontext()
+        est = getattr(self._grounder, "estimated_vram_mb", None)
+        if not isinstance(est, bool) and isinstance(est, int):
+            if est == 0:
+                return nullcontext()
+            if est > 0:
+                return self._governor.acquire_tier(self._tier_name, est)
+        return self._governor.acquire_tier(self._tier_name)
 
     def _worker_loop(self, stop_evt: threading.Event) -> None:
         current = threading.current_thread()
@@ -126,12 +148,7 @@ class AsyncKeyframeGrounder:
 
                 t0 = time.perf_counter()
                 try:
-                    lease_ctx = (
-                        self._governor.acquire_tier(self._tier_name)
-                        if self._governor is not None
-                        else nullcontext()
-                    )
-                    with lease_ctx:
+                    with self._acquire_governor_ctx():
                         dets = list(
                             self._grounder.ground(
                                 job.frame_bgr,
@@ -140,21 +157,24 @@ class AsyncKeyframeGrounder:
                             )
                         )
                     infer_ms = (time.perf_counter() - t0) * 1000.0
-                    res = AsyncGroundResult(
-                        frame_idx=job.frame_idx,
-                        detections=dets,
-                        infer_ms=infer_ms,
-                    )
                     with self._cond:
                         self._completed += 1
                         self._total_infer_ms += infer_ms
-                        if not stop_evt.is_set():
-                            self._latest_result = res
-                except BaseException:
+                        if not stop_evt.is_set() and job.epoch == self._epoch:
+                            self._last_error = None
+                            self._latest_result = AsyncGroundResult(
+                                frame_idx=job.frame_idx,
+                                detections=dets,
+                                infer_ms=infer_ms,
+                                epoch=job.epoch,
+                            )
+                except Exception as exc:
                     infer_ms = (time.perf_counter() - t0) * 1000.0
                     with self._cond:
                         self._failed += 1
                         self._total_infer_ms += infer_ms
+                        if not stop_evt.is_set() and job.epoch == self._epoch:
+                            self._last_error = exc
         finally:
             with self._cond:
                 if self._thread is current:
@@ -188,15 +208,20 @@ class AsyncKeyframeGrounder:
                 "CV_GROUND_003",
                 f"score_threshold must be finite in [0.0, 1.0], got {score_threshold!r}",
             )
-        if not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim != 3 or frame_bgr.size == 0:
-            raise ov_error("CV_GROUND_003", "frame_bgr must be a non-empty HxWx3 array")
+        if (
+            not isinstance(frame_bgr, np.ndarray)
+            or frame_bgr.ndim != 3
+            or frame_bgr.shape[0] <= 0
+            or frame_bgr.shape[1] <= 0
+            or frame_bgr.shape[2] != 3
+            or frame_bgr.dtype != np.uint8
+        ):
+            raise ov_error(
+                "CV_GROUND_003",
+                f"frame_bgr must be non-empty HxWx3 uint8 array, got "
+                f"{getattr(frame_bgr, 'shape', None)} dtype={getattr(frame_bgr, 'dtype', None)}",
+            )
 
-        job = _GroundJob(
-            frame_idx=int(frame_idx),
-            frame_bgr=frame_bgr.copy(),
-            prompts=cleaned,
-            score_threshold=float(score_threshold),
-        )
         with self._cond:
             if self._closed_explicitly:
                 raise ov_error("CV_GROUND_002", "AsyncKeyframeGrounder has been stopped")
@@ -207,6 +232,13 @@ class AsyncKeyframeGrounder:
                 or self._stop_event.is_set()
             ):
                 self._start_locked()
+            job = _GroundJob(
+                frame_idx=int(frame_idx),
+                frame_bgr=frame_bgr.copy(),
+                prompts=cleaned,
+                score_threshold=float(score_threshold),
+                epoch=self._epoch,
+            )
             dropped_old = self._pending_job is not None
             if dropped_old:
                 self._dropped += 1
@@ -216,19 +248,30 @@ class AsyncKeyframeGrounder:
         return not dropped_old
 
     def poll_result(self) -> AsyncGroundResult | None:
-        """Pop and return the latest completed AsyncGroundResult, if any."""
+        """Pop and return the latest completed AsyncGroundResult for the current epoch."""
         with self._cond:
             res = self._latest_result
             self._latest_result = None
+            if res is not None and res.epoch != self._epoch:
+                return None
             return res
 
-    def reset_pending(self) -> None:
-        """Discard any pending job or unconsumed result (used on scene reset)."""
+    def pop_last_error(self) -> Exception | None:
+        """Pop and return the latest background grounder exception for the current epoch."""
         with self._cond:
+            err = self._last_error
+            self._last_error = None
+            return err
+
+    def reset_pending(self) -> None:
+        """Advance epoch and discard any pending job, stale error, or unconsumed result."""
+        with self._cond:
+            self._epoch += 1
             if self._pending_job is not None:
                 self._dropped += 1
             self._pending_job = None
             self._latest_result = None
+            self._last_error = None
 
     def stats(self) -> dict[str, Any]:
         """Return thread-safe worker counters & mean latency."""
@@ -242,6 +285,7 @@ class AsyncKeyframeGrounder:
                 "dropped": self._dropped,
                 "failed": self._failed,
                 "mean_infer_ms": round(mean_ms, 3),
+                "epoch": self._epoch,
             }
 
 
