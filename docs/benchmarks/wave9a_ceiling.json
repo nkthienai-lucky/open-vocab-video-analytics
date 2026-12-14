@@ -1,0 +1,189 @@
+{
+  "cpu_edge_ceiling": {
+    "openvino_768_async_embed": {
+      "vision_model": "data/models/owlvit_base_patch32_vision.xml",
+      "imgsz_hw": [
+        768,
+        768
+      ],
+      "keyframe_ms": 531.62,
+      "keyframe_fps": 1.88,
+      "mean_top1_iou_vs_pytorch_768": 0.9875,
+      "min_top1_iou_vs_pytorch_768": 0.9558,
+      "gpu_vram_mb": 0,
+      "unpaced": {
+        "frames_measured": 299,
+        "elapsed_sec": 1.033,
+        "wall_fps": 289.41,
+        "compute_fps": 290.16,
+        "mean_ms": 3.446,
+        "p95_ms": 5.111,
+        "p99_ms": 6.619,
+        "ground_updates": 0,
+        "sync_embeddings_indexed": 0,
+        "async_embeddings_indexed": 0,
+        "embeddings_indexed_total": 0,
+        "async_embed_stats": {
+          "running": true,
+          "submitted": 1,
+          "dropped": 0,
+          "completed": 1,
+          "failed": 0,
+          "indexed_total": 0,
+          "queue_depth": 0,
+          "mean_embed_ms": 0.141
+        }
+      },
+      "realtime_30fps_paced": {
+        "frames_measured": 149,
+        "elapsed_sec": 4.97,
+        "wall_fps": 29.98,
+        "compute_fps": 294.04,
+        "mean_ms": 3.401,
+        "p95_ms": 5.876,
+        "p99_ms": 8.742,
+        "ground_updates": 3,
+        "sync_embeddings_indexed": 0,
+        "async_embeddings_indexed": 4,
+        "embeddings_indexed_total": 4,
+        "async_embed_stats": {
+          "running": true,
+          "submitted": 4,
+          "dropped": 0,
+          "completed": 4,
+          "failed": 0,
+          "indexed_total": 4,
+          "queue_depth": 0,
+          "mean_embed_ms": 456.298
+        }
+      }
+    },
+    "openvino_512_async_embed": {
+      "vision_model": "data/models/owlvit_base_patch32_512_vision.xml",
+      "imgsz_hw": [
+        512,
+        512
+      ],
+      "keyframe_ms": 249.86,
+      "keyframe_fps": 4.0,
+      "mean_top1_iou_vs_pytorch_768": 0.5433,
+      "min_top1_iou_vs_pytorch_768": 0.2503,
+      "gpu_vram_mb": 0,
+      "unpaced": {
+        "frames_measured": 299,
+        "elapsed_sec": 0.972,
+        "wall_fps": 307.59,
+        "compute_fps": 308.47,
+        "mean_ms": 3.242,
+        "p95_ms": 4.864,
+        "p99_ms": 6.639,
+        "ground_updates": 0,
+        "sync_embeddings_indexed": 0,
+        "async_embeddings_indexed": 0,
+        "embeddings_indexed_total": 0,
+        "async_embed_stats": {
+          "running": true,
+          "submitted": 1,
+          "dropped": 0,
+          "completed": 1,
+          "failed": 0,
+          "indexed_total": 0,
+          "queue_depth": 0,
+          "mean_embed_ms": 0.035
+        }
+      },
+      "realtime_30fps_paced": {
+        "frames_measured": 149,
+        "elapsed_sec": 4.97,
+        "wall_fps": 29.98,
+        "compute_fps": 267.16,
+        "mean_ms": 3.743,
+        "p95_ms": 6.119,
+        "p99_ms": 7.172,
+        "ground_updates": 16,
+        "sync_embeddings_indexed": 0,
+        "async_embeddings_indexed": 2,
+        "embeddings_indexed_total": 2,
+        "async_embed_stats": {
+          "running": true,
+          "submitted": 17,
+          "dropped": 0,
+          "completed": 17,
+          "failed": 0,
+          "indexed_total": 2,
+          "queue_depth": 0,
+          "mean_embed_ms": 53.534
+        }
+      }
+    }
+  },
+  "rtx5060_4k_vn_traffic": {
+    "clip": "../smart-traffic-vn/runs/demo/clip_dense_105650_58s_83s.mp4",
+    "frame_hw": [
+      2160,
+      3840
+    ],
+    "baseline_nvml_vram_mb": 3396,
+    "peak_nvml_vram_mb": 6043,
+    "runs": {
+      "wave7_baseline": {
+        "frames_measured": 199,
+        "elapsed_sec": 8.2,
+        "wall_fps": 24.27,
+        "compute_fps": 24.27,
+        "fps": 24.27,
+        "mean_ms": 41.201,
+        "p95_ms": 65.09,
+        "p99_ms": 85.342,
+        "ground_updates": 39,
+        "embeddings_indexed": 234
+      },
+      "wave9a_cmc480_async_embed": {
+        "frames_measured": 199,
+        "elapsed_sec": 1.613,
+        "wall_fps": 123.38,
+        "compute_fps": 123.5,
+        "mean_ms": 8.097,
+        "p95_ms": 20.005,
+        "p99_ms": 26.893,
+        "ground_updates": 29,
+        "sync_embeddings_indexed": 0,
+        "async_embeddings_indexed": 174,
+        "embeddings_indexed_total": 174,
+        "async_embed_stats": {
+          "running": true,
+          "submitted": 30,
+          "dropped": 0,
+          "completed": 30,
+          "failed": 0,
+          "indexed_total": 174,
+          "queue_depth": 0,
+          "mean_embed_ms": 28.803
+        }
+      },
+      "wave9a_static_cam_no_cmc": {
+        "frames_measured": 199,
+        "elapsed_sec": 0.17,
+        "wall_fps": 1169.37,
+        "compute_fps": 1172.82,
+        "mean_ms": 0.853,
+        "p95_ms": 5.054,
+        "p99_ms": 8.33,
+        "ground_updates": 0,
+        "sync_embeddings_indexed": 0,
+        "async_embeddings_indexed": 0,
+        "embeddings_indexed_total": 0,
+        "async_embed_stats": {
+          "running": true,
+          "submitted": 1,
+          "dropped": 0,
+          "completed": 1,
+          "failed": 0,
+          "indexed_total": 0,
+          "queue_depth": 0,
+          "mean_embed_ms": 0.66
+        }
+      }
+    }
+  }
+}

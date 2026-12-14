@@ -419,6 +419,9 @@ class PipelineConfig(_StrictModel):
     crop_context_margin: float = Field(default=0.0, ge=0.0, le=0.5)
     max_crops_per_keyframe: int = Field(default=0, ge=0)
     async_grounding: StrictBool = False
+    async_embedding: StrictBool = False
+    cmc_max_width: int = Field(default=480, ge=0)
+    max_async_lag_frames: int = Field(default=24, ge=1)
 
     @field_validator("cam_id")
     @classmethod
@@ -438,6 +441,8 @@ class PipelineConfig(_StrictModel):
         "reindex_cooldown_frames",
         "min_crop_size_px",
         "max_crops_per_keyframe",
+        "cmc_max_width",
+        "max_async_lag_frames",
         mode="before",
     )
     @classmethod

@@ -35,27 +35,33 @@ from ov_analytics.schemas import OpenVocabDetection
 DEFAULT_EDGE_GROUNDER_MODEL = "google/owlvit-base-patch32"
 
 
+_OWLVIT_MEAN_255 = tuple(float(m * 255.0) for m in _OWLV2_MEAN)
+_OWLVIT_STD_NCHW = _OWLV2_STD.reshape(1, 3, 1, 1)
+
+
 def _preprocess_owlvit_bgr_to_nchw(
     frame_bgr: np.ndarray,
     size_hw: tuple[int, int] = (768, 768),
 ) -> np.ndarray:
-    """Resize square, swap BGR->RGB, and CLIP-normalize uint8 frame matching OwlViTProcessor."""
+    """Fast bilinear square resize, swap BGR->RGB, and CLIP-normalize via OpenCV DNN blob."""
     valid_bgr = _validate_owlv2_bgr_frame(frame_bgr, label="frame_bgr")
     th, tw = _validate_owlv2_size_hw(size_hw)
     src_h, src_w = int(valid_bgr.shape[0]), int(valid_bgr.shape[1])
     resized = (
         valid_bgr
         if (src_h == th and src_w == tw)
-        else cv2.resize(valid_bgr, (tw, th), interpolation=cv2.INTER_CUBIC)
+        else cv2.resize(valid_bgr, (tw, th), interpolation=cv2.INTER_LINEAR)
     )
-    rgb = np.empty((th, tw, 3), dtype=np.float32)
-    rgb[..., 0] = resized[..., 2]
-    rgb[..., 1] = resized[..., 1]
-    rgb[..., 2] = resized[..., 0]
-    rgb *= np.float32(1.0 / 255.0)
-    rgb -= _OWLV2_MEAN
-    rgb /= _OWLV2_STD
-    return np.ascontiguousarray(rgb.transpose(2, 0, 1)[None, ...], dtype=np.float32)
+    blob = cv2.dnn.blobFromImage(
+        resized,
+        scalefactor=1.0 / 255.0,
+        size=(tw, th),
+        mean=_OWLVIT_MEAN_255,
+        swapRB=True,
+        crop=False,
+    )
+    blob = np.asarray(blob, dtype=np.float32) / _OWLVIT_STD_NCHW
+    return np.ascontiguousarray(blob, dtype=np.float32)
 
 
 class EdgeOpenVocabAdapter:
@@ -275,6 +281,21 @@ class EdgeOpenVocabAdapter:
         return hasattr(self._model, "image_embedder") and hasattr(self._model, "box_predictor")
 
     def _extract_target_hw(self) -> tuple[int, int]:
+        if self._vision_runner is not None:
+            meta = getattr(self._vision_runner, "metadata", None)
+            if isinstance(meta, dict):
+                hw = meta.get("imgsz_hw")
+                if (
+                    isinstance(hw, (list, tuple))
+                    and len(hw) == 2
+                    and isinstance(hw[0], int)
+                    and not isinstance(hw[0], bool)
+                    and isinstance(hw[1], int)
+                    and not isinstance(hw[1], bool)
+                    and hw[0] > 0
+                    and hw[1] > 0
+                ):
+                    return int(hw[0]), int(hw[1])
         img_proc = getattr(self._processor, "image_processor", None)
         sz = getattr(img_proc, "size", None)
         if isinstance(sz, dict):

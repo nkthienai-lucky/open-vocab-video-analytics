@@ -45,10 +45,12 @@ def main() -> None:
         default=True,
     )
     parser.add_argument("--frames", type=int, default=12)
+    parser.add_argument("--imgsz", type=int, default=768)
     args = parser.parse_args()
 
+    imgsz = int(args.imgsz)
     exporter = EdgeOpenVocabAdapter(model_id=args.model_id, device="cpu", estimated_vram_mb=0)
-    onnx_path = exporter.export_vision_onnx(args.out_onnx, opset=17, imgsz_hw=(768, 768))
+    onnx_path = exporter.export_vision_onnx(args.out_onnx, opset=17, imgsz_hw=(imgsz, imgsz))
 
     ir_xml = onnx_path.with_suffix(".xml")
     if args.export_ir:

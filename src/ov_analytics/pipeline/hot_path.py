@@ -6,6 +6,7 @@ import math
 import threading
 from collections import deque
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -22,6 +23,7 @@ from cv_edge_sdk.tracking.types import RawDetection, TrackOutput
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder, BaseOpenVocabGrounder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
 from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
+from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker, EmbedIndexJob
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
 from ov_analytics.runtime import VramBudgetGovernor
@@ -150,13 +152,22 @@ class HotPathPipeline:
         self._crop_context_margin = float(resolved_margin)
         self._tracker_backend: Literal["auto", "rust", "python"] = tracker_backend
         self._lock = threading.RLock()
+        self._reid_lock = threading.RLock()
         self._track_id_offset = 0
         self._max_emitted_track_id = 0
         self._live_raw_ids: dict[int, int] = {}
         self._last_indexed_frame: dict[int, int] = {}
 
         self._motion_gate = MotionGate(config.motion_gate)
-        self._cmc = SparseFlowCMC(config.cmc) if config.enable_cmc else None
+        if config.enable_cmc:
+            cmc_cfg = (
+                config.cmc.model_copy(update={"downscale": 1.0})
+                if config.cmc_max_width > 0
+                else config.cmc
+            )
+            self._cmc: SparseFlowCMC | None = SparseFlowCMC(cmc_cfg)
+        else:
+            self._cmc = None
         self._reid = (
             AppearanceReIdLinker(
                 cos_threshold=config.reid_cos_threshold,
@@ -174,6 +185,8 @@ class HotPathPipeline:
         self._last_async_prompts: tuple[str, ...] | None = None
         self._cmc_warp_history: deque[tuple[int, np.ndarray | None]] = deque(maxlen=64)
         self._async_grounder: AsyncKeyframeGrounder | None = None
+        self._async_embedder: AsyncEmbedIndexWorker | None = None
+        self._embed_epoch = 0
         self._closed = False
         self._tracker = UnifiedTracker(
             config.tracker,
@@ -183,13 +196,31 @@ class HotPathPipeline:
         self._labels = DynamicLabelRegistry()
 
     def close(self) -> None:
-        """Stop background async grounder worker (if enabled) idempotently."""
+        """Stop background async grounder & embed workers (if enabled) idempotently."""
         with self._lock:
-            self._closed = True
+            with self._reid_lock:
+                self._closed = True
+                self._embed_epoch += 1
             ag = self._async_grounder
+            ae = self._async_embedder
             self._async_grounder = None
+            self._async_embedder = None
         if ag is not None:
             ag.stop()
+        if ae is not None:
+            unpopped = ae.pop_last_error()
+            if unpopped is not None:
+                self._logger.warning(
+                    f"AsyncEmbedIndexWorker had pending error during close(): {unpopped}",
+                    cam_id=self.config.cam_id,
+                )
+            ae.stop()
+
+    def async_embed_stats(self) -> dict[str, Any]:
+        """Return snapshot stats from the background embedding/indexing worker (if active)."""
+        with self._lock:
+            ae = self._async_embedder
+        return ae.stats() if ae is not None else {"running": False, "indexed_total": 0}
 
     def __enter__(self) -> HotPathPipeline:
         return self
@@ -203,10 +234,15 @@ class HotPathPipeline:
             self._motion_gate.reset()
             if self._cmc is not None:
                 self._cmc.reset()
-            if self._reid is not None:
-                self._reid.reset()
             if self._async_grounder is not None:
                 self._async_grounder.reset_pending()
+            if self._async_embedder is not None:
+                self._async_embedder.reset_pending()
+            with self._reid_lock:
+                self._embed_epoch += 1
+                if self._reid is not None:
+                    self._reid.reset()
+                self._last_indexed_frame.clear()
             self._cmc_warp_history.clear()
             self._last_async_prompts = None
             self._async_epoch_min_frame = -1
@@ -214,7 +250,6 @@ class HotPathPipeline:
             self._frames_since_ground = self.config.keyframe_interval
             self._ground_step = 0
             self._live_raw_ids.clear()
-            self._last_indexed_frame.clear()
             self._tracker.reset()
             self._labels = DynamicLabelRegistry()
             self._track_id_offset = self._max_emitted_track_id
@@ -246,45 +281,217 @@ class HotPathPipeline:
             )
         return cleaned
 
+    def _tier_ctx(self, component: Any) -> Any:
+        est = getattr(component, "estimated_vram_mb", None)
+        if not isinstance(est, bool) and isinstance(est, int):
+            if est == 0:
+                return nullcontext()
+            if est > 0:
+                return self._governor.acquire_tier("hot", est)
+        return self._governor.acquire_tier("hot")
+
+    def _estimate_cmc_capped(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        frame_idx: int,
+        ts_ms: int,
+    ) -> np.ndarray | None:
+        if self._cmc is None:
+            return None
+        h, w = frame_bgr.shape[:2]
+        max_w = self.config.cmc_max_width
+        if max_w <= 0:
+            return self._cmc.estimate(
+                frame_bgr,
+                mask_boxes=self._last_foreground_boxes,
+                frame_id=frame_idx,
+                ts_ms=ts_ms,
+            )
+        scale = min(float(self.config.cmc.downscale), float(max_w) / float(max(w, h)))
+        if scale >= 1.0 - 1e-6:
+            return self._cmc.estimate(
+                frame_bgr,
+                mask_boxes=self._last_foreground_boxes,
+                frame_id=frame_idx,
+                ts_ms=ts_ms,
+            )
+        sw = max(16, int(round(w * scale)))
+        sh = max(16, int(round(h * scale)))
+        sx = float(sw) / float(w)
+        sy = float(sh) / float(h)
+        small = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_LINEAR)
+        scaled_masks = [
+            (bx1 * sx, by1 * sy, bx2 * sx, by2 * sy)
+            for bx1, by1, bx2, by2 in self._last_foreground_boxes
+        ]
+        warp = self._cmc.estimate(
+            small,
+            mask_boxes=scaled_masks,
+            frame_id=frame_idx,
+            ts_ms=ts_ms,
+        )
+        full = np.array(warp, dtype=np.float32, copy=True)
+        full[0, 1] *= float(sy / sx)
+        full[0, 2] /= float(sx)
+        full[1, 0] *= float(sx / sy)
+        full[1, 2] /= float(sy)
+        return full
+
+    def _on_async_embed_complete(self, job: EmbedIndexJob, embeddings: np.ndarray) -> int:
+        with self._reid_lock:
+            if self._closed or job.pipeline_epoch != self._embed_epoch:
+                return 0
+            selected_tracks = list(job.selected_tracks)
+            if self._reid is not None:
+                selected_tracks = self._reid.resolve_and_update(
+                    selected_tracks,
+                    embeddings,
+                    frame_idx=job.frame_idx,
+                    frame_wh=job.frame_wh,
+                    live_raw_ids=job.live_offset_ids,
+                    unencoded_active_tracks=job.unencoded_active,
+                )
+            if not selected_tracks:
+                return 0
+            for trk in selected_tracks:
+                self._last_indexed_frame[int(trk.track_id)] = job.frame_idx
+        batch_items = [
+            ObservationBatchItem(
+                track_id=trk.track_id,
+                cam_id=self.config.cam_id,
+                class_label=lbl,
+                frame_idx=job.frame_idx,
+                ts_ms=job.ts_ms,
+                bbox_xyxy=trk.xyxy,
+                conf=trk.conf,
+                embedding=emb,
+            )
+            for trk, lbl, emb in zip(selected_tracks, job.class_labels, embeddings, strict=True)
+        ]
+        return len(self._index.upsert_observations_batch(batch_items))
+
+    def _crop_box_for_track(
+        self, trk: TrackOutput, frame_hw: tuple[int, int]
+    ) -> tuple[int, int, int, int] | None:
+        h, w = frame_hw
+        min_px = self.config.min_crop_size_px
+        x1_f, y1_f, x2_f, y2_f = (float(v) for v in trk.xyxy)
+        bw = max(0.0, x2_f - x1_f)
+        bh = max(0.0, y2_f - y1_f)
+        if self._crop_context_margin > 0.0 and bw > 0.0 and bh > 0.0:
+            pad_x = 0.5 * self._crop_context_margin * bw
+            pad_y = 0.5 * self._crop_context_margin * bh
+            x1_f -= pad_x
+            y1_f -= pad_y
+            x2_f += pad_x
+            y2_f += pad_y
+        x1 = max(0, min(w, int(round(x1_f))))
+        y1 = max(0, min(h, int(round(y1_f))))
+        x2 = max(0, min(w, int(round(x2_f))))
+        y2 = max(0, min(h, int(round(y2_f))))
+        if (x2 - x1) < min_px or (y2 - y1) < min_px:
+            return None
+        return (x1, y1, x2, y2)
+
+    def _slice_if_sharp(
+        self, frame_bgr: np.ndarray, box: tuple[int, int, int, int]
+    ) -> np.ndarray | None:
+        x1, y1, x2, y2 = box
+        crop = frame_bgr[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        min_blur = self.config.min_crop_blur_var
+        if min_blur > 0.0:
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            if float(cv2.Laplacian(gray, cv2.CV_32F).var()) < min_blur:
+                return None
+        return crop
+
     def _extract_valid_crops(
         self,
         frame_bgr: np.ndarray,
         tracks: Sequence[TrackOutput],
     ) -> tuple[list[TrackOutput], list[np.ndarray]]:
         h, w = frame_bgr.shape[:2]
-        min_px = self.config.min_crop_size_px
-        min_blur = self.config.min_crop_blur_var
         valid_tracks: list[TrackOutput] = []
         crops: list[np.ndarray] = []
         for trk in tracks:
             if trk.time_since_update > 0:
                 continue
-            x1_f, y1_f, x2_f, y2_f = (float(v) for v in trk.xyxy)
-            bw = max(0.0, x2_f - x1_f)
-            bh = max(0.0, y2_f - y1_f)
-            if self._crop_context_margin > 0.0 and bw > 0.0 and bh > 0.0:
-                pad_x = 0.5 * self._crop_context_margin * bw
-                pad_y = 0.5 * self._crop_context_margin * bh
-                x1_f -= pad_x
-                y1_f -= pad_y
-                x2_f += pad_x
-                y2_f += pad_y
-            x1 = max(0, min(w, int(round(x1_f))))
-            y1 = max(0, min(h, int(round(y1_f))))
-            x2 = max(0, min(w, int(round(x2_f))))
-            y2 = max(0, min(h, int(round(y2_f))))
-            if (x2 - x1) < min_px or (y2 - y1) < min_px:
+            box = self._crop_box_for_track(trk, (h, w))
+            if box is None:
                 continue
-            crop = frame_bgr[y1:y2, x1:x2]
-            if crop.size == 0:
+            crop = self._slice_if_sharp(frame_bgr, box)
+            if crop is None:
                 continue
-            if min_blur > 0.0:
-                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-                if float(cv2.Laplacian(gray, cv2.CV_64F).var()) < min_blur:
-                    continue
             valid_tracks.append(trk)
             crops.append(crop)
         return valid_tracks, crops
+
+    def _select_and_extract_crops(
+        self,
+        frame_bgr: np.ndarray,
+        tracks: Sequence[TrackOutput],
+        frame_idx: int,
+    ) -> tuple[list[TrackOutput], list[np.ndarray], list[TrackOutput]]:
+        """Rank cooldown-eligible tracks BEFORE slicing & running CV_32F Laplacian blur checks."""
+        h, w = frame_bgr.shape[:2]
+        cooldown = self.config.reindex_cooldown_frames
+        crop_cap = self.config.max_crops_per_keyframe
+
+        eligible: list[tuple[TrackOutput, tuple[int, int, int, int], bool]] = []
+        unencoded_active: list[TrackOutput] = []
+
+        for trk in tracks:
+            if trk.time_since_update > 0:
+                continue
+            box = self._crop_box_for_track(trk, (h, w))
+            if box is None:
+                continue
+
+            with self._reid_lock:
+                is_unknown = self._reid is not None and not self._reid.has_mapping(trk.track_id)
+                cid = (
+                    self._reid.canonical_id_for(trk.track_id)
+                    if self._reid is not None
+                    else trk.track_id
+                )
+            due_refresh = (
+                cooldown <= 0
+                or is_unknown
+                or (frame_idx - self._last_indexed_frame.get(cid, -(10**9))) >= cooldown
+            )
+            if due_refresh:
+                eligible.append((trk, box, is_unknown))
+            else:
+                unencoded_active.append(trk)
+
+        if crop_cap > 0 and len(eligible) > crop_cap:
+
+            def _priority(
+                item: tuple[TrackOutput, tuple[int, int, int, int], bool],
+            ) -> tuple[int, float]:
+                trk, (bx1, by1, bx2, by2), unk = item
+                area = max(1.0, float((bx2 - bx1) * (by2 - by1)))
+                return (1 if unk else 0, float(trk.conf) * math.sqrt(area))
+
+            eligible.sort(key=_priority, reverse=True)
+
+        selected_tracks: list[TrackOutput] = []
+        selected_crops: list[np.ndarray] = []
+        for idx_i, (trk, box, _unk) in enumerate(eligible):
+            if crop_cap > 0 and len(selected_tracks) >= crop_cap:
+                for rem_trk, _rem_box, _rem_unk in eligible[idx_i:]:
+                    unencoded_active.append(rem_trk)
+                break
+            crop = self._slice_if_sharp(frame_bgr, box)
+            if crop is None:
+                continue
+            selected_tracks.append(trk)
+            selected_crops.append(crop)
+
+        return selected_tracks, selected_crops, unencoded_active
 
     def process_frame(
         self,
@@ -300,17 +507,21 @@ class HotPathPipeline:
         with self._lock:
             if self._closed:
                 raise ov_error("CV_GROUND_002", "HotPathPipeline has been closed")
+            if self._async_embedder is not None:
+                embed_err = self._async_embedder.pop_last_error()
+                if embed_err is not None:
+                    raise embed_err
             gate_decision = self._motion_gate.evaluate(frame.frame_bgr)
             affine_warp: np.ndarray | None = None
             if self._cmc is not None and gate_decision.reason != "static_skip":
-                affine_warp = self._cmc.estimate(
+                affine_warp = self._estimate_cmc_capped(
                     frame.frame_bgr,
-                    mask_boxes=self._last_foreground_boxes,
-                    frame_id=frame.frame_idx,
+                    frame_idx=frame.frame_idx,
                     ts_ms=frame.ts_ms,
                 )
             if self._reid is not None and affine_warp is not None:
-                self._reid.warp_lost_boxes(affine_warp)
+                with self._reid_lock:
+                    self._reid.warp_lost_boxes(affine_warp)
 
             effective_stride = self.config.keyframe_interval
             if self.config.adaptive_keyframe_stride:
@@ -362,8 +573,21 @@ class HotPathPipeline:
                 worker_err = self._async_grounder.pop_last_error()
                 if worker_err is not None:
                     raise worker_err
+                if self._async_embedder is not None:
+                    embed_err = self._async_embedder.pop_last_error()
+                    if embed_err is not None:
+                        raise embed_err
 
                 async_res: AsyncGroundResult | None = self._async_grounder.poll_result()
+                if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
+                    lag_frames = frame.frame_idx - async_res.frame_idx
+                    if lag_frames > self.config.max_async_lag_frames:
+                        self._logger.warning(
+                            "Dropping stale async detection batch exceeding max_async_lag_frames",
+                            cam_id=self.config.cam_id,
+                            frame_id=frame.frame_idx,
+                        )
+                        async_res = None
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
                     ran_grounder = True
                     self._ground_step += 1
@@ -420,7 +644,7 @@ class HotPathPipeline:
                 self._frames_since_ground = 0
                 self._ground_step += 1
                 self._last_async_prompts = tuple(valid_prompts)
-                with self._governor.acquire_tier("hot"):
+                with self._tier_ctx(self._grounder):
                     detections = self._grounder.ground(
                         frame.frame_bgr,
                         valid_prompts,
@@ -468,60 +692,10 @@ class HotPathPipeline:
             )
 
             if ran_grounder:
-                valid_tracks, crops = self._extract_valid_crops(frame.frame_bgr, tracks)
+                selected_tracks, selected_crops, unencoded_active = self._select_and_extract_crops(
+                    frame.frame_bgr, tracks, frame.frame_idx
+                )
                 cooldown = self.config.reindex_cooldown_frames
-                selected_tracks: list[TrackOutput] = []
-                selected_crops: list[np.ndarray] = []
-                selected_unknown: list[bool] = []
-                unencoded_active: list[TrackOutput] = []
-
-                for trk, crop in zip(valid_tracks, crops, strict=True):
-                    is_unknown = self._reid is not None and not self._reid.has_mapping(trk.track_id)
-                    if cooldown <= 0:
-                        selected_tracks.append(trk)
-                        selected_crops.append(crop)
-                        selected_unknown.append(is_unknown)
-                        continue
-                    cid = (
-                        self._reid.canonical_id_for(trk.track_id)
-                        if self._reid is not None
-                        else trk.track_id
-                    )
-                    due_refresh = (
-                        frame.frame_idx - self._last_indexed_frame.get(cid, -(10**9))
-                    ) >= cooldown
-                    if is_unknown or due_refresh:
-                        selected_tracks.append(trk)
-                        selected_crops.append(crop)
-                        selected_unknown.append(is_unknown)
-                    else:
-                        unencoded_active.append(trk)
-
-                crop_cap = self.config.max_crops_per_keyframe
-                if crop_cap > 0 and len(selected_tracks) > crop_cap:
-
-                    def _crop_priority(idx_i: int) -> tuple[int, float]:
-                        box = selected_tracks[idx_i].xyxy
-                        area = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
-                        return (
-                            1 if selected_unknown[idx_i] else 0,
-                            float(selected_tracks[idx_i].conf) * math.sqrt(area),
-                        )
-
-                    ranked = sorted(range(len(selected_tracks)), key=_crop_priority, reverse=True)
-                    keep_set = set(ranked[:crop_cap])
-                    kept_tracks: list[TrackOutput] = []
-                    kept_crops: list[np.ndarray] = []
-                    for idx_i, (trk, crop) in enumerate(
-                        zip(selected_tracks, selected_crops, strict=True)
-                    ):
-                        if idx_i in keep_set:
-                            kept_tracks.append(trk)
-                            kept_crops.append(crop)
-                        else:
-                            unencoded_active.append(trk)
-                    selected_tracks = kept_tracks
-                    selected_crops = kept_crops
 
                 active_now_raw_ids = {
                     int(t.track_id) + self._track_id_offset
@@ -537,19 +711,63 @@ class HotPathPipeline:
                     if (rid + self._track_id_offset) in active_now_raw_ids
                     and (rid + self._track_id_offset) not in encoded_or_unencoded_ids
                 ]
-                if selected_crops:
-                    with self._governor.acquire_tier("hot"):
+                if self.config.async_embedding and (selected_crops or self._reid is not None):
+                    if self._async_embedder is None:
+                        self._async_embedder = AsyncEmbedIndexWorker(
+                            self._encoder,
+                            self._on_async_embed_complete,
+                            governor=self._governor,
+                        )
+                        self._async_embedder.start()
+                    class_labels = tuple(
+                        self._labels.label_for(trk.class_id) for trk in selected_tracks
+                    )
+                    with self._reid_lock:
+                        pipeline_epoch = self._embed_epoch
+                        accepted = self._async_embedder.submit(
+                            frame_idx=frame.frame_idx,
+                            ts_ms=frame.ts_ms,
+                            frame_wh=(w, h),
+                            selected_tracks=selected_tracks,
+                            selected_crops=selected_crops,
+                            unencoded_active=unencoded_active,
+                            live_offset_ids=live_offset_ids,
+                            class_labels=class_labels,
+                            pipeline_epoch=pipeline_epoch,
+                        )
+                        if accepted:
+                            for trk in selected_tracks:
+                                cid = (
+                                    self._reid.canonical_id_for(trk.track_id)
+                                    if self._reid is not None
+                                    else trk.track_id
+                                )
+                                self._last_indexed_frame[int(cid)] = frame.frame_idx
+                        if self._reid is not None:
+                            tracks = self._reid.remap_tracks(tracks)
+                    if len(self._last_indexed_frame) > 4096:
+                        with self._reid_lock:
+                            prune_before = frame.frame_idx - max(cooldown * 4, 500)
+                            for k in [
+                                cid
+                                for cid, lf in self._last_indexed_frame.items()
+                                if lf < prune_before
+                            ]:
+                                self._last_indexed_frame.pop(k, None)
+                elif selected_crops:
+                    with self._tier_ctx(self._encoder):
                         embeddings = self._encoder.encode_crops(selected_crops)
                     if self._reid is not None:
-                        selected_tracks = self._reid.resolve_and_update(
-                            selected_tracks,
-                            embeddings,
-                            frame_idx=frame.frame_idx,
-                            frame_wh=(w, h),
-                            live_raw_ids=live_offset_ids,
-                            unencoded_active_tracks=unencoded_active,
-                        )
-                        tracks = self._reid.remap_tracks(tracks)
+                        with self._reid_lock:
+                            selected_tracks = self._reid.resolve_and_update(
+                                selected_tracks,
+                                embeddings,
+                                frame_idx=frame.frame_idx,
+                                frame_wh=(w, h),
+                                live_raw_ids=live_offset_ids,
+                                unencoded_active_tracks=unencoded_active,
+                            )
+                            tracks = self._reid.remap_tracks(tracks)
                     batch_items = [
                         ObservationBatchItem(
                             track_id=trk.track_id,
@@ -564,26 +782,31 @@ class HotPathPipeline:
                         for trk, emb in zip(selected_tracks, embeddings, strict=True)
                     ]
                     indexed_count = len(self._index.upsert_observations_batch(batch_items))
-                    for trk in selected_tracks:
-                        self._last_indexed_frame[int(trk.track_id)] = frame.frame_idx
-                    if len(self._last_indexed_frame) > 4096:
-                        prune_before = frame.frame_idx - max(cooldown * 4, 500)
-                        for k in [
-                            cid for cid, lf in self._last_indexed_frame.items() if lf < prune_before
-                        ]:
-                            self._last_indexed_frame.pop(k, None)
+                    with self._reid_lock:
+                        for trk in selected_tracks:
+                            self._last_indexed_frame[int(trk.track_id)] = frame.frame_idx
+                        if len(self._last_indexed_frame) > 4096:
+                            prune_before = frame.frame_idx - max(cooldown * 4, 500)
+                            for k in [
+                                cid
+                                for cid, lf in self._last_indexed_frame.items()
+                                if lf < prune_before
+                            ]:
+                                self._last_indexed_frame.pop(k, None)
                 elif self._reid is not None:
-                    self._reid.resolve_and_update(
-                        [],
-                        np.empty((0, self.config.embedding_dim), dtype=np.float32),
-                        frame_idx=frame.frame_idx,
-                        frame_wh=(w, h),
-                        live_raw_ids=live_offset_ids,
-                        unencoded_active_tracks=unencoded_active,
-                    )
-                    tracks = self._reid.remap_tracks(tracks)
+                    with self._reid_lock:
+                        self._reid.resolve_and_update(
+                            [],
+                            np.empty((0, self.config.embedding_dim), dtype=np.float32),
+                            frame_idx=frame.frame_idx,
+                            frame_wh=(w, h),
+                            live_raw_ids=live_offset_ids,
+                            unencoded_active_tracks=unencoded_active,
+                        )
+                        tracks = self._reid.remap_tracks(tracks)
             elif self._reid is not None:
-                tracks = self._reid.remap_tracks(tracks)
+                with self._reid_lock:
+                    tracks = self._reid.remap_tracks(tracks)
 
             if tracks:
                 self._max_emitted_track_id = max(
@@ -686,6 +909,7 @@ class HotPathPipeline:
         motion_skips = 0
         tracks_emitted = 0
         embeddings_indexed = 0
+        async_start_indexed = int(self.async_embed_stats().get("indexed_total", 0))
 
         for frame in source:
             if max_frames is not None and frames_read >= max_frames:
@@ -698,6 +922,16 @@ class HotPathPipeline:
                 motion_skips += 1
             tracks_emitted += len(res.tracks)
             embeddings_indexed += res.indexed_count
+
+        with self._lock:
+            ae = self._async_embedder
+        if ae is not None:
+            ae.drain(timeout_sec=5.0)
+            embed_err = ae.pop_last_error()
+            if embed_err is not None:
+                raise embed_err
+            async_end_indexed = int(ae.stats().get("indexed_total", 0))
+            embeddings_indexed += max(0, async_end_indexed - async_start_indexed)
 
         return HotPathSummary(
             frames_read=frames_read,

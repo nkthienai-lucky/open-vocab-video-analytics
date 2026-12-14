@@ -105,25 +105,28 @@ def _preprocess_owlv2_bgr_to_cuda_tensor(
     mean_t: Any | None = None,
     std_t: Any | None = None,
 ) -> Any:
-    """Upload uint8 BGR frame to GPU and perform pad/resize/RGB/CLIP-norm via Torch ops."""
+    """Upload uint8 BGR frame to GPU and resize-before-pad + RGB/CLIP-norm via Torch ops."""
     valid_bgr = _validate_owlv2_bgr_frame(frame_bgr, label="frame_bgr")
     th, tw = _validate_owlv2_size_hw(size_hw)
     h, w = int(valid_bgr.shape[0]), int(valid_bgr.shape[1])
-    side = max(h, w)
 
     raw_gpu = torch_mod.from_numpy(np.ascontiguousarray(valid_bgr)).to(device=device)
     rgb_nchw = raw_gpu.flip(-1).permute(2, 0, 1).unsqueeze(0).to(dtype=torch_mod.float32)
-    if h != side or w != side:
-        rgb_nchw = torch_mod.nn.functional.pad(
-            rgb_nchw, (0, side - w, 0, side - h), mode="constant", value=128.0
-        )
-    if side != th or side != tw:
+
+    scale = min(float(th) / float(h), float(tw) / float(w))
+    new_h = max(1, min(th, int(round(h * scale))))
+    new_w = max(1, min(tw, int(round(w * scale))))
+    if new_h != h or new_w != w:
         rgb_nchw = torch_mod.nn.functional.interpolate(
             rgb_nchw,
-            size=(th, tw),
+            size=(new_h, new_w),
             mode="bilinear",
             align_corners=False,
-            antialias=(side > max(th, tw)),
+            antialias=(h > new_h or w > new_w),
+        )
+    if new_h != th or new_w != tw:
+        rgb_nchw = torch_mod.nn.functional.pad(
+            rgb_nchw, (0, tw - new_w, 0, th - new_h), mode="constant", value=128.0
         )
     if mean_t is None:
         mean_t = torch_mod.tensor(
