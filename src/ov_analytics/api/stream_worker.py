@@ -70,6 +70,10 @@ class RtspStreamManager:
         max_buffered_frames: int = 32,
         max_consecutive_retryable_errors: int = 8,
         retry_backoff_sec: float = 0.25,
+        auto_reconnect: bool = False,
+        max_reconnect_attempts: int | None = None,
+        reconnect_initial_backoff_sec: float = 0.5,
+        reconnect_max_backoff_sec: float = 30.0,
         logger: StructuredLogger | None = None,
     ) -> None:
         if isinstance(max_buffered_frames, bool) or max_buffered_frames < 1:
@@ -84,6 +88,34 @@ class RtspStreamManager:
             )
         if max_frames is not None and (isinstance(max_frames, bool) or max_frames < 1):
             raise ValueError(f"max_frames must be >= 1 when set, got {max_frames!r}")
+        if max_reconnect_attempts is not None and (
+            isinstance(max_reconnect_attempts, bool)
+            or not isinstance(max_reconnect_attempts, int)
+            or max_reconnect_attempts < 1
+        ):
+            raise ValueError(
+                f"max_reconnect_attempts must be >= 1 when set, got {max_reconnect_attempts!r}"
+            )
+        if (
+            isinstance(reconnect_initial_backoff_sec, bool)
+            or not isinstance(reconnect_initial_backoff_sec, (int, float))
+            or not math.isfinite(float(reconnect_initial_backoff_sec))
+            or float(reconnect_initial_backoff_sec) <= 0.0
+        ):
+            raise ValueError(
+                "reconnect_initial_backoff_sec must be finite > 0.0, got "
+                f"{reconnect_initial_backoff_sec!r}"
+            )
+        if (
+            isinstance(reconnect_max_backoff_sec, bool)
+            or not isinstance(reconnect_max_backoff_sec, (int, float))
+            or not math.isfinite(float(reconnect_max_backoff_sec))
+            or float(reconnect_max_backoff_sec) < float(reconnect_initial_backoff_sec)
+        ):
+            raise ValueError(
+                "reconnect_max_backoff_sec must be finite >= reconnect_initial_backoff_sec, got "
+                f"{reconnect_max_backoff_sec!r}"
+            )
 
         self._source = source
         self._pipeline = pipeline
@@ -100,6 +132,10 @@ class RtspStreamManager:
         self._max_frames = max_frames
         self._max_consecutive_retryable_errors = int(max_consecutive_retryable_errors)
         self._retry_backoff_sec = max(0.01, float(retry_backoff_sec))
+        self._auto_reconnect = bool(auto_reconnect)
+        self._max_reconnect_attempts = max_reconnect_attempts
+        self._reconnect_initial_backoff_sec = float(reconnect_initial_backoff_sec)
+        self._reconnect_max_backoff_sec = float(reconnect_max_backoff_sec)
         self._logger = (
             logger
             if logger is not None
@@ -110,6 +146,8 @@ class RtspStreamManager:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._running = False
+        self._reconnecting = False
+        self._reconnect_count = 0
         self._buffer: deque[np.ndarray] = deque(maxlen=int(max_buffered_frames))
 
         self._frames_processed = 0
@@ -207,102 +245,167 @@ class RtspStreamManager:
                     if self._thread is thread:
                         self._thread = None
 
+    def _compute_reconnect_delay_sec(self, attempt: int) -> float:
+        exp = min(max(0, int(attempt) - 1), 60)
+        return min(
+            self._reconnect_max_backoff_sec,
+            self._reconnect_initial_backoff_sec * (2.0**exp),
+        )
+
     def _run_loop(self) -> None:
         """Worker thread owns source.open(), read() loop, and source.close()."""
+        attempt = 0
+        opened_once = False
         try:
-            self._source.open()
             while not self._stop_event.is_set():
                 with self._lock:
                     if self._max_frames is not None and self._frames_processed >= self._max_frames:
                         break
-                    prompts = self._prompts
-                    threshold = self._score_threshold
 
-                frame = self._source.read()
-                if frame is None:
-                    break
-
-                t0 = time.monotonic()
+                fatal_stop = False
+                disconnect_reason: str | None = None
                 try:
-                    res = self._pipeline.process_frame(
-                        frame,
-                        prompts,
-                        score_threshold=threshold,
-                    )
+                    self._source.open()
+                    if opened_once:
+                        self._pipeline.reset_tracking()
+                    opened_once = True
+
+                    while not self._stop_event.is_set():
+                        with self._lock:
+                            if (
+                                self._max_frames is not None
+                                and self._frames_processed >= self._max_frames
+                            ):
+                                fatal_stop = True
+                                break
+                            prompts = self._prompts
+                            threshold = self._score_threshold
+
+                        frame = self._source.read()
+                        if frame is None:
+                            disconnect_reason = "Source read returned None (EOF/disconnect)"
+                            break
+
+                        t0 = time.monotonic()
+                        try:
+                            res = self._pipeline.process_frame(
+                                frame,
+                                prompts,
+                                score_threshold=threshold,
+                            )
+                        except AppError as exc:
+                            safe_err = str(scrub_ov_secrets(str(exc)))
+                            is_retryable = exc.code_str in _RETRYABLE_LOOP_ERRORS
+                            with self._lock:
+                                self._last_error = safe_err
+                                self._error_counts[exc.code_str] = (
+                                    self._error_counts.get(exc.code_str, 0) + 1
+                                )
+                                if is_retryable:
+                                    self._consecutive_errors += 1
+                                    exceeded = (
+                                        self._consecutive_errors
+                                        > self._max_consecutive_retryable_errors
+                                    )
+                                else:
+                                    exceeded = True
+                            self._logger.warning(
+                                f"Stream frame processing error ({exc.code_str}): {safe_err}",
+                                cam_id=self._pipeline.config.cam_id,
+                                frame_id=frame.frame_idx,
+                                error_code=exc.code_str,
+                            )
+                            if exceeded:
+                                fatal_stop = True
+                                break
+                            if self._stop_event.wait(self._retry_backoff_sec):
+                                fatal_stop = True
+                                break
+                            continue
+                        except Exception as exc:
+                            safe_err = str(scrub_ov_secrets(f"Unhandled stream failure: {exc}"))
+                            with self._lock:
+                                self._last_error = safe_err
+                            self._logger.error(
+                                safe_err,
+                                cam_id=self._pipeline.config.cam_id,
+                                frame_id=frame.frame_idx,
+                                error_code="CV_QUERY_002",
+                            )
+                            fatal_stop = True
+                            break
+
+                        dt = time.monotonic() - t0
+                        attempt = 0
+                        with self._lock:
+                            self._consecutive_errors = 0
+                            self._reconnecting = False
+                            self._total_compute_sec += dt
+                            self._frames_processed += 1
+                            if res.ran_grounder:
+                                self._keyframe_ground_calls += 1
+                            if res.gate_reason == "static_skip":
+                                self._motion_skips += 1
+                            self._embeddings_indexed += res.indexed_count
+                            self._last_frame_idx = res.frame_idx
+                            self._last_ts_ms = res.ts_ms
+                            self._buffer.append(frame.frame_bgr.copy())
                 except AppError as exc:
                     safe_err = str(scrub_ov_secrets(str(exc)))
-                    is_retryable = exc.code_str in _RETRYABLE_LOOP_ERRORS
+                    disconnect_reason = safe_err
                     with self._lock:
+                        self._consecutive_errors += 1
                         self._last_error = safe_err
                         self._error_counts[exc.code_str] = (
                             self._error_counts.get(exc.code_str, 0) + 1
                         )
-                        if is_retryable:
-                            self._consecutive_errors += 1
-                            exceeded = (
-                                self._consecutive_errors > self._max_consecutive_retryable_errors
-                            )
-                        else:
-                            exceeded = True
-                    self._logger.warning(
-                        f"Stream frame processing error ({exc.code_str}): {safe_err}",
+                    self._logger.error(
+                        safe_err,
                         cam_id=self._pipeline.config.cam_id,
-                        frame_id=frame.frame_idx,
                         error_code=exc.code_str,
                     )
-                    if exceeded:
-                        break
-                    if self._stop_event.wait(self._retry_backoff_sec):
-                        break
-                    continue
                 except Exception as exc:
-                    safe_err = str(scrub_ov_secrets(f"Unhandled stream failure: {exc}"))
+                    safe_err = str(scrub_ov_secrets(f"Stream source failure: {exc}"))
+                    disconnect_reason = safe_err
                     with self._lock:
+                        self._consecutive_errors += 1
                         self._last_error = safe_err
                     self._logger.error(
                         safe_err,
                         cam_id=self._pipeline.config.cam_id,
-                        frame_id=frame.frame_idx,
-                        error_code="CV_QUERY_002",
+                        error_code="CV_INGEST_001",
                     )
+                finally:
+                    with suppress(Exception):
+                        self._source.close()
+
+                if fatal_stop or self._stop_event.is_set() or not self._auto_reconnect:
                     break
 
-                dt = time.monotonic() - t0
+                attempt += 1
+                if (
+                    self._max_reconnect_attempts is not None
+                    and attempt > self._max_reconnect_attempts
+                ):
+                    break
+
+                delay = self._compute_reconnect_delay_sec(attempt)
                 with self._lock:
-                    self._consecutive_errors = 0
-                    self._total_compute_sec += dt
-                    self._frames_processed += 1
-                    if res.ran_grounder:
-                        self._keyframe_ground_calls += 1
-                    if res.gate_reason == "static_skip":
-                        self._motion_skips += 1
-                    self._embeddings_indexed += res.indexed_count
-                    self._last_frame_idx = res.frame_idx
-                    self._last_ts_ms = res.ts_ms
-                    self._buffer.append(frame.frame_bgr.copy())
-        except AppError as exc:
-            safe_err = str(scrub_ov_secrets(str(exc)))
-            with self._lock:
-                self._last_error = safe_err
-                self._error_counts[exc.code_str] = self._error_counts.get(exc.code_str, 0) + 1
-            self._logger.error(
-                safe_err,
-                cam_id=self._pipeline.config.cam_id,
-                error_code=exc.code_str,
-            )
-        except Exception as exc:
-            safe_err = str(scrub_ov_secrets(f"Stream source failure: {exc}"))
-            with self._lock:
-                self._last_error = safe_err
-            self._logger.error(
-                safe_err,
-                cam_id=self._pipeline.config.cam_id,
-                error_code="CV_INGEST_001",
-            )
+                    self._reconnect_count += 1
+                    self._reconnecting = True
+                self._logger.warning(
+                    f"Reconnecting stream (attempt={attempt}, delay={delay:.2f}s): "
+                    f"{disconnect_reason or 'stream ended'}",
+                    cam_id=self._pipeline.config.cam_id,
+                    error_code="CV_INGEST_001",
+                )
+                if self._stop_event.wait(delay):
+                    break
         finally:
             with suppress(Exception):
                 self._source.close()
             with self._lock:
+                self._reconnecting = False
                 self._running = False
                 self._stopped_monotonic = time.monotonic()
 
@@ -346,6 +449,8 @@ class RtspStreamManager:
                 "last_ts_ms": self._last_ts_ms,
                 "buffered_frames": len(self._buffer),
                 "consecutive_errors": self._consecutive_errors,
+                "reconnect_count": self._reconnect_count,
+                "reconnecting": self._reconnecting,
                 "error_counts": dict(self._error_counts),
                 "last_error": (
                     str(scrub_ov_secrets(self._last_error))

@@ -108,6 +108,7 @@ class SemanticVideoIndex:
         siglip_logit_scale: float = 10.0,
         siglip_logit_bias: float = -2.0,
         gallery_backend: Literal["auto", "rust", "python"] = "auto",
+        retention_max_observations: int | None = None,
     ) -> None:
         if isinstance(embedding_dim, bool) or embedding_dim <= 0:
             raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
@@ -119,10 +120,20 @@ class SemanticVideoIndex:
             raise ValueError(f"siglip_logit_scale must be finite > 0, got {siglip_logit_scale!r}")
         if isinstance(siglip_logit_bias, bool) or not math.isfinite(siglip_logit_bias):
             raise ValueError(f"siglip_logit_bias must be finite, got {siglip_logit_bias!r}")
+        if retention_max_observations is not None and (
+            isinstance(retention_max_observations, bool)
+            or not isinstance(retention_max_observations, int)
+            or retention_max_observations < 1
+        ):
+            raise ValueError(
+                "retention_max_observations must be strict int >= 1 when set, got "
+                f"{retention_max_observations!r}"
+            )
 
         self._dim = int(embedding_dim)
         self._logit_scale = float(siglip_logit_scale)
         self._logit_bias = float(siglip_logit_bias)
+        self._retention_max_observations = retention_max_observations
         self._lock = threading.RLock()
         self._gallery = VectorGallery(
             dim=self._dim,
@@ -244,7 +255,7 @@ class SemanticVideoIndex:
                 "Embedding contains NaN or Inf values",
                 details={"expected_dim": self._dim},
             )
-        if float(np.linalg.norm(arr.astype(np.float64))) < 1e-12:
+        if float(np.linalg.norm(arr.astype(np.float64))) < 1e-6:
             raise ov_error(
                 "CV_QUERY_002",
                 "Embedding norm must be non-zero",
@@ -292,56 +303,64 @@ class SemanticVideoIndex:
             obs_uid = f"{item.cam_id}:{item.track_id}:{item.frame_idx}"
             validated.append((track_uid, obs_uid, item, emb_arr))
 
-        obs_uids: list[str] = []
-        with self._lock, self._db.transaction():
-            for track_uid, obs_uid, item, _emb_arr in validated:
-                exists = self._db.fetchone(
-                    "SELECT 1 FROM observations WHERE uid = ?",
-                    (obs_uid,),
-                )
-                inc_obs = 0 if exists is not None else 1
-                x1, y1, x2, y2 = item.bbox_xyxy
-                self._db.execute(
-                    """
-                    INSERT INTO tracks (
-                        track_uid, track_id, cam_id, class_label,
-                        first_ts_ms, last_ts_ms, observation_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, 1)
-                    ON CONFLICT(track_uid) DO UPDATE SET
-                        class_label = excluded.class_label,
-                        first_ts_ms = MIN(tracks.first_ts_ms, excluded.first_ts_ms),
-                        last_ts_ms = MAX(tracks.last_ts_ms, excluded.last_ts_ms),
-                        observation_count = tracks.observation_count + ?
-                    """,
-                    (
-                        track_uid,
-                        int(item.track_id),
-                        item.cam_id,
-                        item.class_label,
-                        int(item.ts_ms),
-                        int(item.ts_ms),
-                        inc_obs,
-                    ),
-                )
-                self._db.execute(
-                    """
-                    INSERT OR REPLACE INTO observations (
-                        uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        obs_uid,
-                        track_uid,
-                        int(item.frame_idx),
-                        int(item.ts_ms),
-                        float(x1),
-                        float(y1),
-                        float(x2),
-                        float(y2),
-                        float(item.conf),
-                    ),
-                )
+        obs_uids = [obs_uid for _track_uid, obs_uid, _item, _emb_arr in validated]
+        with self._lock:
+            with self._db.transaction():
+                for track_uid, obs_uid, item, _emb_arr in validated:
+                    exists = self._db.fetchone(
+                        "SELECT 1 FROM observations WHERE uid = ?",
+                        (obs_uid,),
+                    )
+                    inc_obs = 0 if exists is not None else 1
+                    x1, y1, x2, y2 = item.bbox_xyxy
+                    self._db.execute(
+                        """
+                        INSERT INTO tracks (
+                            track_uid, track_id, cam_id, class_label,
+                            first_ts_ms, last_ts_ms, observation_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, 1)
+                        ON CONFLICT(track_uid) DO UPDATE SET
+                            class_label = excluded.class_label,
+                            first_ts_ms = MIN(tracks.first_ts_ms, excluded.first_ts_ms),
+                            last_ts_ms = MAX(tracks.last_ts_ms, excluded.last_ts_ms),
+                            observation_count = tracks.observation_count + ?
+                        """,
+                        (
+                            track_uid,
+                            int(item.track_id),
+                            item.cam_id,
+                            item.class_label,
+                            int(item.ts_ms),
+                            int(item.ts_ms),
+                            inc_obs,
+                        ),
+                    )
+                    self._db.execute(
+                        """
+                        INSERT OR REPLACE INTO observations (
+                            uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            obs_uid,
+                            track_uid,
+                            int(item.frame_idx),
+                            int(item.ts_ms),
+                            float(x1),
+                            float(y1),
+                            float(x2),
+                            float(y2),
+                            float(item.conf),
+                        ),
+                    )
+                evicted_uids = self._enforce_observation_retention_sql_locked()
+
+            evicted_set = set(evicted_uids)
+            if evicted_uids:
+                self._gallery.delete_by_uids(evicted_uids)
             for _track_uid, obs_uid, item, emb_arr in validated:
+                if obs_uid in evicted_set:
+                    continue
                 self._gallery.upsert(
                     uid=obs_uid,
                     global_id=str(item.track_id),
@@ -352,8 +371,80 @@ class SemanticVideoIndex:
                     emb=emb_arr,
                     part_vis=(1.0, 1.0),
                 )
-                obs_uids.append(obs_uid)
         return obs_uids
+
+    def _enforce_observation_retention_sql_locked(self) -> list[str]:
+        if self._retention_max_observations is None:
+            return []
+        total_obs = self.observation_count()
+        excess = total_obs - self._retention_max_observations
+        if excess <= 0:
+            return []
+        rows = self._db.fetchall(
+            "SELECT uid FROM observations ORDER BY ts_ms ASC, rowid ASC LIMIT ?",
+            (excess,),
+        )
+        old_uids = [str(r[0]) for r in rows]
+        if not old_uids:
+            return []
+        for start in range(0, len(old_uids), 500):
+            chunk = old_uids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            self._db.execute(
+                f"DELETE FROM observations WHERE uid IN ({placeholders})",
+                chunk,
+            )
+        self._db.execute(
+            """
+            DELETE FROM tracks
+            WHERE track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
+            """
+        )
+        return old_uids
+
+    def prune_older_than(
+        self,
+        cutoff_ts_ms: int,
+        *,
+        checkpoint_wal: bool = False,
+    ) -> dict[str, int]:
+        """Evict gallery entries and purge SQLite records strictly older than cutoff_ts_ms."""
+        if isinstance(cutoff_ts_ms, bool) or not isinstance(cutoff_ts_ms, int) or cutoff_ts_ms < 0:
+            raise ValueError(f"cutoff_ts_ms must be non-negative int, got {cutoff_ts_ms!r}")
+        with self._lock:
+            with self._db.transaction():
+                obs_cur = self._db.execute(
+                    "DELETE FROM observations WHERE ts_ms < ?", (cutoff_ts_ms,)
+                )
+                mask_cur = self._db.execute(
+                    "DELETE FROM mask_events WHERE ts_ms < ?", (cutoff_ts_ms,)
+                )
+                vlm_cur = self._db.execute(
+                    "DELETE FROM vlm_verifications WHERE created_ts_ms < ?",
+                    (cutoff_ts_ms,),
+                )
+                trk_cur = self._db.execute(
+                    """
+                    DELETE FROM tracks
+                    WHERE last_ts_ms < ?
+                      AND track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
+                    """,
+                    (cutoff_ts_ms,),
+                )
+                obs_del = max(0, int(obs_cur.rowcount or 0))
+                mask_del = max(0, int(mask_cur.rowcount or 0))
+                vlm_del = max(0, int(vlm_cur.rowcount or 0))
+                trk_del = max(0, int(trk_cur.rowcount or 0))
+            gallery_evicted = int(self._gallery.evict_older_than(cutoff_ts_ms))
+            if checkpoint_wal:
+                self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return {
+                "gallery": gallery_evicted,
+                "observations": obs_del,
+                "tracks": trk_del,
+                "mask_events": mask_del,
+                "vlm_verifications": vlm_del,
+            }
 
     @staticmethod
     def _build_sorted_matches(

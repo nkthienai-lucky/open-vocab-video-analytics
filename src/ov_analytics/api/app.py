@@ -87,11 +87,24 @@ class StreamStatusResponse(_StrictApiModel):
     last_ts_ms: int | None = None
     buffered_frames: int = 0
     consecutive_errors: int = 0
+    reconnect_count: int = 0
+    reconnecting: bool = False
     error_counts: dict[str, int] = Field(default_factory=dict)
     last_error: str | None = None
     stream_wall_fps: float = 0.0
     pipeline_compute_fps: float = 0.0
     mean_compute_ms: float = 0.0
+
+
+class ReadinessResponse(_StrictApiModel):
+    status: Literal["ready", "not_ready"]
+    reasons: list[str]
+    stream_running: bool
+    vlm_running: bool | None
+    vlm_queue_pending: int
+    vlm_dropped: int
+    vram_used_mb: int | None
+    safe_vram_ceiling_mb: int | None
 
 
 class EventVerifyRequest(_StrictApiModel):
@@ -264,6 +277,60 @@ def create_app(state: ServiceState) -> FastAPI:
                 state.stream_manager.is_running if state.stream_manager is not None else False
             ),
         )
+
+    @app.get("/readyz", response_model=ReadinessResponse)
+    def readyz() -> ReadinessResponse:
+        reasons: list[str] = []
+        if state._shutdown_event.is_set():
+            reasons.append("service_shutting_down")
+
+        stream_running = False
+        if state.stream_manager is not None:
+            st = state.stream_manager.status()
+            stream_running = bool(st.get("running", False))
+            if not stream_running:
+                reasons.append("stream_not_running")
+            if bool(st.get("reconnecting", False)):
+                reasons.append("stream_reconnecting")
+            if int(st.get("consecutive_errors", 0)) > 0:
+                reasons.append("stream_consecutive_errors")
+
+        vlm_running: bool | None = None
+        vlm_queue_pending = 0
+        vlm_dropped = 0
+        if state.vlm_worker is not None:
+            v_stats = state.vlm_worker.stats()
+            vlm_running = bool(v_stats["running"])
+            vlm_queue_pending = int(v_stats["pending"])
+            vlm_dropped = int(v_stats["dropped"])
+            if not vlm_running:
+                reasons.append("vlm_worker_not_running")
+
+        vram_used = state.probe.used_vram_mb() if state.probe is not None else None
+        safe_ceiling = (
+            state.governor.config.physical_vram_mb - state.governor.config.driver_safety_margin_mb
+            if state.governor is not None
+            else None
+        )
+        if vram_used is not None and safe_ceiling is not None and vram_used > safe_ceiling:
+            reasons.append(f"vram_exceeded:{vram_used}>{safe_ceiling}")
+
+        payload = ReadinessResponse(
+            status="ready" if not reasons else "not_ready",
+            reasons=reasons,
+            stream_running=stream_running,
+            vlm_running=vlm_running,
+            vlm_queue_pending=vlm_queue_pending,
+            vlm_dropped=vlm_dropped,
+            vram_used_mb=vram_used,
+            safe_vram_ceiling_mb=safe_ceiling,
+        )
+        if reasons:
+            return JSONResponse(  # type: ignore[return-value]
+                status_code=503,
+                content=payload.model_dump(),
+            )
+        return payload
 
     @app.post("/api/v1/query", response_model=QueryResponse)
     async def query_index(payload: NaturalLanguageQuery) -> QueryResponse:

@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from cv_edge_sdk.observability.errors import AppError
@@ -40,12 +40,17 @@ class AsyncVlmWorker:
         *,
         index: SemanticVideoIndex | None = None,
         max_queue_size: int = 16,
+        overflow_policy: Literal["reject", "drop_oldest"] = "reject",
         created_ts_fn: Callable[[], int] = _default_ts_ms,
         vram_retry_attempts: int = 2,
         vram_retry_delay_sec: float = 0.05,
     ) -> None:
         if isinstance(max_queue_size, bool) or max_queue_size < 1:
             raise ValueError(f"max_queue_size must be >= 1, got {max_queue_size!r}")
+        if overflow_policy not in ("reject", "drop_oldest"):
+            raise ValueError(
+                f"overflow_policy must be 'reject' or 'drop_oldest', got {overflow_policy!r}"
+            )
         if isinstance(vram_retry_attempts, bool) or vram_retry_attempts < 0:
             raise ValueError(f"vram_retry_attempts must be >= 0, got {vram_retry_attempts!r}")
         if isinstance(vram_retry_delay_sec, bool) or vram_retry_delay_sec < 0.0:
@@ -56,6 +61,7 @@ class AsyncVlmWorker:
         self._vlm = vlm
         self._index = index
         self._max_queue_size = max_queue_size
+        self._overflow_policy: Literal["reject", "drop_oldest"] = overflow_policy
         self._created_ts_fn = created_ts_fn
         self._vram_retry_attempts = vram_retry_attempts
         self._vram_retry_delay_sec = vram_retry_delay_sec
@@ -65,6 +71,7 @@ class AsyncVlmWorker:
         self._running = False
         self._stopping = False
         self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
         self._done_event = threading.Event()
 
         self._submitted_count = 0
@@ -121,6 +128,22 @@ class AsyncVlmWorker:
                 return 0.0
             return self._total_latency_ms / float(finished)
 
+    def stats(self) -> dict[str, Any]:
+        """Return live VLM worker health and throughput statistics."""
+        with self._state_lock:
+            finished = self._completed_count + self._failed_count
+            mean_lat = self._total_latency_ms / float(finished) if finished > 0 else 0.0
+            return {
+                "running": self._running and not self._stopping,
+                "pending": self._queue.qsize(),
+                "submitted": self._submitted_count,
+                "completed": self._completed_count,
+                "failed": self._failed_count,
+                "dropped": self._dropped_count,
+                "mean_latency_ms": round(mean_lat, 3),
+                "overflow_policy": self._overflow_policy,
+            }
+
     def start(self) -> None:
         with self._state_lock:
             if self._running:
@@ -132,6 +155,7 @@ class AsyncVlmWorker:
                 )
             self._stopping = False
             self._running = True
+            self._stop_event.clear()
             self._done_event.clear()
             self._thread = threading.Thread(
                 target=self._run_loop,
@@ -165,17 +189,39 @@ class AsyncVlmWorker:
         with self._state_lock:
             if not self._running or self._stopping:
                 raise ov_error("CV_VLM_002", "AsyncVlmWorker is not running")
-            try:
-                self._queue.put_nowait(task)
-            except queue.Full as exc:
-                self._dropped_count += 1
-                raise ov_error(
-                    "CV_VLM_002",
-                    f"AsyncVlmWorker queue full (maxsize={self._max_queue_size}); "
-                    f"dropped '{task.event_id}'",
-                ) from exc
-            self._submitted_count += 1
-        return fut
+            for _attempt in range(2):
+                try:
+                    self._queue.put_nowait(task)
+                    self._submitted_count += 1
+                    return fut
+                except queue.Full as exc:
+                    if self._overflow_policy == "reject":
+                        self._dropped_count += 1
+                        raise ov_error(
+                            "CV_VLM_002",
+                            f"AsyncVlmWorker queue full (maxsize={self._max_queue_size}); "
+                            f"dropped '{task.event_id}'",
+                        ) from exc
+                    try:
+                        oldest = self._queue.get_nowait()
+                    except queue.Empty:
+                        continue
+                    self._dropped_count += 1
+                    if not oldest.future.done():
+                        oldest.future.set_exception(
+                            ov_error(
+                                "CV_VLM_002",
+                                f"AsyncVlmWorker dropped stale task '{oldest.event_id}' "
+                                "under drop_oldest policy",
+                            )
+                        )
+                    self._queue.task_done()
+            self._dropped_count += 1
+            raise ov_error(
+                "CV_VLM_002",
+                f"AsyncVlmWorker queue full (maxsize={self._max_queue_size}); "
+                f"dropped '{task.event_id}'",
+            )
 
     def _verify_with_vram_retry(self, task: _VlmTask) -> VlmVerificationOutput:
         attempts = self._vram_retry_attempts + 1
@@ -186,7 +232,10 @@ class AsyncVlmWorker:
                 is_retryable_vram = exc.code_str == "CV_VRAM_001" and attempt < attempts - 1
                 if not is_retryable_vram:
                     raise
-                time.sleep(self._vram_retry_delay_sec)
+                if self._stop_event.wait(self._vram_retry_delay_sec):
+                    raise ov_error(
+                        "CV_VLM_002", "AsyncVlmWorker stopped during VRAM retry"
+                    ) from exc
         raise ov_error("CV_VLM_002", "Unreachable retry termination")
 
     def _run_loop(self) -> None:
@@ -245,6 +294,7 @@ class AsyncVlmWorker:
             if not self._running and self._thread is None:
                 return
             self._stopping = True
+            self._stop_event.set()
             thread = self._thread
 
         if thread is not None and thread.is_alive():

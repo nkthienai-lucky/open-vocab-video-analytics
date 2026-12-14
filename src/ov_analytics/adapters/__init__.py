@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ov_analytics.adapters.grounding_dino import GroundingDinoAdapter
-from ov_analytics.adapters.owlv2 import Owlv2Adapter
+from ov_analytics.adapters.owlv2 import Owlv2Adapter, export_owlv2_vision_onnx
 from ov_analytics.adapters.protocols import (
     BaseEmbeddingEncoder,
     BaseOpenVocabGrounder,
@@ -28,5 +28,6 @@ __all__ = [
     "SmolVLM2Adapter",
     "SyntheticEmbeddingEncoder",
     "SyntheticGrounder",
+    "export_owlv2_vision_onnx",
     "export_siglip2_vision_onnx",
 ]
