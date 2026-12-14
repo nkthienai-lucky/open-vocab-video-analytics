@@ -200,6 +200,10 @@ def test_fastapi_e2e_stream_query_mjpeg_vlm_and_scrubbing(tmp_path: Path) -> Non
         assert pr_bad.status_code == 400
         assert pr_bad.json()["error_code"] == "CV_GROUND_003"
 
+        pr_mixed = client.post("/api/v1/stream/prompts", json={"prompts": ["cow", "  "]})
+        assert pr_mixed.status_code == 400
+        assert pr_mixed.json()["error_code"] == "CV_GROUND_003"
+
         # Query index with calibrated scoring.
         q_ok = client.post(
             "/api/v1/query",
@@ -368,8 +372,11 @@ def test_rtsp_stream_manager_survives_retryable_vram_error(tmp_path: Path) -> No
     st = mgr.status()
     assert st["frames_processed"] == 4
     assert st["consecutive_errors"] == 0
+    assert st["error_counts"] == {"CV_VRAM_001": 1}
     assert st["last_error"] is not None
     assert "hf_Token1" not in str(st["last_error"])
+    with pytest.raises(ValueError):
+        mgr.stop(timeout_sec=float("inf"))
     index.close()
 
 

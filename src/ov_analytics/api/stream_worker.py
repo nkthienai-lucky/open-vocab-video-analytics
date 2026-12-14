@@ -24,15 +24,19 @@ _RETRYABLE_LOOP_ERRORS = frozenset({"CV_VRAM_001", "CV_VRAM_002", "CV_GROUND_002
 
 def validate_stream_prompts(prompts: Sequence[str]) -> tuple[str, ...]:
     """Validate and normalize non-empty stream prompt list, raising CV_GROUND_003 on invalid."""
-    cleaned = tuple(p.strip() for p in prompts if isinstance(p, str) and p.strip())
-    if not cleaned:
+    if not prompts:
         raise ov_error(
             "CV_GROUND_003",
             "At least one non-empty prompt is required for stream processing",
         )
-    if len(cleaned) > 64:
-        raise ov_error("CV_GROUND_003", f"Too many prompts ({len(cleaned)} > 64)")
-    return cleaned
+    if len(prompts) > 64:
+        raise ov_error("CV_GROUND_003", f"Too many prompts ({len(prompts)} > 64)")
+    cleaned: list[str] = []
+    for idx, raw in enumerate(prompts):
+        if not isinstance(raw, str) or not raw.strip():
+            raise ov_error("CV_GROUND_003", f"prompts[{idx}] must be non-blank string")
+        cleaned.append(raw.strip())
+    return tuple(cleaned)
 
 
 def validate_score_threshold(score_threshold: float) -> float:
@@ -86,6 +90,13 @@ class RtspStreamManager:
         self._safe_source_uri = str(scrub_ov_secrets(str(source_uri)))
         self._prompts = validate_stream_prompts(prompts)
         self._score_threshold = validate_score_threshold(score_threshold)
+        if (
+            isinstance(retry_backoff_sec, bool)
+            or not isinstance(retry_backoff_sec, (int, float))
+            or not math.isfinite(float(retry_backoff_sec))
+            or float(retry_backoff_sec) < 0.0
+        ):
+            raise ValueError(f"retry_backoff_sec must be finite >= 0.0, got {retry_backoff_sec!r}")
         self._max_frames = max_frames
         self._max_consecutive_retryable_errors = int(max_consecutive_retryable_errors)
         self._retry_backoff_sec = max(0.01, float(retry_backoff_sec))
@@ -108,6 +119,7 @@ class RtspStreamManager:
         self._last_frame_idx: int | None = None
         self._last_ts_ms: int | None = None
         self._consecutive_errors = 0
+        self._error_counts: dict[str, int] = {}
         self._last_error: str | None = None
         self._started_monotonic: float | None = None
         self._stopped_monotonic: float | None = None
@@ -167,6 +179,13 @@ class RtspStreamManager:
 
     def stop(self, timeout_sec: float = 6.5) -> None:
         """Signal worker stop and wait up to `timeout_sec` (>5s FFmpeg read timeout)."""
+        if (
+            isinstance(timeout_sec, bool)
+            or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(float(timeout_sec))
+            or float(timeout_sec) <= 0.0
+        ):
+            raise ValueError(f"timeout_sec must be finite > 0.0, got {timeout_sec!r}")
         self._stop_event.set()
         with self._lock:
             thread = self._thread
@@ -204,6 +223,9 @@ class RtspStreamManager:
                     is_retryable = exc.code_str in _RETRYABLE_LOOP_ERRORS
                     with self._lock:
                         self._last_error = safe_err
+                        self._error_counts[exc.code_str] = (
+                            self._error_counts.get(exc.code_str, 0) + 1
+                        )
                         if is_retryable:
                             self._consecutive_errors += 1
                             exceeded = (
@@ -251,6 +273,7 @@ class RtspStreamManager:
             safe_err = str(scrub_ov_secrets(str(exc)))
             with self._lock:
                 self._last_error = safe_err
+                self._error_counts[exc.code_str] = self._error_counts.get(exc.code_str, 0) + 1
             self._logger.error(
                 safe_err,
                 cam_id=self._pipeline.config.cam_id,
@@ -312,6 +335,7 @@ class RtspStreamManager:
                 "last_ts_ms": self._last_ts_ms,
                 "buffered_frames": len(self._buffer),
                 "consecutive_errors": self._consecutive_errors,
+                "error_counts": dict(self._error_counts),
                 "last_error": (
                     str(scrub_ov_secrets(self._last_error))
                     if self._last_error is not None

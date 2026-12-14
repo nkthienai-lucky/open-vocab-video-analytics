@@ -87,6 +87,7 @@ class StreamStatusResponse(_StrictApiModel):
     last_ts_ms: int | None = None
     buffered_frames: int = 0
     consecutive_errors: int = 0
+    error_counts: dict[str, int] = Field(default_factory=dict)
     last_error: str | None = None
     stream_wall_fps: float = 0.0
     pipeline_compute_fps: float = 0.0
@@ -203,11 +204,15 @@ def create_app(state: ServiceState) -> FastAPI:
         finally:
             state._shutdown_event.set()
             if state.manage_lifecycle:
-                if state.stream_manager is not None:
-                    await run_in_threadpool(state.stream_manager.stop)
-                if state.vlm_worker is not None:
-                    await run_in_threadpool(state.vlm_worker.stop)
-                await run_in_threadpool(state.index.close)
+                try:
+                    try:
+                        if state.stream_manager is not None:
+                            await run_in_threadpool(state.stream_manager.stop)
+                    finally:
+                        if state.vlm_worker is not None:
+                            await run_in_threadpool(state.vlm_worker.stop)
+                finally:
+                    await run_in_threadpool(state.index.close)
 
     app = FastAPI(
         title="Open-Vocab Video Analytics API",
@@ -353,6 +358,26 @@ def create_app(state: ServiceState) -> FastAPI:
             )
 
         with state._event_lock:
+            # Prune completed/persisted futures so unpolled event_ids never leak unboundedly.
+            for stale_id in [
+                eid
+                for eid, stale_fut in state._event_futures.items()
+                if stale_fut.done()
+                and (
+                    stale_fut.exception() is None
+                    or state.index.get_vlm_verification(eid) is not None
+                )
+            ]:
+                state._event_futures.pop(stale_id, None)
+            while len(state._event_futures) >= 256:
+                oldest_done = next(
+                    (eid for eid, f in state._event_futures.items() if f.done()),
+                    None,
+                )
+                if oldest_done is None:
+                    break
+                state._event_futures.pop(oldest_done, None)
+
             existing_db = state.index.get_vlm_verification(payload.event_id)
             if existing_db is not None or payload.event_id in state._event_futures:
                 return JSONResponse(  # type: ignore[return-value]

@@ -485,9 +485,11 @@ def main() -> None:
 
             final_status = stream_mgr.status()
             final_hz = client.get("/healthz").json()
-            last_err = str(final_status["last_error"] or "")
-            cv_vram_001_events = 1 if "CV_VRAM_001" in last_err else 0
-            cv_vram_002_events = 1 if ("CV_VRAM_002" in last_err or gov.state == "SHEDDING") else 0
+            err_counts = dict(final_status.get("error_counts") or {})
+            cv_vram_001_events = int(err_counts.get("CV_VRAM_001", 0))
+            cv_vram_002_events = int(err_counts.get("CV_VRAM_002", 0)) + (
+                1 if gov.state == "SHEDDING" else 0
+            )
 
         assert final_status["frames_processed"] >= args.frames
         assert final_status["embeddings_indexed"] > 0
