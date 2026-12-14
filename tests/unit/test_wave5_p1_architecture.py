@@ -485,3 +485,246 @@ def test_reid_velocity_projection_hybrid_boost_wal_checkpoint_and_vlm_telemetry(
     vlm_real = SmolVLM2Adapter(device="cpu", quantization="fp32")
     assert vlm_real.last_load_ms == 0.0
     assert vlm_real.last_infer_ms == 0.0
+
+
+def test_wave5_pr16_review_regressions(tmp_path: Path) -> None:
+    """Cover PR #16 review fixes: async reconnect/reset, input guards, VLM reset, lexical top_k."""
+    # 1. Async capture reconnect preserves did_open & reset_attempt across read() errors.
+    from ov_analytics.errors import ov_error
+    from ov_analytics.schemas import MotionGateConfig, VlmVerificationOutput
+
+    class _FlakyAsyncSource:
+        def __init__(self) -> None:
+            self.open_calls = 0
+            self.closed_calls = 0
+            self._reads = 0
+
+        def open(self) -> None:
+            self.open_calls += 1
+            self._reads = 0
+            if self.open_calls == 1:
+                raise ov_error("CV_INGEST_001", "Handshake fail before open")
+
+        def read(self) -> VideoFrame | None:
+            self._reads += 1
+            if self.open_calls == 2 and self._reads == 2:
+                raise RuntimeError("Transient read error after healthy frame")
+            if self.open_calls == 3 and self._reads >= 10:
+                return None
+            if self.open_calls >= 3:
+                time.sleep(0.01)
+            idx = self.open_calls * 10 + self._reads
+            return VideoFrame(
+                frame_idx=idx,
+                ts_ms=idx * 20,
+                frame_bgr=np.full((32, 32, 3), 120, dtype=np.uint8),
+                cam_id="cam-async-rec",
+            )
+
+        def close(self) -> None:
+            self.closed_calls += 1
+
+    class _ZeroGrounder:
+        def ground(self, *_a: Any, **_kw: Any) -> list[Any]:
+            return []
+
+    class _ZeroEnc:
+        dim = 8
+
+        def encode_crops(self, crops: Sequence[np.ndarray]) -> np.ndarray:
+            return np.zeros((len(crops), 8), dtype=np.float32)
+
+        def encode_text(self, texts: Sequence[str]) -> np.ndarray:
+            return np.ones((len(texts), 8), dtype=np.float32)
+
+    idx_rec = SemanticVideoIndex(tmp_path / "rec_async.sqlite3", embedding_dim=8)
+    reset_calls = {"n": 0}
+    try:
+        hp = HotPathPipeline(
+            PipelineConfig(
+                cam_id="cam-async-rec",
+                embedding_dim=8,
+                motion_gate=MotionGateConfig(enabled=False),
+            ),
+            grounder=_ZeroGrounder(),
+            encoder=_ZeroEnc(),
+            index=idx_rec,
+            tracker_backend="python",
+            publish_jpeg=False,
+        )
+        orig_reset = hp.reset_tracking
+
+        def _spy_reset() -> None:
+            reset_calls["n"] += 1
+            orig_reset()
+
+        hp.reset_tracking = _spy_reset  # type: ignore[method-assign]
+        src = _FlakyAsyncSource()
+        mgr = RtspStreamManager(
+            src,  # type: ignore[arg-type]
+            hp,
+            prompts=["car"],
+            max_frames=3,
+            async_capture=True,
+            auto_reconnect=True,
+            max_reconnect_attempts=1,
+            reconnect_initial_backoff_sec=0.01,
+            reconnect_max_backoff_sec=0.02,
+        )
+        mgr.start()
+        deadline = time.monotonic() + 3.0
+        while mgr.is_running and time.monotonic() < deadline:
+            time.sleep(0.01)
+        st = mgr.status()
+        assert st["frames_processed"] == 3
+        # Session 1 failed in open() -> no reset on session 2; session 3 after open 2 resets once.
+        assert reset_calls["n"] == 1
+        assert src.closed_calls == 3
+    finally:
+        idx_rec.close()
+
+    # 2. OWLv2 fast preprocess rejects non-uint8 / 4-ch / invalid size_hw with CV_GROUND_003.
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        _preprocess_owlv2_bgr_to_nchw(np.zeros((16, 16, 3), dtype=np.float32))
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        _preprocess_owlv2_bgr_to_nchw(np.zeros((16, 16, 4), dtype=np.uint8))
+    with pytest.raises(AppError, match="CV_GROUND_003"):
+        _preprocess_owlv2_bgr_to_nchw(np.zeros((16, 16, 3), dtype=np.uint8), (True, 16))  # type: ignore[arg-type]
+
+    # 3. SmolVLM2 & AsyncVlmWorker do not leak stale last_infer_ms across failed calls.
+    class _FlakyVlm:
+        def __init__(self) -> None:
+            self.last_load_ms = 500.0
+            self.last_infer_ms = 0.0
+            self.calls = 0
+
+        def load(self) -> None:
+            return None
+
+        def unload(self) -> None:
+            self.last_infer_ms = 0.0
+
+        def verify_event(
+            self, event_id: str, frames_bgr: Sequence[np.ndarray], question: str
+        ) -> VlmVerificationOutput:
+            _ = (frames_bgr, question)
+            self.last_infer_ms = 0.0
+            self.calls += 1
+            if self.calls == 1:
+                self.last_infer_ms = 5000.0
+                return VlmVerificationOutput(
+                    event_id=event_id, verified=True, confidence=0.9, reasoning="ok"
+                )
+            raise ov_error("CV_VRAM_001", "Simulated VLM failure")
+
+    worker = AsyncVlmWorker(_FlakyVlm())
+    worker.start()
+    try:
+        frame = np.zeros((16, 16, 3), dtype=np.uint8)
+        worker.submit("e-ok", [frame], "ok?").result(timeout=2.0)
+        with pytest.raises(AppError, match="CV_VRAM_001"):
+            worker.submit("e-fail", [frame], "fail?").result(timeout=2.0)
+        stats = worker.stats()
+        assert stats["completed"] == 1
+        assert stats["failed"] == 1
+        # If stale 5000ms leaked to failure call, mean would be 5000ms instead of ~2575ms.
+        assert stats["mean_infer_latency_ms"] < 3500.0
+    finally:
+        worker.stop()
+
+    # 4. SemanticVideoIndex lexical_boost over-fetches even when deduplicate_tracks=False & top_k=1.
+    idx_lex = SemanticVideoIndex(tmp_path / "lex.sqlite3", embedding_dim=8, lexical_boost=0.25)
+    try:
+        e1 = np.zeros(8, dtype=np.float32)
+        e1[0] = 1.0
+        e2 = np.zeros(8, dtype=np.float32)
+        e2[0] = 0.85
+        e2[1] = 0.5267827
+        idx_lex.upsert_observations_batch(
+            [
+                ObservationBatchItem(
+                    track_id=1,
+                    cam_id="c0",
+                    class_label="truck",
+                    frame_idx=0,
+                    ts_ms=10,
+                    bbox_xyxy=(1.0, 1.0, 10.0, 10.0),
+                    conf=0.9,
+                    embedding=e1,
+                ),
+                ObservationBatchItem(
+                    track_id=2,
+                    cam_id="c0",
+                    class_label="c++",
+                    frame_idx=1,
+                    ts_ms=20,
+                    bbox_xyxy=(1.0, 1.0, 10.0, 10.0),
+                    conf=0.9,
+                    embedding=e2,
+                ),
+            ]
+        )
+        hits = idx_lex.query(
+            NaturalLanguageQuery(query_text="find c++", top_k=1, deduplicate_tracks=False),
+            e1,
+        )
+        assert len(hits) == 1
+        assert hits[0].class_label == "c++"
+    finally:
+        idx_lex.close()
+
+    # 5. Re-ID warp_lost_boxes transforms velocity_xy with linear 2x2 matrix (no translation).
+    linker = AppearanceReIdLinker(max_gap_frames=10)
+    emb = np.zeros(8, dtype=np.float32)
+    emb[0] = 1.0
+    linker.resolve_and_update(
+        [
+            TrackOutput(
+                track_id=1,
+                xyxy=(10.0, 10.0, 50.0, 50.0),
+                conf=0.9,
+                class_id=0,
+                age_frames=1,
+                time_since_update=0,
+                hits=1,
+                foot_xy=(30.0, 50.0),
+                is_occluded=False,
+            )
+        ],
+        np.stack([emb]),
+        frame_idx=0,
+        frame_wh=(500, 500),
+    )
+    linker.resolve_and_update(
+        [
+            TrackOutput(
+                track_id=1,
+                xyxy=(20.0, 10.0, 60.0, 50.0),
+                conf=0.9,
+                class_id=0,
+                age_frames=2,
+                time_since_update=0,
+                hits=2,
+                foot_xy=(40.0, 50.0),
+                is_occluded=False,
+            )
+        ],
+        np.stack([emb]),
+        frame_idx=1,
+        frame_wh=(500, 500),
+    )
+    linker.resolve_and_update(
+        [],
+        np.zeros((0, 8), dtype=np.float32),
+        frame_idx=2,
+        frame_wh=(500, 500),
+    )
+    vx_before, vy_before = linker._lost[1].velocity_xy
+    assert vx_before > 0.0
+    assert vy_before == pytest.approx(0.0, abs=1e-5)
+    # 90-deg CCW rotation + translation: (vx, 0) -> (0, vx) independent of translation.
+    rot_warp = np.array([[0.0, -1.0, 100.0], [1.0, 0.0, 50.0]], dtype=np.float32)
+    linker.warp_lost_boxes(rot_warp)
+    entry = linker._lost[1]
+    assert entry.velocity_xy[0] == pytest.approx(0.0, abs=1e-4)
+    assert entry.velocity_xy[1] == pytest.approx(vx_before, abs=1e-4)

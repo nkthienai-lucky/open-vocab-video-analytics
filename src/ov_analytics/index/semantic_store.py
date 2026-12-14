@@ -540,7 +540,7 @@ class SemanticVideoIndex:
             )
             if boost_enabled:
                 lbl = str(hit.class_label).strip().lower()
-                if lbl and re.search(rf"\b{re.escape(lbl)}\b", query_lower):
+                if lbl and re.search(rf"(?<!\w){re.escape(lbl)}(?!\w)", query_lower):
                     cal = min(1.0, cal + lexical_boost)
             if cal < min_calibrated_score:
                 continue
@@ -587,7 +587,8 @@ class SemanticVideoIndex:
             gallery_len = len(self._gallery)
             if gallery_len == 0:
                 return []
-            fetch_k = min(max(q.top_k * 5, 25), gallery_len) if q.deduplicate_tracks else q.top_k
+            need_overfetch = q.deduplicate_tracks or self._lexical_boost > 0.0
+            fetch_k = min(max(q.top_k * 5, 25), gallery_len) if need_overfetch else q.top_k
             hits = self._gallery.search(
                 emb_arr,
                 top_k=fetch_k,
@@ -607,7 +608,7 @@ class SemanticVideoIndex:
                 lexical_boost=self._lexical_boost,
             )
             if not q.deduplicate_tracks:
-                return matches
+                return matches[: q.top_k]
             deduped = self._deduplicate_by_track(matches, q.top_k)
             # If one track dominated the bounded over-fetch, expand once to full gallery.
             if len(deduped) < q.top_k and len(hits) == fetch_k and fetch_k < gallery_len:

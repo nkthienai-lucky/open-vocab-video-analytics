@@ -269,15 +269,17 @@ class RtspStreamManager:
                 fatal_stop = False
                 disconnect_reason: str | None = None
                 source_opened_here = False
+                session_flags: dict[str, bool] = {
+                    "did_open": False,
+                    "reset_attempt": False,
+                    "capture_hung": False,
+                }
                 try:
                     if self._async_capture:
-                        fatal_stop, disconnect_reason, reset_attempt, did_open = (
-                            self._run_async_capture_session(reset_on_open=opened_once)
+                        fatal_stop, disconnect_reason = self._run_async_capture_session(
+                            reset_on_open=opened_once,
+                            session_flags=session_flags,
                         )
-                        if did_open:
-                            opened_once = True
-                        if reset_attempt:
-                            attempt = 0
                     else:
                         source_opened_here = True
                         self._source.open()
@@ -334,6 +336,13 @@ class RtspStreamManager:
                         error_code="CV_INGEST_001",
                     )
                 finally:
+                    if self._async_capture:
+                        if session_flags["did_open"]:
+                            opened_once = True
+                        if session_flags["reset_attempt"]:
+                            attempt = 0
+                        if session_flags["capture_hung"]:
+                            fatal_stop = True
                     if source_opened_here:
                         with suppress(Exception):
                             self._source.close()
@@ -496,16 +505,22 @@ class RtspStreamManager:
         return False, True
 
     def _run_async_capture_session(
-        self, *, reset_on_open: bool = False
-    ) -> tuple[bool, str | None, bool, bool]:
+        self,
+        *,
+        reset_on_open: bool = False,
+        session_flags: dict[str, bool] | None = None,
+    ) -> tuple[bool, str | None]:
         """Own source.open/read/close on a dedicated capture thread with 1-slot drop-oldest."""
+        flags = (
+            session_flags
+            if session_flags is not None
+            else {"did_open": False, "reset_attempt": False, "capture_hung": False}
+        )
         slot_cond = threading.Condition()
         slot: dict[str, Any] = {"frame": None, "eof": False, "error": None, "opened": False}
         cap_stop = threading.Event()
         source = self._source
         parent = self
-        reset_attempt = False
-        did_open = False
         pending_reset = reset_on_open
 
         def _cap_loop() -> None:
@@ -516,12 +531,16 @@ class RtspStreamManager:
                     slot_cond.notify_all()
                 while not cap_stop.is_set() and not parent._stop_event.is_set():
                     frame = source.read()
+                    if cap_stop.is_set() or parent._stop_event.is_set():
+                        return
                     if frame is None:
                         with slot_cond:
                             slot["eof"] = True
                             slot_cond.notify_all()
                         return
                     with slot_cond:
+                        if cap_stop.is_set() or parent._stop_event.is_set():
+                            return
                         if slot["frame"] is not None:
                             with parent._lock:
                                 parent._capture_dropped_frames += 1
@@ -545,7 +564,7 @@ class RtspStreamManager:
             while not self._stop_event.is_set():
                 with self._lock:
                     if self._max_frames is not None and self._frames_processed >= self._max_frames:
-                        return True, None, reset_attempt, did_open
+                        return True, None
                     prompts = self._prompts
                     threshold = self._score_threshold
 
@@ -559,39 +578,39 @@ class RtspStreamManager:
                     ):
                         slot_cond.wait(timeout=0.05)
                     if bool(slot["opened"]):
-                        did_open = True
+                        flags["did_open"] = True
                     if self._stop_event.is_set():
-                        return True, None, reset_attempt, did_open
+                        return True, None
                     err = slot["error"]
                     frame = slot["frame"]
                     slot["frame"] = None
                     eof = bool(slot["eof"])
-                if pending_reset and did_open:
+                if pending_reset and flags["did_open"]:
                     self._pipeline.reset_tracking()
                     pending_reset = False
+                if frame is not None:
+                    should_stop, ok = self._process_captured_frame(frame, prompts, threshold)
+                    if ok:
+                        flags["reset_attempt"] = True
+                    if should_stop:
+                        return True, None
                 if err is not None:
                     raise err
                 if frame is None:
                     if eof:
-                        return (
-                            False,
-                            "Source read returned None (EOF/disconnect)",
-                            reset_attempt,
-                            did_open,
-                        )
+                        return False, "Source read returned None (EOF/disconnect)"
                     continue
-
-                should_stop, ok = self._process_captured_frame(frame, prompts, threshold)
-                if ok:
-                    reset_attempt = True
-                if should_stop:
-                    return True, None, reset_attempt, did_open
-            return True, None, reset_attempt, did_open
+            return True, None
         finally:
             cap_stop.set()
             with slot_cond:
                 slot_cond.notify_all()
-            cap_thread.join(timeout=6.5)
+            cap_thread.join(timeout=5.5)
             if cap_thread.is_alive():
-                with suppress(Exception):
-                    source.close()
+                flags["capture_hung"] = True
+                self._logger.warning(
+                    "Capture thread did not exit within 5.5s teardown budget; "
+                    "marking session terminal to avoid unsafe cross-thread close",
+                    cam_id=self._pipeline.config.cam_id,
+                    error_code="CV_INGEST_001",
+                )

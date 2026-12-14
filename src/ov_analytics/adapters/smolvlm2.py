@@ -605,6 +605,7 @@ class SmolVLM2Adapter:
             self._compute_dtype = None
             self._cached_yes_no_ids = None
             self._uses_quantized_device_map = False
+            self._last_infer_ms = 0.0
         gc.collect()
         try:
             import torch
@@ -621,6 +622,8 @@ class SmolVLM2Adapter:
         question: str,
     ) -> VlmVerificationOutput:
         """Verify an open-vocab video event clip and emit strict VlmVerificationOutput."""
+        with self._lock:
+            self._last_infer_ms = 0.0
         self._assert_runtime_gates()
         if not isinstance(event_id, str) or not event_id.strip():
             raise ov_error("CV_VLM_003", "event_id must be a non-blank string")

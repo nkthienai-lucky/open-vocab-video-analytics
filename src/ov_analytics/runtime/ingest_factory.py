@@ -34,5 +34,6 @@ def create_video_source(
         source_uri,
         cam_id=cam_id,
         target_size=target_size,
+        logger=logger,
         registry=OV_ERROR_REGISTRY,
     )

@@ -31,19 +31,58 @@ _OWLV2_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
 _OWLV2_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
 
 
+def _validate_owlv2_bgr_frame(frame: Any, label: str = "frame") -> np.ndarray:
+    """Validate that `frame` is a non-empty HxWx3 uint8 BGR array."""
+    if (
+        not isinstance(frame, np.ndarray)
+        or frame.ndim != 3
+        or frame.shape[0] <= 0
+        or frame.shape[1] <= 0
+        or frame.shape[2] != 3
+    ):
+        raise ov_error(
+            "CV_GROUND_003",
+            f"Invalid {label} shape {getattr(frame, 'shape', None)}: expected HxWx3",
+        )
+    if frame.dtype != np.uint8:
+        raise ov_error(
+            "CV_GROUND_003",
+            f"Invalid {label} dtype {frame.dtype!r}: expected uint8",
+        )
+    return frame
+
+
+def _validate_owlv2_size_hw(size_hw: tuple[int, int]) -> tuple[int, int]:
+    """Validate `(height, width)` target preprocess size."""
+    if not isinstance(size_hw, tuple) or len(size_hw) != 2:
+        raise ov_error("CV_GROUND_003", f"size_hw must be 2-tuple of ints, got {size_hw!r}")
+    th, tw = size_hw
+    if (
+        isinstance(th, bool)
+        or isinstance(tw, bool)
+        or not isinstance(th, int)
+        or not isinstance(tw, int)
+        or th <= 0
+        or tw <= 0
+    ):
+        raise ov_error("CV_GROUND_003", f"size_hw dims must be strict ints > 0, got {size_hw!r}")
+    return (th, tw)
+
+
 def _preprocess_owlv2_bgr_to_nchw(
     frame_bgr: np.ndarray,
     size_hw: tuple[int, int] = (960, 960),
 ) -> np.ndarray:
     """Pad square with constant gray 128, resize, BGR->RGB & normalize to NCHW float32."""
-    h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    valid_bgr = _validate_owlv2_bgr_frame(frame_bgr, label="frame_bgr")
+    th, tw = _validate_owlv2_size_hw(size_hw)
+    h, w = int(valid_bgr.shape[0]), int(valid_bgr.shape[1])
     side = max(h, w)
     if h != side or w != side:
         padded = np.full((side, side, 3), 128, dtype=np.uint8)
-        padded[:h, :w] = frame_bgr
+        padded[:h, :w] = valid_bgr
     else:
-        padded = frame_bgr
-    th, tw = int(size_hw[0]), int(size_hw[1])
+        padded = valid_bgr
     interp = cv2.INTER_AREA if side > max(th, tw) else cv2.INTER_LINEAR
     resized = (
         padded
@@ -623,7 +662,14 @@ class Owlv2Adapter:
         if isinstance(sz, dict):
             h_v = sz.get("height")
             w_v = sz.get("width")
-            if isinstance(h_v, int) and isinstance(w_v, int) and h_v > 0 and w_v > 0:
+            if (
+                isinstance(h_v, int)
+                and not isinstance(h_v, bool)
+                and isinstance(w_v, int)
+                and not isinstance(w_v, bool)
+                and h_v > 0
+                and w_v > 0
+            ):
                 return h_v, w_v
         return (960, 960)
 
@@ -821,16 +867,7 @@ class Owlv2Adapter:
         if not frames_bgr:
             return []
         for idx, frame in enumerate(frames_bgr):
-            if (
-                not isinstance(frame, np.ndarray)
-                or frame.ndim != 3
-                or frame.shape[0] <= 0
-                or frame.shape[1] <= 0
-            ):
-                raise ov_error(
-                    "CV_GROUND_003",
-                    f"Invalid frame[{idx}] shape: {getattr(frame, 'shape', None)}",
-                )
+            _validate_owlv2_bgr_frame(frame, label=f"frame[{idx}]")
 
         lease_ctx = (
             self._governor.acquire_tier("hot", self.estimated_vram_mb)

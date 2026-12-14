@@ -271,43 +271,11 @@ class AsyncVlmWorker:
                         if isinstance(ts, bool) or not isinstance(ts, int) or ts < 0:
                             raise ValueError(f"created_ts_fn returned invalid timestamp: {ts!r}")
                         self._index.record_vlm_verification(output=out, created_ts_ms=ts)
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    raw_infer = getattr(self._vlm, "last_infer_ms", None)
-                    infer_ms = (
-                        float(raw_infer)
-                        if isinstance(raw_infer, (int, float))
-                        and math.isfinite(float(raw_infer))
-                        and float(raw_infer) > 0.0
-                        else elapsed_ms
-                    )
-                    raw_load = getattr(self._vlm, "last_load_ms", 0.0)
-                    load_ms = (
-                        float(raw_load)
-                        if isinstance(raw_load, (int, float)) and math.isfinite(float(raw_load))
-                        else 0.0
-                    )
-                    with self._state_lock:
-                        self._completed_count += 1
-                        self._total_latency_ms += elapsed_ms
-                        self._total_infer_latency_ms += infer_ms
-                        if load_ms > 0.0:
-                            self._last_load_ms = load_ms
+                    self._record_task_telemetry(t0, failed=False)
                     if not task.future.done():
                         task.future.set_result(out)
                 except BaseException as exc:
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    raw_infer = getattr(self._vlm, "last_infer_ms", None)
-                    infer_ms = (
-                        float(raw_infer)
-                        if isinstance(raw_infer, (int, float))
-                        and math.isfinite(float(raw_infer))
-                        and float(raw_infer) > 0.0
-                        else elapsed_ms
-                    )
-                    with self._state_lock:
-                        self._failed_count += 1
-                        self._total_latency_ms += elapsed_ms
-                        self._total_infer_latency_ms += infer_ms
+                    self._record_task_telemetry(t0, failed=True)
                     if not task.future.done():
                         task.future.set_exception(exc)
                 finally:
@@ -315,6 +283,35 @@ class AsyncVlmWorker:
         finally:
             self._drain_remaining_as_stopped()
             self._done_event.set()
+
+    def _record_task_telemetry(self, start_sec: float, *, failed: bool) -> None:
+        elapsed_ms = (time.perf_counter() - start_sec) * 1000.0
+        raw_infer = getattr(self._vlm, "last_infer_ms", None)
+        infer_ms = (
+            float(raw_infer)
+            if not isinstance(raw_infer, bool)
+            and isinstance(raw_infer, (int, float))
+            and math.isfinite(float(raw_infer))
+            and float(raw_infer) > 0.0
+            else elapsed_ms
+        )
+        raw_load = getattr(self._vlm, "last_load_ms", 0.0)
+        load_ms = (
+            float(raw_load)
+            if not isinstance(raw_load, bool)
+            and isinstance(raw_load, (int, float))
+            and math.isfinite(float(raw_load))
+            else 0.0
+        )
+        with self._state_lock:
+            if failed:
+                self._failed_count += 1
+            else:
+                self._completed_count += 1
+            self._total_latency_ms += elapsed_ms
+            self._total_infer_latency_ms += infer_ms
+            if load_ms > 0.0:
+                self._last_load_ms = load_ms
 
     def _drain_remaining_as_stopped(self) -> None:
         while True:
