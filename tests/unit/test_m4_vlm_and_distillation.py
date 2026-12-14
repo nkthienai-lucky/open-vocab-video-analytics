@@ -27,7 +27,7 @@ from ov_analytics.pipeline import (
     extract_clip_features,
     teacher_output_to_soft_prob,
 )
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import VlmVerificationOutput, VramBudgetConfig
 
 

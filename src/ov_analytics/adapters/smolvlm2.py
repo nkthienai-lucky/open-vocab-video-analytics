@@ -18,7 +18,7 @@ import numpy as np
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import VlmVerificationOutput
 
 DEFAULT_SMOLVLM2_MODEL = "HuggingFaceTB/SmolVLM2-2.2B-Instruct"
@@ -143,21 +143,14 @@ def _validate_and_sample_frames(
     *,
     max_frames: int,
     max_image_size: int,
+    motion_diverse: bool = True,
 ) -> list[np.ndarray]:
-    """Validate BGR uint8 frames, uniformly subsample, and resize longest edge."""
+    """Validate BGR uint8 frames, motion-diversely subsample, and resize longest edge."""
     if not frames_bgr:
         raise ov_error("CV_VLM_003", "frames_bgr must not be empty")
     n = len(frames_bgr)
-    if max_frames == 1:
-        indices = [n // 2]
-    elif n <= max_frames:
-        indices = list(range(n))
-    else:
-        indices = sorted({int(round(i * (n - 1) / (max_frames - 1))) for i in range(max_frames)})
-
-    sampled_rgb: list[np.ndarray] = []
-    for idx in indices:
-        frame = frames_bgr[idx]
+    validated_bgr: list[np.ndarray] = []
+    for idx, frame in enumerate(frames_bgr):
         if (
             not isinstance(frame, np.ndarray)
             or frame.ndim != 3
@@ -170,6 +163,44 @@ def _validate_and_sample_frames(
                 "CV_VLM_003",
                 f"Invalid frame[{idx}] (expected HxWx3 uint8)",
             )
+        validated_bgr.append(frame)
+
+    if max_frames == 1:
+        indices = [n // 2]
+    elif n <= max_frames:
+        indices = list(range(n))
+    elif motion_diverse and max_frames >= 3:
+        # Anchor start/end frames, then pick the highest-motion frame inside each interior bucket.
+        motion_scores = [0.0] * n
+        prev_thumb = cv2.resize(
+            cv2.cvtColor(validated_bgr[0], cv2.COLOR_BGR2GRAY),
+            (64, 64),
+            interpolation=cv2.INTER_AREA,
+        )
+        for i in range(1, n):
+            cur_thumb = cv2.resize(
+                cv2.cvtColor(validated_bgr[i], cv2.COLOR_BGR2GRAY),
+                (64, 64),
+                interpolation=cv2.INTER_AREA,
+            )
+            motion_scores[i] = float(np.mean(np.abs(cur_thumb.astype(np.float32) - prev_thumb)))
+            prev_thumb = cur_thumb
+        picked = {0, n - 1}
+        slots = max_frames - 2
+        for s in range(slots):
+            b_start = 1 + (s * (n - 2)) // slots
+            b_end = 1 + ((s + 1) * (n - 2)) // slots
+            if b_end <= b_start:
+                b_end = min(n - 1, b_start + 1)
+            best_idx = max(range(b_start, b_end), key=lambda k: (motion_scores[k], -k))
+            picked.add(best_idx)
+        indices = sorted(picked)
+    else:
+        indices = sorted({int(round(i * (n - 1) / (max_frames - 1))) for i in range(max_frames)})
+
+    sampled_rgb: list[np.ndarray] = []
+    for idx in indices:
+        frame = validated_bgr[idx]
         h, w = int(frame.shape[0]), int(frame.shape[1])
         long_edge = max(h, w)
         resized = frame
@@ -264,6 +295,8 @@ def _parse_yesno_and_logit_prob(
     event_id: str,
     scores: Any = None,
     tokenizer: Any = None,
+    cached_yes_no_ids: tuple[list[int], list[int]] | None = None,
+    yes_threshold: float = 0.5,
 ) -> VlmVerificationOutput:
     """Parse Yes/No answer and calibrate confidence via logsumexp logits when available."""
     cleaned = ans_text.strip() if isinstance(ans_text, str) else ""
@@ -282,8 +315,12 @@ def _parse_yesno_and_logit_prob(
     ans_is_yes = verdict_tok == "yes"
     p_yes = 0.85 if ans_is_yes else 0.15
 
-    yes_ids, no_ids = _extract_yes_no_token_ids(tokenizer)
+    yes_ids, no_ids = (
+        cached_yes_no_ids if cached_yes_no_ids is not None else _extract_yes_no_token_ids(tokenizer)
+    )
     calibrated = False
+    verified = ans_is_yes
+    confidence = 0.85
     if starts_with_verdict and scores and len(scores) > 0 and yes_ids and no_ids:
         step0 = scores[0]
         row = step0[0] if getattr(step0, "ndim", 1) > 1 else step0
@@ -292,11 +329,10 @@ def _parse_yesno_and_logit_prob(
         if math.isfinite(z_yes) and math.isfinite(z_no):
             diff = max(-60.0, min(60.0, z_yes - z_no))
             logit_p_yes = 1.0 / (1.0 + math.exp(-diff))
-            if (logit_p_yes >= 0.5) == ans_is_yes:
-                p_yes = logit_p_yes
-                confidence = min(0.999, max(0.5, max(p_yes, 1.0 - p_yes)))
-                calibrated = True
-    verified = ans_is_yes
+            p_yes = logit_p_yes
+            verified = p_yes >= yes_threshold
+            confidence = min(0.999, max(0.5, max(p_yes, 1.0 - p_yes)))
+            calibrated = True
     if not calibrated:
         confidence = 0.85
 
@@ -328,6 +364,8 @@ class SmolVLM2Adapter:
         privacy_mode: Literal["strict", "relaxed"] = "strict",
         use_remote_api: bool = False,
         governor: VramBudgetGovernor | None = None,
+        yes_threshold: float = 0.5,
+        motion_diverse_sampling: bool = True,
     ) -> None:
         if not isinstance(model_id, str) or not model_id.strip():
             raise ov_error("CV_VLM_001", "model_id must be a non-empty string")
@@ -359,6 +397,13 @@ class SmolVLM2Adapter:
             raise ValueError(f"max_image_size must be >= 32, got {max_image_size!r}")
         if isinstance(max_new_tokens, bool) or max_new_tokens < 16:
             raise ValueError(f"max_new_tokens must be >= 16, got {max_new_tokens!r}")
+        if (
+            isinstance(yes_threshold, bool)
+            or not isinstance(yes_threshold, (int, float))
+            or not math.isfinite(yes_threshold)
+            or not (0.0 <= float(yes_threshold) <= 1.0)
+        ):
+            raise ValueError(f"yes_threshold must be in [0.0, 1.0], got {yes_threshold!r}")
 
         clean_model_id = model_id.strip()
         if privacy_mode == "strict" and (remote_flag or _is_remote_endpoint(clean_model_id)):
@@ -385,11 +430,14 @@ class SmolVLM2Adapter:
         self.privacy_mode = privacy_mode
         self.use_remote_api = use_remote_api
         self._governor = governor
+        self.yes_threshold = float(yes_threshold)
+        self.motion_diverse_sampling = bool(motion_diverse_sampling)
 
         self._lock = threading.RLock()
         self._processor: Any = None
         self._model: Any = None
         self._compute_dtype: Any = None
+        self._cached_yes_no_ids: tuple[list[int], list[int]] | None = None
         self._uses_quantized_device_map: bool = False
         self._active_quantization: str = quantization
         self._last_peak_vram_mb: float | None = None
@@ -481,14 +529,22 @@ class SmolVLM2Adapter:
                         model_kwargs: dict[str, Any] = {
                             "dtype": compute_dtype,
                             "local_files_only": local_only,
+                            "attn_implementation": "sdpa",
                         }
                         if quant_cfg is not None:
                             model_kwargs["quantization_config"] = quant_cfg
                             model_kwargs["device_map"] = {"": target_device}
-                        model = AutoModelForImageTextToText.from_pretrained(
-                            self.model_id,
-                            **model_kwargs,
-                        )
+                        try:
+                            model = AutoModelForImageTextToText.from_pretrained(
+                                self.model_id,
+                                **model_kwargs,
+                            )
+                        except (TypeError, ValueError):
+                            model_kwargs.pop("attn_implementation", None)
+                            model = AutoModelForImageTextToText.from_pretrained(
+                                self.model_id,
+                                **model_kwargs,
+                            )
                         if quant_cfg is None:
                             model = model.to(target_device)
                         model.eval()
@@ -509,6 +565,9 @@ class SmolVLM2Adapter:
 
                 self._processor = processor
                 self._model = model
+                self._cached_yes_no_ids = _extract_yes_no_token_ids(
+                    getattr(processor, "tokenizer", None)
+                )
                 self._uses_quantized_device_map = quant_cfg is not None
             except AppError:
                 raise
@@ -530,6 +589,7 @@ class SmolVLM2Adapter:
             self._model = None
             self._processor = None
             self._compute_dtype = None
+            self._cached_yes_no_ids = None
             self._uses_quantized_device_map = False
         gc.collect()
         try:
@@ -558,6 +618,7 @@ class SmolVLM2Adapter:
             frames_bgr,
             max_frames=self.max_frames,
             max_image_size=self.max_image_size,
+            motion_diverse=self.motion_diverse_sampling,
         )
 
         lease_ctx = (
@@ -617,7 +678,7 @@ class SmolVLM2Adapter:
                     if self.response_format == "vqa_yesno":
                         gen_out = self._model.generate(
                             **moved_inputs,
-                            max_new_tokens=min(self.max_new_tokens, 16),
+                            max_new_tokens=2,
                             do_sample=False,
                             return_dict_in_generate=True,
                             output_scores=True,
@@ -658,6 +719,8 @@ class SmolVLM2Adapter:
                         event_id=clean_event_id,
                         scores=gen_scores,
                         tokenizer=getattr(self._processor, "tokenizer", None),
+                        cached_yes_no_ids=self._cached_yes_no_ids,
+                        yes_threshold=self.yes_threshold,
                     )
                 if raw_answer and not raw_answer.lstrip().startswith(("{", "```")):
                     raw_answer = _JSON_PREFILL + raw_answer

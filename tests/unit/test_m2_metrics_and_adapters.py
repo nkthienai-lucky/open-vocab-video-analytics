@@ -26,7 +26,7 @@ from ov_analytics.eval_metrics import (
     compute_recall_at_k,
 )
 from ov_analytics.index.semantic_store import SemanticVideoIndex
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import NaturalLanguageQuery
 
 

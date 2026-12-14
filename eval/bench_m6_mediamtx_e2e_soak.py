@@ -113,13 +113,20 @@ def _build_davis_mp4(davis_root: Path, out_mp4: Path, *, num_frames: int = 300) 
 
 def _wait_tcp(host: str, port: int, *, timeout_sec: float = 15.0) -> None:
     deadline = time.monotonic() + timeout_sec
+    req = f"OPTIONS rtsp://{host}:{port}/ RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode("ascii")
     while time.monotonic() < deadline:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.5)
-            if sock.connect_ex((host, port)) == 0:
-                return
-        time.sleep(0.1)
-    raise TimeoutError(f"Timed out waiting for {host}:{port}")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                if sock.connect_ex((host, port)) == 0:
+                    sock.sendall(req)
+                    resp = sock.recv(256)
+                    if b"RTSP/1.0" in resp:
+                        return
+        except OSError:
+            pass
+        time.sleep(0.15)
+    raise TimeoutError(f"Timed out waiting for RTSP readiness on {host}:{port}")
 
 
 def _dump_rtsp_diagnostics(ffmpeg_log: Path | None) -> str:

@@ -19,7 +19,7 @@ from ov_analytics.errors import ov_error
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.pipeline.async_vlm_worker import AsyncVlmWorker
 from ov_analytics.pipeline.hot_path import HotPathPipeline
-from ov_analytics.runtime.vram_governor import NullGpuProbe, VramBudgetGovernor
+from ov_analytics.runtime import NullGpuProbe, VramBudgetGovernor
 from ov_analytics.schemas import (
     OpenVocabDetection,
     PipelineConfig,
@@ -137,6 +137,7 @@ def test_fastapi_e2e_stream_query_mjpeg_vlm_and_scrubbing(tmp_path: Path) -> Non
         live_hub=hub,
         tracker_backend="python",
         publish_jpeg=True,
+        always_publish_jpeg=True,
     )
     source = OpenCvVideoSource(mp4_path, cam_id=cfg.cam_id)
     stream_mgr = RtspStreamManager(

@@ -232,7 +232,8 @@ class AsyncVlmWorker:
                 is_retryable_vram = exc.code_str == "CV_VRAM_001" and attempt < attempts - 1
                 if not is_retryable_vram:
                     raise
-                if self._stop_event.wait(self._vram_retry_delay_sec):
+                delay_sec = min(3.0, self._vram_retry_delay_sec * (2.0**attempt))
+                if self._stop_event.wait(delay_sec):
                     raise ov_error(
                         "CV_VLM_002", "AsyncVlmWorker stopped during VRAM retry"
                     ) from exc

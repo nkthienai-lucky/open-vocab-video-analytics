@@ -21,7 +21,7 @@ from ov_analytics.adapters import BaseVideoMaskTracker, Sam2VideoTrackerAdapter,
 from ov_analytics.adapters.sam2_tracker import _evict_session_frames
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.masks.rle import decode_mask_rle, encode_mask_rle
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import (
     BoxPromptSpec,
     PointPromptSpec,

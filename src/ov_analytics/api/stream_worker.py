@@ -162,6 +162,7 @@ class RtspStreamManager:
         self._started_monotonic: float | None = None
         self._stopped_monotonic: float | None = None
         self._total_compute_sec = 0.0
+        self._compute_ms_window: deque[float] = deque(maxlen=512)
 
     @property
     def pipeline(self) -> HotPathPipeline:
@@ -341,6 +342,7 @@ class RtspStreamManager:
                             self._consecutive_errors = 0
                             self._reconnecting = False
                             self._total_compute_sec += dt
+                            self._compute_ms_window.append(dt * 1000.0)
                             self._frames_processed += 1
                             if res.ran_grounder:
                                 self._keyframe_ground_calls += 1
@@ -435,6 +437,14 @@ class RtspStreamManager:
                 if self._frames_processed > 0
                 else 0.0
             )
+            p95_compute_ms = 0.0
+            p99_compute_ms = 0.0
+            if self._compute_ms_window:
+                sorted_ms = sorted(self._compute_ms_window)
+                idx95 = min(len(sorted_ms) - 1, int(math.ceil(0.95 * len(sorted_ms))) - 1)
+                idx99 = min(len(sorted_ms) - 1, int(math.ceil(0.99 * len(sorted_ms))) - 1)
+                p95_compute_ms = round(sorted_ms[max(0, idx95)], 3)
+                p99_compute_ms = round(sorted_ms[max(0, idx99)], 3)
             return {
                 "attached": True,
                 "running": self._running,
@@ -460,4 +470,6 @@ class RtspStreamManager:
                 "stream_wall_fps": wall_fps,
                 "pipeline_compute_fps": compute_fps,
                 "mean_compute_ms": mean_compute_ms,
+                "p95_compute_ms": p95_compute_ms,
+                "p99_compute_ms": p99_compute_ms,
             }

@@ -31,7 +31,7 @@ from ov_analytics.errors import ov_error
 from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.masks.rle import encode_mask_rle
 from ov_analytics.pipeline import AsyncVlmWorker, HotPathPipeline
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import (
     NaturalLanguageQuery,
     PipelineConfig,
@@ -796,7 +796,10 @@ def test_owlv2_onnx_export_and_vision_runner_path(
             self._missing_key = missing_key
             self._dtype = dtype
 
-        def infer_multi(self, inputs: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+        def infer(
+            self, inputs: Mapping[str, np.ndarray], *, check_finite: bool = True
+        ) -> dict[str, np.ndarray]:
+            _ = check_finite
             self.calls.append(inputs)
             if self._missing_key:
                 return {"image_feats": np.ones((1, 4, 8), dtype=self._dtype)}

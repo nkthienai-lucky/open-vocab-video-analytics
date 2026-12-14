@@ -14,7 +14,7 @@ import numpy as np
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection
 
 DEFAULT_GROUNDING_DINO_MODEL = "IDEA-Research/grounding-dino-tiny"

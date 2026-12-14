@@ -22,7 +22,7 @@ from ov_analytics.adapters.protocols import BaseEmbeddingEncoder, BaseOpenVocabG
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
 from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
 
 
@@ -95,6 +95,8 @@ class HotPathPipeline:
         logger: StructuredLogger | None = None,
         tracker_backend: Literal["auto", "rust", "python"] = "auto",
         publish_jpeg: bool = True,
+        always_publish_jpeg: bool = False,
+        crop_context_margin: float | None = None,
     ) -> None:
         if encoder.dim != config.embedding_dim or index.dim != config.embedding_dim:
             raise ov_error(
@@ -104,10 +106,36 @@ class HotPathPipeline:
                     f"encoder={encoder.dim}, index={index.dim}"
                 ),
             )
+        resolved_margin = (
+            config.crop_context_margin if crop_context_margin is None else crop_context_margin
+        )
+        if (
+            isinstance(resolved_margin, bool)
+            or not isinstance(resolved_margin, (int, float))
+            or not math.isfinite(resolved_margin)
+            or not (0.0 <= float(resolved_margin) <= 0.5)
+        ):
+            raise ValueError(f"crop_context_margin must be in [0.0, 0.5], got {resolved_margin!r}")
         self.config = config
         self._grounder = grounder
         self._encoder = encoder
         self._index = index
+        cal_scale = getattr(encoder, "logit_scale", None)
+        cal_bias = getattr(encoder, "logit_bias", None)
+        if (
+            not isinstance(cal_scale, bool)
+            and isinstance(cal_scale, (int, float))
+            and math.isfinite(float(cal_scale))
+            and float(cal_scale) > 0.0
+            and not isinstance(cal_bias, bool)
+            and isinstance(cal_bias, (int, float))
+            and math.isfinite(float(cal_bias))
+        ):
+            self._index.set_calibration(float(cal_scale), float(cal_bias))
+        else:
+            self._index.set_calibration(
+                float(config.siglip_logit_scale), float(config.siglip_logit_bias)
+            )
         self._governor = (
             governor if governor is not None else VramBudgetGovernor(config.vram_budget)
         )
@@ -116,6 +144,8 @@ class HotPathPipeline:
             logger if logger is not None else get_logger("hot_path", edge_node_id=config.cam_id)
         )
         self._publish_jpeg = bool(publish_jpeg)
+        self._always_publish_jpeg = bool(always_publish_jpeg)
+        self._crop_context_margin = float(resolved_margin)
         self._tracker_backend: Literal["auto", "rust", "python"] = tracker_backend
         self._lock = threading.RLock()
         self._track_id_offset = 0
@@ -202,10 +232,20 @@ class HotPathPipeline:
         for trk in tracks:
             if trk.time_since_update > 0:
                 continue
-            x1 = max(0, min(w, int(round(trk.xyxy[0]))))
-            y1 = max(0, min(h, int(round(trk.xyxy[1]))))
-            x2 = max(0, min(w, int(round(trk.xyxy[2]))))
-            y2 = max(0, min(h, int(round(trk.xyxy[3]))))
+            x1_f, y1_f, x2_f, y2_f = (float(v) for v in trk.xyxy)
+            bw = max(0.0, x2_f - x1_f)
+            bh = max(0.0, y2_f - y1_f)
+            if self._crop_context_margin > 0.0 and bw > 0.0 and bh > 0.0:
+                pad_x = 0.5 * self._crop_context_margin * bw
+                pad_y = 0.5 * self._crop_context_margin * bh
+                x1_f -= pad_x
+                y1_f -= pad_y
+                x2_f += pad_x
+                y2_f += pad_y
+            x1 = max(0, min(w, int(round(x1_f))))
+            y1 = max(0, min(h, int(round(y1_f))))
+            x2 = max(0, min(w, int(round(x2_f))))
+            y2 = max(0, min(h, int(round(y2_f))))
             if (x2 - x1) < min_px or (y2 - y1) < min_px:
                 continue
             crop = frame_bgr[y1:y2, x1:x2]
@@ -309,7 +349,8 @@ class HotPathPipeline:
                 trk.xyxy for trk in raw_tracks if trk.time_since_update <= 2
             ]
             for trk in raw_tracks:
-                self._live_raw_ids[int(trk.track_id)] = self._ground_step
+                if trk.time_since_update == 0:
+                    self._live_raw_ids[int(trk.track_id)] = self._ground_step
             for closed in self._tracker.pop_closed_tracks():
                 self._live_raw_ids.pop(int(closed.track_id), None)
             max_step_cutoff = max(self.config.tracker.effective_lost_buffer, 1) + 2
@@ -356,13 +397,19 @@ class HotPathPipeline:
                     else:
                         unencoded_active.append(trk)
 
+                active_now_raw_ids = {
+                    int(t.track_id) + self._track_id_offset
+                    for t in raw_tracks
+                    if t.time_since_update == 0
+                }
                 encoded_or_unencoded_ids = {int(t.track_id) for t in selected_tracks} | {
                     int(t.track_id) for t in unencoded_active
                 }
                 live_offset_ids = [
                     rid + self._track_id_offset
                     for rid in self._live_raw_ids
-                    if (rid + self._track_id_offset) not in encoded_or_unencoded_ids
+                    if (rid + self._track_id_offset) in active_now_raw_ids
+                    and (rid + self._track_id_offset) not in encoded_or_unencoded_ids
                 ]
                 if selected_crops:
                     with self._governor.acquire_tier("hot"):
@@ -418,9 +465,9 @@ class HotPathPipeline:
                     *(int(trk.track_id) for trk in tracks),
                 )
 
-        # Encode MJPEG & publish outside self._lock so API calls never stall on JPEG CPU work.
+        # Encode MJPEG only when subscribers exist (or always_publish_jpeg=True).
         jpeg_bytes: bytes | None = None
-        if self._publish_jpeg:
+        if self._publish_jpeg and (self._always_publish_jpeg or self._live_hub.has_subscribers):
             ok, buf = cv2.imencode(".jpg", frame.frame_bgr)
             if ok:
                 jpeg_bytes = buf.tobytes()

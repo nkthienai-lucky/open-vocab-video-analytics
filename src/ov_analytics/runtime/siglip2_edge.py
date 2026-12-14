@@ -11,14 +11,14 @@ from typing import Literal
 
 import cv2
 import numpy as np
+from cv_edge_sdk.inference.multi_tensor import verify_sidecar_sha256
 from cv_edge_sdk.inference.runner import TensorRunner, create_tensor_runner, read_sidecar_meta
 from cv_edge_sdk.observability.errors import AppError
+from cv_edge_sdk.runtime.vram_governor import VramBudgetGovernor
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
-from ov_analytics.runtime.multi_tensor_runner import verify_sidecar_sha256
 from ov_analytics.runtime.precision_gate import l2_normalize_rows
-from ov_analytics.runtime.vram_governor import VramBudgetGovernor
 
 EdgeBackendName = Literal["onnx_cpu", "onnx_cuda", "trt_fp16", "trt_int8"]
 
@@ -89,6 +89,7 @@ class Siglip2EdgeVisionEncoder:
         logit_bias: float = -2.0,
         text_encoder: BaseEmbeddingEncoder | None = None,
         governor: VramBudgetGovernor | None = None,
+        graph_l2_normalized: bool | None = None,
     ) -> None:
         if isinstance(batch_size, bool) or batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
@@ -111,6 +112,10 @@ class Siglip2EdgeVisionEncoder:
         self._logit_bias = float(logit_bias)
         self._text_encoder = text_encoder
         self._governor = governor
+        self._graph_l2_normalized_cfg = graph_l2_normalized
+        self._graph_l2_normalized = (
+            bool(graph_l2_normalized) if graph_l2_normalized is not None else False
+        )
         self._runner: TensorRunner | None = None
 
         if self._governor is not None:
@@ -155,6 +160,7 @@ class Siglip2EdgeVisionEncoder:
             sha_key=sha_key,
             verify_sha256=self.verify_sha256,
             strict_meta=self.strict_meta,
+            registry=OV_ERROR_REGISTRY,
         )
 
     def _load_calibration_from_sidecar(self) -> None:
@@ -177,6 +183,8 @@ class Siglip2EdgeVisionEncoder:
             and math.isfinite(float(bias))
         ):
             self._logit_bias = float(bias)
+        if self._graph_l2_normalized_cfg is None and isinstance(meta.get("l2_normalized"), bool):
+            self._graph_l2_normalized = bool(meta["l2_normalized"])
 
     def load(self) -> None:
         if self._runner is not None:
@@ -249,7 +257,8 @@ class Siglip2EdgeVisionEncoder:
                 f"Siglip2EdgeVisionEncoder inference failed ({self.backend}): {exc}",
             ) from exc
 
-        return l2_normalize_rows(np.concatenate(chunks, axis=0))
+        merged = np.concatenate(chunks, axis=0)
+        return merged if self._graph_l2_normalized else l2_normalize_rows(merged)
 
     def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
         if not crops_bgr:

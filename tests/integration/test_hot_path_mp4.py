@@ -62,6 +62,7 @@ def test_hot_path_mp4_end_to_end_retrieval_and_motion_gate(tmp_path: Path) -> No
         encoder=encoder,
         index=index,
         tracker_backend="auto",
+        always_publish_jpeg=True,
     )
 
     try:

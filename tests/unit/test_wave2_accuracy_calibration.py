@@ -144,6 +144,7 @@ def test_hot_path_crop_size_and_blur_quality_gate(tmp_path: Path) -> None:
         embedding_dim=8,
         min_crop_size_px=24,
         min_crop_blur_var=20.0,
+        crop_context_margin=0.0,
         motion_gate=MotionGateConfig(enabled=False),
     )
     index = SemanticVideoIndex(tmp_path / "qgate.db", embedding_dim=8, gallery_backend="python")

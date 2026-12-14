@@ -20,7 +20,8 @@ from ov_analytics.schemas import (
 
 def test_ov_error_registry_contains_core_and_domain_codes() -> None:
     expected = set(CORE_ERROR_META.keys()) | set(OV_ERROR_META.keys())
-    assert len(CORE_ERROR_META) == 15
+    assert len(CORE_ERROR_META) == 17
+    assert {"CV_VRAM_001", "CV_VRAM_002"}.issubset(CORE_ERROR_META.keys())
     assert len(OV_ERROR_META) == 14
     assert OV_ERROR_REGISTRY.codes() == frozenset(expected)
 
