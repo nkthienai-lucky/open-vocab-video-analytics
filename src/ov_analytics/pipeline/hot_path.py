@@ -195,6 +195,8 @@ class HotPathPipeline:
         tracks: Sequence[TrackOutput],
     ) -> tuple[list[TrackOutput], list[np.ndarray]]:
         h, w = frame_bgr.shape[:2]
+        min_px = self.config.min_crop_size_px
+        min_blur = self.config.min_crop_blur_var
         valid_tracks: list[TrackOutput] = []
         crops: list[np.ndarray] = []
         for trk in tracks:
@@ -204,11 +206,15 @@ class HotPathPipeline:
             y1 = max(0, min(h, int(round(trk.xyxy[1]))))
             x2 = max(0, min(w, int(round(trk.xyxy[2]))))
             y2 = max(0, min(h, int(round(trk.xyxy[3]))))
-            if (x2 - x1) < 1 or (y2 - y1) < 1:
+            if (x2 - x1) < min_px or (y2 - y1) < min_px:
                 continue
             crop = frame_bgr[y1:y2, x1:x2]
             if crop.size == 0:
                 continue
+            if min_blur > 0.0:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                if float(cv2.Laplacian(gray, cv2.CV_64F).var()) < min_blur:
+                    continue
             valid_tracks.append(trk)
             crops.append(crop)
         return valid_tracks, crops

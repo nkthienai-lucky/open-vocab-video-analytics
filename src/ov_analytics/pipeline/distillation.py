@@ -122,11 +122,15 @@ def extract_clip_features(
     )
 
 
-def teacher_output_to_soft_prob(output: VlmVerificationOutput) -> float:
-    """Map (verified, confidence in [0,1]) monotonically onto [1e-4, 1 - 1e-4]."""
-    conf = min(1.0, max(0.0, float(output.confidence)))
-    raw_p = (0.5 + 0.5 * conf) if output.verified else (0.5 - 0.5 * conf)
-    return min(1.0 - 1e-4, max(1e-4, raw_p))
+def teacher_output_to_soft_prob(
+    output: VlmVerificationOutput,
+    *,
+    eps: float = 1e-4,
+) -> float:
+    """Map calibrated binary (verified, confidence in [0.5, 1.0]) onto [eps, 1 - eps]."""
+    conf = max(0.5, min(1.0, float(output.confidence)))
+    prob = conf if output.verified else (1.0 - conf)
+    return max(eps, min(1.0 - eps, prob))
 
 
 @dataclass(frozen=True, slots=True)

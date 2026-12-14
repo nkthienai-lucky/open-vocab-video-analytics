@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
@@ -243,7 +244,7 @@ class Siglip2Encoder:
 
         cleaned: list[str] = []
         for idx, raw in enumerate(texts):
-            s = raw.strip()
+            s = raw.strip().lower()
             if not s:
                 raise ov_error("CV_QUERY_001", f"texts[{idx}] must not be blank")
             cleaned.append(s)
@@ -387,5 +388,13 @@ def export_siglip2_vision_onnx(
             "max": (32, 3, imgsz_hw[0], imgsz_hw[1]),
         },
     )
+    if hasattr(model, "logit_scale") and model.logit_scale is not None:
+        scale_val = float(model.logit_scale.exp().detach().float().reshape(()).item())
+        if math.isfinite(scale_val) and scale_val > 0.0:
+            meta["logit_scale"] = scale_val
+    if hasattr(model, "logit_bias") and model.logit_bias is not None:
+        bias_val = float(model.logit_bias.detach().float().reshape(()).item())
+        if math.isfinite(bias_val):
+            meta["logit_bias"] = bias_val
     write_sidecar_meta(out_path, meta)
     return out_path

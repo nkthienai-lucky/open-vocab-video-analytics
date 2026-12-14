@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Literal
 
 import cv2
 import numpy as np
-from cv_edge_sdk.inference.runner import TensorRunner, create_tensor_runner
+from cv_edge_sdk.inference.runner import TensorRunner, create_tensor_runner, read_sidecar_meta
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder
@@ -125,13 +126,21 @@ class Siglip2EdgeVisionEncoder:
 
     @property
     def logit_scale(self) -> float:
-        if self._text_encoder is not None and hasattr(self._text_encoder, "logit_scale"):
+        if (
+            self._text_encoder is not None
+            and getattr(self._text_encoder, "is_loaded", True)
+            and hasattr(self._text_encoder, "logit_scale")
+        ):
             return float(self._text_encoder.logit_scale)
         return self._logit_scale
 
     @property
     def logit_bias(self) -> float:
-        if self._text_encoder is not None and hasattr(self._text_encoder, "logit_bias"):
+        if (
+            self._text_encoder is not None
+            and getattr(self._text_encoder, "is_loaded", True)
+            and hasattr(self._text_encoder, "logit_bias")
+        ):
             return float(self._text_encoder.logit_bias)
         return self._logit_bias
 
@@ -148,10 +157,32 @@ class Siglip2EdgeVisionEncoder:
             strict_meta=self.strict_meta,
         )
 
+    def _load_calibration_from_sidecar(self) -> None:
+        try:
+            meta = read_sidecar_meta(self.model_path)
+        except (ValueError, OSError):
+            return
+        scale = meta.get("logit_scale")
+        bias = meta.get("logit_bias")
+        if (
+            not isinstance(scale, bool)
+            and isinstance(scale, (int, float))
+            and math.isfinite(float(scale))
+            and float(scale) > 0.0
+        ):
+            self._logit_scale = float(scale)
+        if (
+            not isinstance(bias, bool)
+            and isinstance(bias, (int, float))
+            and math.isfinite(float(bias))
+        ):
+            self._logit_bias = float(bias)
+
     def load(self) -> None:
         if self._runner is not None:
             return
         self._verify_sidecar_if_requested()
+        self._load_calibration_from_sidecar()
         self._runner = create_tensor_runner(
             self.model_path,
             self.backend,

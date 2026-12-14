@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import gc
 import logging
+import sys
+import threading
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -67,6 +70,54 @@ def _tight_bbox_from_mask(mask_u8: np.ndarray) -> tuple[float, float, float, flo
     x2 = float(int(xs.max()) + 1)
     y2 = float(int(ys.max()) + 1)
     return (x1, y1, x2, y2)
+
+
+def _outputs_occluded(outputs: Any) -> bool:
+    """Return True when SAM 2.1 reports non-finite or all-negative object_score_logits."""
+    obj_scores = getattr(outputs, "object_score_logits", None)
+    if obj_scores is None:
+        return False
+    if hasattr(obj_scores, "detach"):
+        arr = np.asarray(obj_scores.detach().float().cpu().numpy(), dtype=np.float32)
+    else:
+        arr = np.asarray(obj_scores, dtype=np.float32)
+    if arr.size == 0:
+        return False
+    if not np.all(np.isfinite(arr)):
+        return True
+    return bool(np.max(arr) < 0.0)
+
+
+def _clamp_resolved_prompts(
+    prompts: Mapping[int, BoxPromptSpec | PointPromptSpec],
+    *,
+    frame_hw: tuple[int, int],
+) -> dict[int, BoxPromptSpec | PointPromptSpec]:
+    """Clamp box/point coordinates into valid image bounds."""
+    h, w = frame_hw
+    clamped: dict[int, BoxPromptSpec | PointPromptSpec] = {}
+    max_x = float(max(w - 1, 0))
+    max_y = float(max(h - 1, 0))
+    for oid, prompt in prompts.items():
+        if isinstance(prompt, BoxPromptSpec):
+            x1, y1, x2, y2 = prompt.xyxy
+            cx1 = max(0.0, min(float(w), x1))
+            cy1 = max(0.0, min(float(h), y1))
+            cx2 = max(0.0, min(float(w), x2))
+            cy2 = max(0.0, min(float(h), y2))
+            if cx2 <= cx1 or cy2 <= cy1:
+                raise ov_error(
+                    "CV_MASK_001",
+                    f"Prompt box {(x1, y1, x2, y2)} is degenerate inside frame {(h, w)}",
+                )
+            clamped[oid] = BoxPromptSpec(xyxy=(cx1, cy1, cx2, cy2), label=prompt.label)
+        else:
+            px, py = prompt.xy
+            clamped[oid] = PointPromptSpec(
+                xy=(max(0.0, min(max_x, px)), max(0.0, min(max_y, py))),
+                is_positive=prompt.is_positive,
+            )
+    return clamped
 
 
 def _evict_session_frames(
@@ -153,6 +204,7 @@ class Sam2VideoTrackerAdapter:
         self._model: Any = None
         self._torch_dtype: Any = None
         self._last_peak_vram_mb: float | None = None
+        self._lock = threading.RLock()
         self._sessions: dict[str, _SessionState] = {}
 
         if self._governor is not None:
@@ -164,7 +216,8 @@ class Sam2VideoTrackerAdapter:
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None and self._processor is not None
+        with self._lock:
+            return self._model is not None and self._processor is not None
 
     @property
     def last_peak_vram_mb(self) -> float | None:
@@ -172,48 +225,55 @@ class Sam2VideoTrackerAdapter:
 
     @property
     def active_session_ids(self) -> tuple[str, ...]:
-        return tuple(self._sessions.keys())
+        with self._lock:
+            return tuple(self._sessions.keys())
 
     def session_memory_len(self, session_id: str) -> int:
-        state = self._sessions.get(session_id)
-        if state is None:
-            return 0
-        return len(state.policy)
+        with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None:
+                return 0
+            return len(state.policy)
 
     def load(self) -> None:
         """Lazily load SAM 2.1 weights and cast to BF16 on CUDA (FP32 on CPU)."""
-        if self.is_loaded:
-            return
-        try:
-            import torch
-            from transformers import Sam2VideoModel, Sam2VideoProcessor
-
-            use_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
-            target_device = self.device if use_cuda else "cpu"
-            target_dtype = torch.bfloat16 if use_cuda else torch.float32
-            self.device = target_device
-            self._torch_dtype = target_dtype
-
+        with self._lock:
+            if self.is_loaded:
+                return
             try:
-                processor = Sam2VideoProcessor.from_pretrained(self.model_id, local_files_only=True)
-                model = Sam2VideoModel.from_pretrained(self.model_id, local_files_only=True)
-            except OSError:
-                processor = Sam2VideoProcessor.from_pretrained(self.model_id)
-                model = Sam2VideoModel.from_pretrained(self.model_id)
+                import torch
+                from transformers import Sam2VideoModel, Sam2VideoProcessor
 
-            model.to(device=target_device, dtype=target_dtype)
-            model.eval()
-            self._processor = processor
-            self._model = model
-        except Exception as exc:
-            if _is_cuda_oom(exc):
-                if self._governor is not None:
-                    self._governor.record_oom_shedding(exc)
-                self.unload()
-                raise ov_error("CV_VRAM_002", f"CUDA OOM loading {self.model_id}: {exc}") from exc
-            raise ov_error(
-                "CV_MASK_001", f"Failed to load SAM 2.1 '{self.model_id}': {exc}"
-            ) from exc
+                use_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
+                target_device = self.device if use_cuda else "cpu"
+                target_dtype = torch.bfloat16 if use_cuda else torch.float32
+                self.device = target_device
+                self._torch_dtype = target_dtype
+
+                try:
+                    processor = Sam2VideoProcessor.from_pretrained(
+                        self.model_id, local_files_only=True
+                    )
+                    model = Sam2VideoModel.from_pretrained(self.model_id, local_files_only=True)
+                except OSError:
+                    processor = Sam2VideoProcessor.from_pretrained(self.model_id)
+                    model = Sam2VideoModel.from_pretrained(self.model_id)
+
+                model.to(device=target_device, dtype=target_dtype)
+                model.eval()
+                self._processor = processor
+                self._model = model
+            except Exception as exc:
+                if _is_cuda_oom(exc):
+                    if self._governor is not None:
+                        self._governor.record_oom_shedding(exc)
+                    self.unload()
+                    raise ov_error(
+                        "CV_VRAM_002", f"CUDA OOM loading {self.model_id}: {exc}"
+                    ) from exc
+                raise ov_error(
+                    "CV_MASK_001", f"Failed to load SAM 2.1 '{self.model_id}': {exc}"
+                ) from exc
 
     def unload(self) -> None:
         """Clear active sessions, model weights, and CUDA cache.
@@ -223,16 +283,17 @@ class Sam2VideoTrackerAdapter:
         raises ``CV_MASK_001``, whereas ``track_mask`` will re-seed a fresh session
         on the next incoming frame using the caller's prompt.
         """
-        cleared = len(self._sessions)
-        if cleared:
-            _logger.warning(
-                "Sam2VideoTrackerAdapter.unload cleared %d active session(s)",
-                cleared,
-            )
-        self._sessions.clear()
-        self._model = None
-        self._processor = None
-        self._torch_dtype = None
+        with self._lock:
+            cleared = len(self._sessions)
+            if cleared:
+                _logger.warning(
+                    "Sam2VideoTrackerAdapter.unload cleared %d active session(s)",
+                    cleared,
+                )
+            self._sessions.clear()
+            self._model = None
+            self._processor = None
+            self._torch_dtype = None
         gc.collect()
         try:
             import torch
@@ -292,29 +353,68 @@ class Sam2VideoTrackerAdapter:
     ) -> dict[int, TrackMaskRecord]:
         """Convert (num_objs, 1, H, W) mask logits to non-overlapping TrackMaskRecords."""
         h, w = frame_hw
-        logits_np = np.asarray(logits.detach().float().cpu().numpy(), dtype=np.float32)
-        if logits_np.ndim == 4:
-            scores = logits_np[:, 0, :, :]
-        elif logits_np.ndim == 3:
-            scores = logits_np
-        else:
-            raise ov_error("CV_MASK_001", f"Unexpected SAM 2.1 mask shape: {logits_np.shape}")
+        torch_mod = sys.modules.get("torch")
+        tensor_cls = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+        binary_masks: list[np.ndarray]
 
-        if scores.shape[0] != len(obj_ids):
-            raise ov_error(
-                "CV_MASK_001",
-                f"Object count mismatch: logits={scores.shape[0]} vs obj_ids={len(obj_ids)}",
-            )
-
-        n_objs = len(obj_ids)
-        if n_objs == 1:
-            binary_masks = [(scores[0] > 0.0).astype(np.uint8)]
+        if isinstance(tensor_cls, type) and isinstance(logits, tensor_cls):
+            tensor_logits: Any = logits
+            with torch_mod.inference_mode():  # type: ignore[union-attr]
+                scores_t = tensor_logits.detach().float()
+                if scores_t.ndim == 4:
+                    scores_t = scores_t[:, 0, :, :]
+                elif scores_t.ndim != 3:
+                    raise ov_error(
+                        "CV_MASK_001",
+                        f"Unexpected SAM 2.1 mask shape: {tuple(scores_t.shape)}",
+                    )
+                if int(scores_t.shape[0]) != len(obj_ids):
+                    raise ov_error(
+                        "CV_MASK_001",
+                        f"Object count mismatch: logits={int(scores_t.shape[0])} vs "
+                        f"obj_ids={len(obj_ids)}",
+                    )
+                n_objs = len(obj_ids)
+                u8_dtype = torch_mod.uint8  # type: ignore[union-attr]
+                if n_objs == 1:
+                    masks_u8_t = (scores_t[0] > 0.0).unsqueeze(0).to(dtype=u8_dtype)
+                else:
+                    best_val, best_obj = scores_t.max(dim=0)
+                    valid_fg = best_val > 0.0
+                    masks_u8_t = torch_mod.stack(  # type: ignore[union-attr]
+                        [((best_obj == i) & valid_fg).to(dtype=u8_dtype) for i in range(n_objs)],
+                        dim=0,
+                    )
+                masks_np = masks_u8_t.cpu().numpy()
+                binary_masks = [
+                    np.ascontiguousarray(masks_np[i], dtype=np.uint8) for i in range(n_objs)
+                ]
         else:
-            # Resolve multi-object overlaps via argmax over positive logits (> 0.0).
-            best_obj = np.argmax(scores, axis=0)
-            best_val = np.max(scores, axis=0)
-            valid_fg = best_val > 0.0
-            binary_masks = [((best_obj == i) & valid_fg).astype(np.uint8) for i in range(n_objs)]
+            logits_np = np.asarray(logits.detach().float().cpu().numpy(), dtype=np.float32)
+            if logits_np.ndim == 4:
+                scores = logits_np[:, 0, :, :]
+            elif logits_np.ndim == 3:
+                scores = logits_np
+            else:
+                raise ov_error("CV_MASK_001", f"Unexpected SAM 2.1 mask shape: {logits_np.shape}")
+
+            if scores.shape[0] != len(obj_ids):
+                raise ov_error(
+                    "CV_MASK_001",
+                    f"Object count mismatch: logits={scores.shape[0]} vs obj_ids={len(obj_ids)}",
+                )
+
+            n_objs = len(obj_ids)
+            if n_objs == 1:
+                binary_masks = [(scores[0] > 0.0).astype(np.uint8)]
+            else:
+                # Resolve multi-object overlaps via argmax over positive logits (> 0.0).
+                best_obj = np.argmax(scores, axis=0)
+                best_val = np.max(scores, axis=0)
+                valid_fg = best_val > 0.0
+                binary_masks = [
+                    ((best_obj == i) & valid_fg).astype(np.uint8) for i in range(n_objs)
+                ]
 
         records: dict[int, TrackMaskRecord] = {}
         for oid, mask_u8 in zip(obj_ids, binary_masks, strict=True):
@@ -351,8 +451,7 @@ class Sam2VideoTrackerAdapter:
         h, w = _validate_frame_bgr(frame_bgr)
 
         resolved_prompts, labels = self._resolve_prompts_before_mask_lease(frame_bgr, prompts)
-
-        from contextlib import nullcontext
+        resolved_prompts = _clamp_resolved_prompts(resolved_prompts, frame_hw=(h, w))
 
         lease_ctx = (
             self._governor.acquire_tier("mask", self.estimated_vram_mb)
@@ -360,7 +459,7 @@ class Sam2VideoTrackerAdapter:
             else nullcontext()
         )
         try:
-            with lease_ctx:
+            with lease_ctx, self._lock:
                 self.load()
                 import torch
                 from PIL import Image
@@ -473,6 +572,14 @@ class Sam2VideoTrackerAdapter:
                     adm.evicted_frames,
                     pinned_seeds=frozenset(policy.seed_frames),
                 )
+                records = self._masks_to_records(
+                    logits,
+                    obj_ids=ordered_obj_ids,
+                    labels=labels,
+                    frame_idx=clean_fidx,
+                    ts_ms=clean_ts,
+                    frame_hw=(h, w),
+                )
                 self._sessions[session_id] = _SessionState(
                     session=session,
                     policy=policy,
@@ -482,14 +589,7 @@ class Sam2VideoTrackerAdapter:
                     frame_hw=(h, w),
                     eviction_count=len(adm.evicted_frames),
                 )
-                return self._masks_to_records(
-                    logits,
-                    obj_ids=ordered_obj_ids,
-                    labels=labels,
-                    frame_idx=clean_fidx,
-                    ts_ms=clean_ts,
-                    frame_hw=(h, w),
-                )
+                return records
         except AppError:
             raise
         except Exception as exc:
@@ -509,24 +609,9 @@ class Sam2VideoTrackerAdapter:
         ts_ms: int,
     ) -> dict[int, TrackMaskRecord]:
         """Propagate an active SAM 2.1 streaming session to the next frame_idx."""
-        state = self._sessions.get(session_id)
-        if state is None:
-            raise ov_error("CV_MASK_001", f"Unknown SAM 2.1 session '{session_id}'")
         clean_fidx = _validate_non_bool_int(frame_idx, "frame_idx", non_negative=True)
         clean_ts = _validate_non_bool_int(ts_ms, "ts_ms", non_negative=True)
-        if clean_fidx <= state.last_frame_idx:
-            raise ov_error(
-                "CV_MASK_001",
-                f"frame_idx ({clean_fidx}) must be > last_frame_idx ({state.last_frame_idx})",
-            )
         h, w = _validate_frame_bgr(frame_bgr)
-        if (h, w) != state.frame_hw:
-            raise ov_error(
-                "CV_MASK_002",
-                f"Frame dimensions {(h, w)} do not match session {state.frame_hw}",
-            )
-
-        from contextlib import nullcontext
 
         lease_ctx = (
             self._governor.acquire_tier("mask", self.estimated_vram_mb)
@@ -534,7 +619,21 @@ class Sam2VideoTrackerAdapter:
             else nullcontext()
         )
         try:
-            with lease_ctx:
+            with lease_ctx, self._lock:
+                state = self._sessions.get(session_id)
+                if state is None:
+                    raise ov_error("CV_MASK_001", f"Unknown SAM 2.1 session '{session_id}'")
+                if clean_fidx <= state.last_frame_idx:
+                    raise ov_error(
+                        "CV_MASK_001",
+                        f"frame_idx ({clean_fidx}) must be > last_frame_idx "
+                        f"({state.last_frame_idx})",
+                    )
+                if (h, w) != state.frame_hw:
+                    raise ov_error(
+                        "CV_MASK_002",
+                        f"Frame dimensions {(h, w)} do not match session {state.frame_hw}",
+                    )
                 self.load()
                 import torch
                 from PIL import Image
@@ -564,16 +663,7 @@ class Sam2VideoTrackerAdapter:
                         torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
                     )
 
-                adm = state.policy.record_frame(clean_fidx, is_seed=False)
-                _evict_session_frames(
-                    state.session,
-                    adm.evicted_frames,
-                    pinned_seeds=frozenset(state.policy.seed_frames),
-                )
-                state.last_frame_idx = clean_fidx
-                state.eviction_count += len(adm.evicted_frames)
-
-                return self._masks_to_records(
+                records = self._masks_to_records(
                     logits,
                     obj_ids=state.obj_ids,
                     labels=state.labels,
@@ -581,6 +671,27 @@ class Sam2VideoTrackerAdapter:
                     ts_ms=clean_ts,
                     frame_hw=(h, w),
                 )
+                has_any_fg = any(rec.bbox_xyxy is not None for rec in records.values())
+                if _outputs_occluded(outputs) or not has_any_fg:
+                    # Skip memory admission on occluded/empty frames to avoid memory-bank poisoning.
+                    _evict_session_frames(
+                        state.session,
+                        (clean_fidx,),
+                        pinned_seeds=frozenset(state.policy.seed_frames),
+                    )
+                    state.last_frame_idx = clean_fidx
+                    state.eviction_count += 1
+                else:
+                    adm = state.policy.record_frame(clean_fidx, is_seed=False)
+                    _evict_session_frames(
+                        state.session,
+                        adm.evicted_frames,
+                        pinned_seeds=frozenset(state.policy.seed_frames),
+                    )
+                    state.last_frame_idx = clean_fidx
+                    state.eviction_count += len(adm.evicted_frames)
+
+                return records
         except AppError:
             raise
         except Exception as exc:
@@ -595,7 +706,8 @@ class Sam2VideoTrackerAdapter:
 
     def end_session(self, session_id: str) -> None:
         """Close and release a streaming SAM 2.1 session."""
-        self._sessions.pop(session_id, None)
+        with self._lock:
+            self._sessions.pop(session_id, None)
 
     def track_mask(
         self,
@@ -613,7 +725,9 @@ class Sam2VideoTrackerAdapter:
         """
         clean_tid = _validate_non_bool_int(track_id, "track_id")
         sid = f"track:{clean_tid}"
-        if sid not in self._sessions:
+        with self._lock:
+            has_session = sid in self._sessions
+        if not has_session:
             records = self.start_session(
                 sid,
                 frame_bgr,
@@ -622,5 +736,21 @@ class Sam2VideoTrackerAdapter:
                 ts_ms=ts_ms,
             )
             return records[clean_tid]
-        records = self.propagate_frame(sid, frame_bgr, frame_idx=frame_idx, ts_ms=ts_ms)
-        return records[clean_tid]
+        try:
+            records = self.propagate_frame(sid, frame_bgr, frame_idx=frame_idx, ts_ms=ts_ms)
+            return records[clean_tid]
+        except AppError as exc:
+            if exc.code_str != "CV_MASK_001":
+                raise
+            with self._lock:
+                session_gone = sid not in self._sessions
+            if not session_gone:
+                raise
+            records = self.start_session(
+                sid,
+                frame_bgr,
+                {clean_tid: prompt},
+                frame_idx=frame_idx,
+                ts_ms=ts_ms,
+            )
+            return records[clean_tid]

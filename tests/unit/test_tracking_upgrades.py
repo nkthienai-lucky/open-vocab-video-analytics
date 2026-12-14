@@ -144,6 +144,7 @@ def test_open_vocab_preset_suppresses_blip_and_handles_label_oscillation(tmp_pat
         enable_cmc=False,
         enable_reid_recovery=False,
         adaptive_keyframe_stride=False,
+        min_crop_blur_var=0.0,
         motion_gate=MotionGateConfig(enabled=False),
     )
     index = SemanticVideoIndex(tmp_path / "osc.db", embedding_dim=768, gallery_backend="python")
@@ -206,6 +207,7 @@ def test_hot_path_cmc_and_adaptive_stride_on_panning_scene(tmp_path: Path) -> No
         adaptive_keyframe_stride=True,
         adaptive_min_stride=2,
         enable_cmc=True,
+        min_crop_blur_var=0.0,
         enable_reid_recovery=False,
         motion_gate=MotionGateConfig(enabled=False),
     )
@@ -343,6 +345,7 @@ def test_hot_path_reid_recovers_canonical_id_and_resets_cleanly(tmp_path: Path) 
         enable_cmc=False,
         enable_reid_recovery=True,
         reid_cos_threshold=0.80,
+        min_crop_blur_var=0.0,
         tracker=PipelineConfig.for_open_vocab("x").tracker.model_copy(
             update={"lost_track_buffer_frames": 1, "min_lost_buffer_frames": 1}
         ),
@@ -435,6 +438,7 @@ def test_hot_path_coasting_track_not_stolen_and_retains_alias(tmp_path: Path) ->
         enable_reid_recovery=True,
         reid_cos_threshold=0.75,
         reid_max_gap_frames=2,
+        min_crop_blur_var=0.0,
         tracker=PipelineConfig.for_open_vocab("x").tracker.model_copy(
             update={"lost_track_buffer_frames": 6, "min_lost_buffer_frames": 6}
         ),
@@ -688,6 +692,7 @@ def test_hot_path_reindex_cooldown_skips_redundant_encode(tmp_path: Path) -> Non
         reindex_cooldown_frames=5,
         enable_cmc=False,
         adaptive_keyframe_stride=False,
+        min_crop_blur_var=0.0,
         motion_gate=MotionGateConfig(enabled=False),
     )
     enc = _CountingEncoder({1: proto})

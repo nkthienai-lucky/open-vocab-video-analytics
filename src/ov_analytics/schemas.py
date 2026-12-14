@@ -254,6 +254,7 @@ class NaturalLanguageQuery(_StrictModel):
     max_t_ms: int | None = Field(default=None, ge=0)
     top_k: int = Field(default=10, ge=1, le=200)
     min_calibrated_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    deduplicate_tracks: StrictBool = False
 
     @field_validator("query_text")
     @classmethod
@@ -456,6 +457,8 @@ class PipelineConfig(_StrictModel):
     reid_max_center_dist_ratio: float = Field(default=0.40, gt=0.0)
     reid_ema_alpha: float = Field(default=0.30, gt=0.0, le=1.0)
     reindex_cooldown_frames: int = Field(default=0, ge=0)
+    min_crop_size_px: int = Field(default=1, ge=1)
+    min_crop_blur_var: float = Field(default=0.0, ge=0.0)
 
     @field_validator("cam_id")
     @classmethod
@@ -473,6 +476,7 @@ class PipelineConfig(_StrictModel):
         "adaptive_min_stride",
         "reid_max_gap_frames",
         "reindex_cooldown_frames",
+        "min_crop_size_px",
         mode="before",
     )
     @classmethod
@@ -485,6 +489,7 @@ class PipelineConfig(_StrictModel):
         "reid_cos_threshold",
         "reid_max_center_dist_ratio",
         "reid_ema_alpha",
+        "min_crop_blur_var",
         mode="before",
     )
     @classmethod
@@ -501,6 +506,8 @@ class PipelineConfig(_StrictModel):
             "adaptive_keyframe_stride": True,
             "enable_reid_recovery": True,
             "reindex_cooldown_frames": 15,
+            "min_crop_size_px": 20,
+            "min_crop_blur_var": 15.0,
             "tracker": open_vocab_tracker_preset(),
         }
         defaults.update(overrides)
