@@ -1,0 +1,87 @@
+{
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "hard_ceiling_mb": 6656,
+    "baseline_nvml_vram_mb": 256,
+    "peak_nvml_vram_mb": 1089,
+    "cv_vram_001_events": 0,
+    "cv_vram_002_events": 0
+  },
+  "multi_stream_4cam": {
+    "scenes": [
+      "car-shadow",
+      "cows",
+      "bus",
+      "horsejump-high"
+    ],
+    "frames_per_stream": 200,
+    "total_target_frames": 800,
+    "total_frames_processed": 800,
+    "total_capture_dropped_frames": 0,
+    "elapsed_wall_sec": 8.387,
+    "aggregate_system_wall_fps": 95.38,
+    "aggregate_compute_fps": 100.74,
+    "batcher": {
+      "running": true,
+      "total_requests": 173,
+      "batches_dispatched": 91,
+      "mean_batch_size": 1.901,
+      "max_batch_size": 4,
+      "max_batch_wait_ms": 4.0
+    },
+    "cross_camera_query_ok": true,
+    "per_stream": {
+      "car-shadow": {
+        "frames_processed": 200,
+        "pipeline_compute_fps": 26.37,
+        "mean_compute_ms": 37.919,
+        "p95_compute_ms": 170.778,
+        "keyframe_ground_calls": 40,
+        "embeddings_indexed": 6
+      },
+      "cows": {
+        "frames_processed": 200,
+        "pipeline_compute_fps": 25.97,
+        "mean_compute_ms": 38.502,
+        "p95_compute_ms": 166.043,
+        "keyframe_ground_calls": 40,
+        "embeddings_indexed": 14
+      },
+      "bus": {
+        "frames_processed": 200,
+        "pipeline_compute_fps": 24.06,
+        "mean_compute_ms": 41.564,
+        "p95_compute_ms": 172.809,
+        "keyframe_ground_calls": 47,
+        "embeddings_indexed": 14
+      },
+      "horsejump-high": {
+        "frames_processed": 200,
+        "pipeline_compute_fps": 24.34,
+        "mean_compute_ms": 41.084,
+        "p95_compute_ms": 169.578,
+        "keyframe_ground_calls": 46,
+        "embeddings_indexed": 14
+      }
+    }
+  },
+  "cpu_edge_onnx": {
+    "backend": "onnx_cpu",
+    "model_path": "data/models/siglip2_vision.onnx",
+    "crops_count": 64,
+    "batch_size": 8,
+    "elapsed_ms": 7447.79,
+    "ms_per_crop": 116.372,
+    "throughput_fps": 8.59
+  },
+  "cpu_edge_openvino": {
+    "backend": "openvino_cpu",
+    "model_path": "data/models/siglip2_vision.onnx",
+    "crops_count": 64,
+    "batch_size": 8,
+    "elapsed_ms": 5069.11,
+    "ms_per_crop": 79.205,
+    "throughput_fps": 12.63
+  },
+  "openvino_installed": true
+}

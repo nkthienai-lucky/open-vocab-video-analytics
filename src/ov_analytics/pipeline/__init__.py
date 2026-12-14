@@ -18,6 +18,7 @@ from ov_analytics.pipeline.hot_path import (
     HotPathPipeline,
     HotPathSummary,
 )
+from ov_analytics.pipeline.multi_stream import BatchedGrounderProxy, MultiStreamEdgePool
 from ov_analytics.pipeline.reid_recovery import (
     AppearanceReIdLinker,
     TrackAppearanceEntry,
@@ -26,6 +27,7 @@ from ov_analytics.pipeline.reid_recovery import (
 __all__ = [
     "AppearanceReIdLinker",
     "AsyncVlmWorker",
+    "BatchedGrounderProxy",
     "DistillationSample",
     "DistillationTrainer",
     "DistilledEventStudent",
@@ -34,6 +36,7 @@ __all__ = [
     "HotPathFrameResult",
     "HotPathPipeline",
     "HotPathSummary",
+    "MultiStreamEdgePool",
     "TrackAppearanceEntry",
     "compute_event_metrics",
     "extract_clip_features",

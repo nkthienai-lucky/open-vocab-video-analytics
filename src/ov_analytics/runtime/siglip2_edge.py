@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import math
+import threading
 from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -20,7 +21,7 @@ from ov_analytics.adapters.protocols import BaseEmbeddingEncoder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
 from ov_analytics.runtime.precision_gate import l2_normalize_rows
 
-EdgeBackendName = Literal["onnx_cpu", "onnx_cuda", "trt_fp16", "trt_int8"]
+EdgeBackendName = Literal["onnx_cpu", "onnx_cuda", "trt_fp16", "trt_int8", "openvino_cpu"]
 
 
 def preprocess_siglip2_crops(
@@ -121,6 +122,7 @@ class Siglip2EdgeVisionEncoder:
         self._graph_l2_normalized = (
             bool(graph_l2_normalized) if graph_l2_normalized is not None else False
         )
+        self._lock = threading.RLock()
         self._runner: TensorRunner | None = None
 
         if self._governor is not None:
@@ -156,10 +158,18 @@ class Siglip2EdgeVisionEncoder:
 
     @property
     def is_loaded(self) -> bool:
-        return self._runner is not None
+        with self._lock:
+            return self._runner is not None
 
     def _verify_sidecar_if_requested(self) -> None:
-        sha_key = "onnx_sha256" if self.backend in ("onnx_cpu", "onnx_cuda") else "engine_sha256"
+        if self.backend in ("onnx_cpu", "onnx_cuda") or (
+            self.backend == "openvino_cpu" and self.model_path.suffix.lower() == ".onnx"
+        ):
+            sha_key = "onnx_sha256"
+        elif self.backend == "openvino_cpu" and self.model_path.suffix.lower() == ".xml":
+            sha_key = "xml_sha256"
+        else:
+            sha_key = "engine_sha256"
         verify_sidecar_sha256(
             self.model_path,
             sha_key=sha_key,
@@ -192,23 +202,25 @@ class Siglip2EdgeVisionEncoder:
             self._graph_l2_normalized = bool(meta["l2_normalized"])
 
     def load(self) -> None:
-        if self._runner is not None:
-            return
-        self._verify_sidecar_if_requested()
-        self._load_calibration_from_sidecar()
-        self._runner = create_tensor_runner(
-            self.model_path,
-            self.backend,
-            device=self.device,
-            require_cuda=self.require_cuda,
-            verify_sha256=self.verify_sha256,
-            strict_meta=self.strict_meta,
-            registry=OV_ERROR_REGISTRY,
-        )
+        with self._lock:
+            if self._runner is not None:
+                return
+            self._verify_sidecar_if_requested()
+            self._load_calibration_from_sidecar()
+            self._runner = create_tensor_runner(
+                self.model_path,
+                self.backend,
+                device=self.device,
+                require_cuda=self.require_cuda,
+                verify_sha256=self.verify_sha256,
+                strict_meta=self.strict_meta,
+                registry=OV_ERROR_REGISTRY,
+            )
 
     def unload(self) -> None:
-        runner = self._runner
-        self._runner = None
+        with self._lock:
+            runner = self._runner
+            self._runner = None
         if runner is not None:
             if hasattr(runner, "close"):
                 with suppress(Exception):
@@ -238,7 +250,7 @@ class Siglip2EdgeVisionEncoder:
         )
         chunks: list[np.ndarray] = []
         try:
-            with lease_ctx:
+            with lease_ctx, self._lock:
                 self.load()
                 assert self._runner is not None
                 for start in range(0, int(arr.shape[0]), self.batch_size):
