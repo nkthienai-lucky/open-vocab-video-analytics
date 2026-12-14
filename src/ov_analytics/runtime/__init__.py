@@ -86,6 +86,10 @@ def create_multi_tensor_runner(
     )
 
 
+from ov_analytics.runtime.openvino_multi import (  # noqa: E402
+    OpenVinoMultiTensorRunner,
+    PerformanceHint,
+)
 from ov_analytics.runtime.siglip2_edge import (  # noqa: E402
     Siglip2EdgeVisionEncoder,
     preprocess_siglip2_crops,
@@ -101,6 +105,8 @@ __all__ = [
     "NullGpuProbe",
     "NvmlGpuProbe",
     "OnnxMultiTensorRunner",
+    "OpenVinoMultiTensorRunner",
+    "PerformanceHint",
     "Siglip2EdgeVisionEncoder",
     "StaticGpuProbe",
     "TierLease",
