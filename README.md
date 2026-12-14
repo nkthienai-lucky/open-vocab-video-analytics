@@ -85,11 +85,16 @@ flowchart LR
 ## 3. Vận hành Production & Demo (`ops/`)
 
 - **Kiểm chứng CI/CPU (`./ops/verify.sh`):** chạy `ruff format`, `ruff check` (`TID251`), `mypy --strict` (`32` source files), và `pytest tests/unit tests/integration` (`85 passed`).
-- **Hạ tầng Docker (`MediaMTX` + `Prometheus`):**
+- **Hạ tầng Docker (`MediaMTX` + `Prometheus` + `Grafana`):**
   ```bash
   docker compose -f ops/docker-compose.yml up -d
   ```
-  `ops/prometheus.yml` scrape `/metrics` tại `host.docker.internal:8088` mỗi `5s`; `/readyz` trả `200` khi stream + VRAM governor khỏe hoặc `503` khi degraded. (Nếu Prometheus chạy trong container Docker trên Linux, khởi chạy server với `--host 0.0.0.0` để gateway Docker kết nối được tới cổng `8088`.)
+  - `ops/prometheus.yml` scrape `/metrics` tại `host.docker.internal:8088` mỗi `5s` và nạp 5 alert rules từ `ops/alert_rules.yml` (`OvStreamDown`, `OvStreamReconnecting`, `OvVramNearCeiling`, `OvVlmQueueDrops`, `OvHighConsecutiveErrors`); `/readyz` trả `200` khi stream + VRAM governor khỏe hoặc `503` khi degraded. (Nếu Prometheus chạy trong container Docker trên Linux, khởi chạy server với `--host 0.0.0.0` để gateway Docker kết nối được tới cổng `8088`.)
+  - Grafana OSS (`http://127.0.0.1:3000`, anonymous viewer) tự động provision datasource `Prometheus` và dashboard `ops/grafana/dashboards/ov_analytics_overview.json`.
+- **Extended VOS Benchmark Harness (`SA-V`, `LVOS v2`, `Ref-YouTube-VOS`):**
+  ```bash
+  PYTHONPATH=. .venv/bin/python eval/bench_m3_extended_vos.py --dataset sav --data-dir /path/to/sav_val
+  ```
 - **Interactive 3-Tier Demo UI (`ops/demo_server.py`):**
   ```bash
   PYTHONPATH=. .venv/bin/python ops/demo_server.py --host 127.0.0.1 --port 8088

@@ -1,0 +1,121 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "id": 1,
+      "targets": [
+        { "expr": "ov_stream_running", "legendFormat": "{{cam_id}}", "refId": "A" }
+      ],
+      "title": "Stream Running",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "id": 2,
+      "targets": [
+        { "expr": "ov_vlm_running", "legendFormat": "{{cam_id}}", "refId": "A" }
+      ],
+      "title": "VLM Worker Running",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "id": 3,
+      "targets": [
+        { "expr": "ov_index_tracks", "legendFormat": "tracks", "refId": "A" },
+        { "expr": "ov_index_observations", "legendFormat": "obs", "refId": "B" }
+      ],
+      "title": "Semantic Index (Tracks / Obs)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 4,
+      "targets": [
+        { "expr": "ov_stream_reconnects_total", "legendFormat": "reconnects", "refId": "A" },
+        { "expr": "ov_stream_consecutive_errors", "legendFormat": "consec_errors", "refId": "B" }
+      ],
+      "title": "Stream Errors & Reconnects",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 5,
+      "targets": [
+        { "expr": "ov_vlm_queue_pending", "legendFormat": "pending", "refId": "A" },
+        { "expr": "ov_vlm_dropped_total", "legendFormat": "dropped_total", "refId": "B" }
+      ],
+      "title": "VLM Queue & Drops",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 6,
+      "targets": [
+        { "expr": "ov_stream_pipeline_compute_fps", "legendFormat": "pipeline_compute_fps", "refId": "A" },
+        { "expr": "ov_stream_wall_fps", "legendFormat": "stream_wall_fps", "refId": "B" }
+      ],
+      "title": "Edge Throughput (FPS)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 7,
+      "targets": [
+        { "expr": "ov_vram_used_mb", "legendFormat": "nvml_used_mb", "refId": "A" },
+        { "expr": "ov_vram_hard_ceiling_mb", "legendFormat": "hard_ceiling_mb", "refId": "B" },
+        { "expr": "ov_vram_resident_hot_mb", "legendFormat": "hot_mb", "refId": "C" },
+        { "expr": "ov_vram_resident_mask_mb", "legendFormat": "mask_mb", "refId": "D" },
+        { "expr": "ov_vram_resident_vlm_mb", "legendFormat": "vlm_mb", "refId": "E" }
+      ],
+      "title": "RTX 5060 VRAM Budget Governor (MiB)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 12 },
+      "id": 8,
+      "targets": [
+        { "expr": "ov_stream_mean_compute_ms", "legendFormat": "stream_compute_ms", "refId": "A" },
+        { "expr": "ov_vlm_mean_latency_ms", "legendFormat": "vlm_latency_ms", "refId": "B" }
+      ],
+      "title": "Inference Latency (ms)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 12 },
+      "id": 9,
+      "targets": [
+        { "expr": "rate(ov_stream_frames_processed_total[1m])", "legendFormat": "frames/s", "refId": "A" },
+        { "expr": "rate(ov_stream_keyframe_ground_calls_total[1m])", "legendFormat": "ground/s", "refId": "B" },
+        { "expr": "rate(ov_stream_motion_skips_total[1m])", "legendFormat": "motion_skip/s", "refId": "C" }
+      ],
+      "title": "MotionGate & Grounding Cadence",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["open-vocab", "edge-cv", "rtx5060"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "title": "Open-Vocab Video Analytics (RTX 5060 Edge)",
+  "uid": "ov-analytics-overview",
+  "version": 1
+}

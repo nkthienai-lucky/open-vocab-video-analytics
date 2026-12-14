@@ -54,9 +54,9 @@
 |---|---|---|---|---|---|---|---|
 | `DAVIS-2017` (val, 480p, `30` seqs / `61` objs / `1,999` frames, box prompt f0, eval `1..T-2`) | `8` (`1` pinned + `6` recent) | `0.7931` | `0.8736` | `0.8333` | `5.64` | `533.3` Torch / `1079` NVML | `b6942a0` / [m3_sam2_benchmark.json](./docs/benchmarks/m3_sam2_benchmark.json) |
 | `1,800-Frame Streaming Soak` (synthetic `480p` long-stream soak) | `8` (`7` slots steady) | `N/A` | `N/A` | `N/A` | `11.02` | `438.8` peak (`432.3` @ f1799) Torch / `1340` NVML | `b6942a0` / [m3_sam2_benchmark.json](./docs/benchmarks/m3_sam2_benchmark.json) |
-| `SA-V` (val) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `Ref-YouTube-VOS` (val) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `LVOS v2` (long-term val) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `SA-V` (val) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` *(external gated archive; harness ready in [eval/bench_m3_extended_vos.py](./eval/bench_m3_extended_vos.py))* |
+| `Ref-YouTube-VOS` (val) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` *(external gated archive; harness ready in [eval/bench_m3_extended_vos.py](./eval/bench_m3_extended_vos.py))* |
+| `LVOS v2` (long-term val) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` *(external gated archive; harness ready in [eval/bench_m3_extended_vos.py](./eval/bench_m3_extended_vos.py))* |
 
 ### 2.5. M4 Async `SmolVLM2-2.2B` Event Verification & Distillation Ablation (`DAVIS-2017 val`, `15` train / `15` held-out eval seqs, `45` eval clips)
 
