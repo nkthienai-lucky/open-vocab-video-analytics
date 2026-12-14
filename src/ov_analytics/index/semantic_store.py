@@ -87,11 +87,15 @@ class SemanticVideoIndex:
         siglip_logit_bias: float = -2.0,
         gallery_backend: Literal["auto", "rust", "python"] = "auto",
     ) -> None:
-        if embedding_dim <= 0:
+        if isinstance(embedding_dim, bool) or embedding_dim <= 0:
             raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
-        if not math.isfinite(siglip_logit_scale) or siglip_logit_scale <= 0.0:
+        if (
+            isinstance(siglip_logit_scale, bool)
+            or not math.isfinite(siglip_logit_scale)
+            or siglip_logit_scale <= 0.0
+        ):
             raise ValueError(f"siglip_logit_scale must be finite > 0, got {siglip_logit_scale!r}")
-        if not math.isfinite(siglip_logit_bias):
+        if isinstance(siglip_logit_bias, bool) or not math.isfinite(siglip_logit_bias):
             raise ValueError(f"siglip_logit_bias must be finite, got {siglip_logit_bias!r}")
 
         self._dim = int(embedding_dim)
@@ -113,6 +117,25 @@ class SemanticVideoIndex:
     @property
     def dim(self) -> int:
         return self._dim
+
+    def set_calibration(self, logit_scale: float, logit_bias: float) -> None:
+        """Update SigLIP calibration parameters after lazy encoder weight load."""
+        if (
+            isinstance(logit_scale, bool)
+            or not isinstance(logit_scale, (int, float))
+            or not math.isfinite(logit_scale)
+            or logit_scale <= 0.0
+        ):
+            raise ValueError(f"logit_scale must be finite > 0, got {logit_scale!r}")
+        if (
+            isinstance(logit_bias, bool)
+            or not isinstance(logit_bias, (int, float))
+            or not math.isfinite(logit_bias)
+        ):
+            raise ValueError(f"logit_bias must be finite, got {logit_bias!r}")
+        with self._lock:
+            self._logit_scale = float(logit_scale)
+            self._logit_bias = float(logit_bias)
 
     @property
     def gallery_backend_name(self) -> str:
@@ -239,6 +262,8 @@ class SemanticVideoIndex:
         emb_arr = self._validate_embedding_shape(query_embedding)
         allowed_cams = [q.cam_id] if q.cam_id is not None else None
         with self._lock:
+            logit_scale = self._logit_scale
+            logit_bias = self._logit_bias
             hits = self._gallery.search(
                 emb_arr,
                 top_k=q.top_k,
@@ -253,8 +278,8 @@ class SemanticVideoIndex:
         for hit in hits:
             cal = calibrated_sigmoid_score(
                 hit.sim,
-                logit_scale=self._logit_scale,
-                logit_bias=self._logit_bias,
+                logit_scale=logit_scale,
+                logit_bias=logit_bias,
             )
             if cal < q.min_calibrated_score:
                 continue

@@ -1,7 +1,9 @@
-"""Model adapter protocols and deterministic CPU fixtures for M1 testing."""
+"""Model adapter protocols, deterministic CPU fixtures, and Apache-2.0 GPU adapters."""
 
 from __future__ import annotations
 
+from ov_analytics.adapters.grounding_dino import GroundingDinoAdapter
+from ov_analytics.adapters.owlv2 import Owlv2Adapter
 from ov_analytics.adapters.protocols import (
     BaseEmbeddingEncoder,
     BaseOpenVocabGrounder,
@@ -10,12 +12,16 @@ from ov_analytics.adapters.protocols import (
     SyntheticEmbeddingEncoder,
     SyntheticGrounder,
 )
+from ov_analytics.adapters.siglip2 import Siglip2Encoder
 
 __all__ = [
     "BaseEmbeddingEncoder",
     "BaseOpenVocabGrounder",
     "BaseVideoMaskTracker",
     "BaseVideoVlm",
+    "GroundingDinoAdapter",
+    "Owlv2Adapter",
+    "Siglip2Encoder",
     "SyntheticEmbeddingEncoder",
     "SyntheticGrounder",
 ]

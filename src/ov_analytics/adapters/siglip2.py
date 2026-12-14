@@ -1,0 +1,272 @@
+"""Apache-2.0 SigLIP 2 ViT-B/16 embedding encoder (768-dim, BF16, calibrated)."""
+
+from __future__ import annotations
+
+import gc
+from collections.abc import Sequence
+from contextlib import nullcontext
+from typing import Any
+
+import cv2
+import numpy as np
+from cv_edge_sdk.observability.errors import AppError
+
+from ov_analytics.errors import ov_error
+from ov_analytics.runtime.vram_governor import VramBudgetGovernor
+
+DEFAULT_SIGLIP2_MODEL = "google/siglip2-base-patch16-224"
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "out of memory" in msg or "cudaerrormemoryallocation" in msg
+
+
+def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
+    arr = np.asarray(mat, dtype=np.float64)
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    norms = np.maximum(norms, 1e-12)
+    return np.asarray(arr / norms, dtype=np.float32)
+
+
+class Siglip2Encoder:
+    """768-dim vision-language encoder wrapping google/siglip2-base-patch16-224 (Apache-2.0)."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = DEFAULT_SIGLIP2_MODEL,
+        device: str = "cuda:0",
+        batch_size: int = 32,
+        estimated_vram_mb: int = 1500,
+        governor: VramBudgetGovernor | None = None,
+    ) -> None:
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        self.model_id = model_id
+        self.device = device
+        self.batch_size = batch_size
+        self.estimated_vram_mb = estimated_vram_mb
+        self._dim = 768
+        self._logit_scale = 10.0
+        self._logit_bias = -2.0
+        self._governor = governor
+        self._processor: Any = None
+        self._model: Any = None
+        self._last_peak_vram_mb: float | None = None
+
+        if self._governor is not None:
+            self._governor.register_shed_handler(
+                "hot",
+                self.unload,
+                key=f"Siglip2Encoder:{id(self)}",
+            )
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def logit_scale(self) -> float:
+        return self._logit_scale
+
+    @property
+    def logit_bias(self) -> float:
+        return self._logit_bias
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None and self._processor is not None
+
+    @property
+    def last_peak_vram_mb(self) -> float | None:
+        return self._last_peak_vram_mb
+
+    def load(self) -> None:
+        """Lazily load SigLIP 2 weights and extract learned logit_scale / logit_bias."""
+        if self.is_loaded:
+            return
+        try:
+            import torch
+            from transformers import AutoModel, AutoProcessor
+
+            target_device = (
+                self.device
+                if (self.device.startswith("cuda") and torch.cuda.is_available())
+                else "cpu"
+            )
+            self.device = target_device
+            try:
+                processor = AutoProcessor.from_pretrained(self.model_id, local_files_only=True)
+                model = AutoModel.from_pretrained(self.model_id, local_files_only=True)
+            except OSError:
+                processor = AutoProcessor.from_pretrained(self.model_id)
+                model = AutoModel.from_pretrained(self.model_id)
+            model.to(target_device)
+            model.eval()
+
+            if hasattr(model, "logit_scale") and model.logit_scale is not None:
+                self._logit_scale = float(
+                    model.logit_scale.exp().detach().float().reshape(()).item()
+                )
+            if hasattr(model, "logit_bias") and model.logit_bias is not None:
+                self._logit_bias = float(model.logit_bias.detach().float().reshape(()).item())
+            if hasattr(model, "config") and hasattr(model.config, "vision_config"):
+                hidden = getattr(model.config.vision_config, "hidden_size", None)
+                if isinstance(hidden, int) and hidden > 0:
+                    self._dim = hidden
+
+            self._processor = processor
+            self._model = model
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
+                raise ov_error("CV_VRAM_002", f"CUDA OOM loading {self.model_id}: {exc}") from exc
+            raise ov_error(
+                "CV_REID_001",
+                f"Failed to load SigLIP 2 '{self.model_id}': {exc}",
+            ) from exc
+
+    def unload(self) -> None:
+        """Release model weights and clear CUDA cache."""
+        self._model = None
+        self._processor = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
+        """Encode BGR image crops into L2-normalized float32 embeddings (N, 768)."""
+        if not crops_bgr:
+            return np.zeros((0, self._dim), dtype=np.float32)
+
+        for idx, crop in enumerate(crops_bgr):
+            if crop.ndim != 3 or crop.shape[0] <= 0 or crop.shape[1] <= 0:
+                raise ov_error(
+                    "CV_GROUND_003",
+                    f"Crop[{idx}] must be non-empty 3-channel BGR, got {crop.shape}",
+                )
+
+        lease_ctx = (
+            self._governor.acquire_tier("hot", self.estimated_vram_mb)
+            if self._governor is not None
+            else nullcontext()
+        )
+        chunks: list[np.ndarray] = []
+        try:
+            with lease_ctx:
+                self.load()
+                import torch
+                from PIL import Image
+
+                use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
+                if use_cuda_bf16:
+                    torch.cuda.reset_peak_memory_stats(self.device)
+
+                with torch.inference_mode():
+                    amp_ctx = (
+                        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                        if use_cuda_bf16
+                        else nullcontext()
+                    )
+                    for start in range(0, len(crops_bgr), self.batch_size):
+                        batch_bgr = crops_bgr[start : start + self.batch_size]
+                        pil_images = [
+                            Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+                            for crop in batch_bgr
+                        ]
+                        inputs = self._processor(images=pil_images, return_tensors="pt")
+                        pixel_values = inputs["pixel_values"].to(self.device)
+                        with amp_ctx:
+                            feats = self._model.get_image_features(pixel_values=pixel_values)
+                        if not isinstance(feats, torch.Tensor):
+                            feats = getattr(feats, "pooler_output", feats[0])
+                        chunks.append(feats.detach().float().cpu().numpy())
+
+                if use_cuda_bf16:
+                    self._last_peak_vram_mb = float(
+                        torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+                    )
+        except AppError:
+            raise
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
+                raise ov_error("CV_VRAM_002", f"CUDA OOM in SigLIP 2 image encode: {exc}") from exc
+            raise ov_error("CV_REID_001", f"SigLIP 2 image encode failed: {exc}") from exc
+
+        return _l2_normalize_rows(np.concatenate(chunks, axis=0))
+
+    def encode_text(self, texts: Sequence[str]) -> np.ndarray:
+        """Encode natural-language strings into L2-normalized float32 embeddings (M, 768)."""
+        if not texts:
+            return np.zeros((0, self._dim), dtype=np.float32)
+
+        cleaned: list[str] = []
+        for idx, raw in enumerate(texts):
+            s = raw.strip()
+            if not s:
+                raise ov_error("CV_QUERY_001", f"texts[{idx}] must not be blank")
+            cleaned.append(s)
+
+        lease_ctx = (
+            self._governor.acquire_tier("hot", self.estimated_vram_mb)
+            if self._governor is not None
+            else nullcontext()
+        )
+        chunks: list[np.ndarray] = []
+        try:
+            with lease_ctx:
+                self.load()
+                import torch
+
+                use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
+                if use_cuda_bf16:
+                    torch.cuda.reset_peak_memory_stats(self.device)
+
+                with torch.inference_mode():
+                    amp_ctx = (
+                        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                        if use_cuda_bf16
+                        else nullcontext()
+                    )
+                    for start in range(0, len(cleaned), self.batch_size):
+                        batch_txt = cleaned[start : start + self.batch_size]
+                        inputs = self._processor(
+                            text=batch_txt,
+                            padding="max_length",
+                            max_length=64,
+                            truncation=True,
+                            return_tensors="pt",
+                        )
+                        moved = {k: v.to(self.device) for k, v in inputs.items()}
+                        with amp_ctx:
+                            feats = self._model.get_text_features(**moved)
+                        if not isinstance(feats, torch.Tensor):
+                            feats = getattr(feats, "pooler_output", feats[0])
+                        chunks.append(feats.detach().float().cpu().numpy())
+
+                if use_cuda_bf16:
+                    self._last_peak_vram_mb = float(
+                        torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+                    )
+        except AppError:
+            raise
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                if self._governor is not None:
+                    self._governor.record_oom_shedding(exc)
+                self.unload()
+                raise ov_error("CV_VRAM_002", f"CUDA OOM in SigLIP 2 text encode: {exc}") from exc
+            raise ov_error("CV_REID_001", f"SigLIP 2 text encode failed: {exc}") from exc
+
+        return _l2_normalize_rows(np.concatenate(chunks, axis=0))
