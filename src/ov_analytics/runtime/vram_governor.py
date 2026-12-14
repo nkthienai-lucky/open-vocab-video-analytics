@@ -155,8 +155,15 @@ class VramBudgetGovernor:
             return None
 
         def _run_all() -> None:
+            first_exc: BaseException | None = None
             for fn in handlers:
-                fn()
+                try:
+                    fn()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
 
         return _run_all
 

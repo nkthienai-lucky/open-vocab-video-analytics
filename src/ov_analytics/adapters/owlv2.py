@@ -11,6 +11,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
 from ov_analytics.runtime.vram_governor import VramBudgetGovernor
@@ -33,7 +34,7 @@ class Owlv2Adapter:
         model_id: str = DEFAULT_OWLV2_MODEL,
         device: str = "cuda:0",
         max_prompts_per_call: int = 15,
-        estimated_vram_mb: int = 1100,
+        estimated_vram_mb: int = 800,
         governor: VramBudgetGovernor | None = None,
     ) -> None:
         if max_prompts_per_call < 1:
@@ -146,23 +147,8 @@ class Owlv2Adapter:
         if frame_bgr.ndim != 3 or frame_bgr.shape[0] <= 0 or frame_bgr.shape[1] <= 0:
             raise ov_error("CV_GROUND_003", f"Invalid frame shape: {frame_bgr.shape}")
 
-        self.load()
-        import torch
-        from PIL import Image
-
         h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(rgb)
-
         detections: list[OpenVocabDetection] = []
-        use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
-        if use_cuda_bf16:
-            torch.cuda.reset_peak_memory_stats(self.device)
-
-        post_fn = getattr(self._processor, "post_process_grounded_object_detection", None)
-        if post_fn is None:
-            post_fn = self._processor.post_process_object_detection
-        sig_params = inspect.signature(post_fn).parameters
 
         lease_ctx = (
             self._governor.acquire_tier("hot", self.estimated_vram_mb)
@@ -170,73 +156,93 @@ class Owlv2Adapter:
             else nullcontext()
         )
         try:
-            with lease_ctx, torch.inference_mode():
-                amp_ctx = (
-                    torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-                    if use_cuda_bf16
-                    else nullcontext()
-                )
-                target_sizes = torch.tensor([[h, w]], device=self.device)
-                for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
-                    chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
-                    inputs = self._processor(
-                        text=[chunk],
-                        images=pil_img,
-                        return_tensors="pt",
+            with lease_ctx:
+                self.load()
+                import torch
+                from PIL import Image
+
+                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                pil_img = Image.fromarray(rgb)
+                use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
+                if use_cuda_bf16:
+                    torch.cuda.reset_peak_memory_stats(self.device)
+
+                post_fn = getattr(self._processor, "post_process_grounded_object_detection", None)
+                if post_fn is None:
+                    post_fn = self._processor.post_process_object_detection
+                sig_params = inspect.signature(post_fn).parameters
+
+                with torch.inference_mode():
+                    amp_ctx = (
+                        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                        if use_cuda_bf16
+                        else nullcontext()
                     )
-                    moved = {k: v.to(self.device) for k, v in inputs.items()}
-                    with amp_ctx:
-                        outputs = self._model(**moved)
-
-                    post_kwargs: dict[str, Any] = {
-                        "threshold": float(score_threshold),
-                        "target_sizes": target_sizes,
-                    }
-                    if "text_labels" in sig_params:
-                        post_kwargs["text_labels"] = [chunk]
-
-                    results = post_fn(outputs=outputs, **post_kwargs)
-                    if not results:
-                        continue
-                    res0 = results[0]
-                    boxes = res0["boxes"].detach().float().cpu().numpy()
-                    scores = res0["scores"].detach().float().cpu().numpy()
-                    raw_labels = res0.get("text_labels", res0.get("labels", []))
-
-                    for box, score_val, raw_lbl in zip(boxes, scores, raw_labels, strict=False):
-                        score = float(score_val)
-                        if score < score_threshold:
-                            continue
-                        if isinstance(raw_lbl, int) or hasattr(raw_lbl, "item"):
-                            local_idx = int(raw_lbl.item() if hasattr(raw_lbl, "item") else raw_lbl)
-                            if not (0 <= local_idx < len(chunk)):
-                                continue
-                            canonical_label = chunk[local_idx]
-                        else:
-                            label_str = str(raw_lbl).strip()
-                            if label_str not in chunk:
-                                continue
-                            local_idx = chunk.index(label_str)
-                            canonical_label = label_str
-
-                        x1 = max(0.0, min(float(w), float(box[0])))
-                        y1 = max(0.0, min(float(h), float(box[1])))
-                        x2 = max(0.0, min(float(w), float(box[2])))
-                        y2 = max(0.0, min(float(h), float(box[3])))
-                        if x2 <= x1 or y2 <= y1:
-                            continue
-                        detections.append(
-                            OpenVocabDetection(
-                                xyxy=(x1, y1, x2, y2),
-                                conf=min(1.0, max(0.0, score)),
-                                label=canonical_label,
-                                prompt_index=chunk_start + local_idx,
-                            )
+                    target_sizes = torch.tensor([[h, w]], device=self.device)
+                    for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
+                        chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
+                        inputs = self._processor(
+                            text=[chunk],
+                            images=pil_img,
+                            return_tensors="pt",
                         )
-            if use_cuda_bf16:
-                self._last_peak_vram_mb = float(
-                    torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
-                )
+                        moved = {k: v.to(self.device) for k, v in inputs.items()}
+                        with amp_ctx:
+                            outputs = self._model(**moved)
+
+                        post_kwargs: dict[str, Any] = {
+                            "threshold": float(score_threshold),
+                            "target_sizes": target_sizes,
+                        }
+                        if "text_labels" in sig_params:
+                            post_kwargs["text_labels"] = [chunk]
+
+                        results = post_fn(outputs=outputs, **post_kwargs)
+                        if not results:
+                            continue
+                        res0 = results[0]
+                        boxes = res0["boxes"].detach().float().cpu().numpy()
+                        scores = res0["scores"].detach().float().cpu().numpy()
+                        raw_labels = res0.get("text_labels", res0.get("labels", []))
+
+                        for box, score_val, raw_lbl in zip(boxes, scores, raw_labels, strict=False):
+                            score = float(score_val)
+                            if score < score_threshold:
+                                continue
+                            if isinstance(raw_lbl, int) or hasattr(raw_lbl, "item"):
+                                local_idx = int(
+                                    raw_lbl.item() if hasattr(raw_lbl, "item") else raw_lbl
+                                )
+                                if not (0 <= local_idx < len(chunk)):
+                                    continue
+                                canonical_label = chunk[local_idx]
+                            else:
+                                label_str = str(raw_lbl).strip()
+                                if label_str not in chunk:
+                                    continue
+                                local_idx = chunk.index(label_str)
+                                canonical_label = label_str
+
+                            x1 = max(0.0, min(float(w), float(box[0])))
+                            y1 = max(0.0, min(float(h), float(box[1])))
+                            x2 = max(0.0, min(float(w), float(box[2])))
+                            y2 = max(0.0, min(float(h), float(box[3])))
+                            if x2 <= x1 or y2 <= y1:
+                                continue
+                            detections.append(
+                                OpenVocabDetection(
+                                    xyxy=(x1, y1, x2, y2),
+                                    conf=min(1.0, max(0.0, score)),
+                                    label=canonical_label,
+                                    prompt_index=chunk_start + local_idx,
+                                )
+                            )
+                if use_cuda_bf16:
+                    self._last_peak_vram_mb = float(
+                        torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+                    )
+        except AppError:
+            raise
         except Exception as exc:
             if _is_cuda_oom(exc):
                 if self._governor is not None:

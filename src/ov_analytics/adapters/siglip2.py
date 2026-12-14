@@ -9,6 +9,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
 from ov_analytics.runtime.vram_governor import VramBudgetGovernor
@@ -37,7 +38,7 @@ class Siglip2Encoder:
         model_id: str = DEFAULT_SIGLIP2_MODEL,
         device: str = "cuda:0",
         batch_size: int = 32,
-        estimated_vram_mb: int = 750,
+        estimated_vram_mb: int = 1500,
         governor: VramBudgetGovernor | None = None,
     ) -> None:
         if batch_size < 1:
@@ -153,14 +154,6 @@ class Siglip2Encoder:
                     f"Crop[{idx}] must be non-empty 3-channel BGR, got {crop.shape}",
                 )
 
-        self.load()
-        import torch
-        from PIL import Image
-
-        use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
-        if use_cuda_bf16:
-            torch.cuda.reset_peak_memory_stats(self.device)
-
         lease_ctx = (
             self._governor.acquire_tier("hot", self.estimated_vram_mb)
             if self._governor is not None
@@ -168,26 +161,41 @@ class Siglip2Encoder:
         )
         chunks: list[np.ndarray] = []
         try:
-            with lease_ctx, torch.inference_mode():
-                for start in range(0, len(crops_bgr), self.batch_size):
-                    batch_bgr = crops_bgr[start : start + self.batch_size]
-                    pil_images = [
-                        Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)) for crop in batch_bgr
-                    ]
-                    inputs = self._processor(images=pil_images, return_tensors="pt")
-                    pixel_values = inputs["pixel_values"].to(self.device)
-                    if use_cuda_bf16:
-                        pixel_values = pixel_values.to(dtype=torch.bfloat16)
+            with lease_ctx:
+                self.load()
+                import torch
+                from PIL import Image
 
-                    feats = self._model.get_image_features(pixel_values=pixel_values)
-                    if not isinstance(feats, torch.Tensor):
-                        feats = getattr(feats, "pooler_output", feats[0])
-                    chunks.append(feats.detach().float().cpu().numpy())
+                use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
+                if use_cuda_bf16:
+                    torch.cuda.reset_peak_memory_stats(self.device)
 
-            if use_cuda_bf16:
-                self._last_peak_vram_mb = float(
-                    torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
-                )
+                with torch.inference_mode():
+                    amp_ctx = (
+                        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                        if use_cuda_bf16
+                        else nullcontext()
+                    )
+                    for start in range(0, len(crops_bgr), self.batch_size):
+                        batch_bgr = crops_bgr[start : start + self.batch_size]
+                        pil_images = [
+                            Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+                            for crop in batch_bgr
+                        ]
+                        inputs = self._processor(images=pil_images, return_tensors="pt")
+                        pixel_values = inputs["pixel_values"].to(self.device)
+                        with amp_ctx:
+                            feats = self._model.get_image_features(pixel_values=pixel_values)
+                        if not isinstance(feats, torch.Tensor):
+                            feats = getattr(feats, "pooler_output", feats[0])
+                        chunks.append(feats.detach().float().cpu().numpy())
+
+                if use_cuda_bf16:
+                    self._last_peak_vram_mb = float(
+                        torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+                    )
+        except AppError:
+            raise
         except Exception as exc:
             if _is_cuda_oom(exc):
                 if self._governor is not None:
@@ -210,13 +218,6 @@ class Siglip2Encoder:
                 raise ov_error("CV_QUERY_001", f"texts[{idx}] must not be blank")
             cleaned.append(s)
 
-        self.load()
-        import torch
-
-        use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
-        if use_cuda_bf16:
-            torch.cuda.reset_peak_memory_stats(self.device)
-
         lease_ctx = (
             self._governor.acquire_tier("hot", self.estimated_vram_mb)
             if self._governor is not None
@@ -224,32 +225,42 @@ class Siglip2Encoder:
         )
         chunks: list[np.ndarray] = []
         try:
-            with lease_ctx, torch.inference_mode():
-                amp_ctx = (
-                    torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-                    if use_cuda_bf16
-                    else nullcontext()
-                )
-                for start in range(0, len(cleaned), self.batch_size):
-                    batch_txt = cleaned[start : start + self.batch_size]
-                    inputs = self._processor(
-                        text=batch_txt,
-                        padding="max_length",
-                        max_length=64,
-                        truncation=True,
-                        return_tensors="pt",
-                    )
-                    moved = {k: v.to(self.device) for k, v in inputs.items()}
-                    with amp_ctx:
-                        feats = self._model.get_text_features(**moved)
-                    if not isinstance(feats, torch.Tensor):
-                        feats = getattr(feats, "pooler_output", feats[0])
-                    chunks.append(feats.detach().float().cpu().numpy())
+            with lease_ctx:
+                self.load()
+                import torch
 
-            if use_cuda_bf16:
-                self._last_peak_vram_mb = float(
-                    torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
-                )
+                use_cuda_bf16 = self.device.startswith("cuda") and torch.cuda.is_available()
+                if use_cuda_bf16:
+                    torch.cuda.reset_peak_memory_stats(self.device)
+
+                with torch.inference_mode():
+                    amp_ctx = (
+                        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                        if use_cuda_bf16
+                        else nullcontext()
+                    )
+                    for start in range(0, len(cleaned), self.batch_size):
+                        batch_txt = cleaned[start : start + self.batch_size]
+                        inputs = self._processor(
+                            text=batch_txt,
+                            padding="max_length",
+                            max_length=64,
+                            truncation=True,
+                            return_tensors="pt",
+                        )
+                        moved = {k: v.to(self.device) for k, v in inputs.items()}
+                        with amp_ctx:
+                            feats = self._model.get_text_features(**moved)
+                        if not isinstance(feats, torch.Tensor):
+                            feats = getattr(feats, "pooler_output", feats[0])
+                        chunks.append(feats.detach().float().cpu().numpy())
+
+                if use_cuda_bf16:
+                    self._last_peak_vram_mb = float(
+                        torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+                    )
+        except AppError:
+            raise
         except Exception as exc:
             if _is_cuda_oom(exc):
                 if self._governor is not None:

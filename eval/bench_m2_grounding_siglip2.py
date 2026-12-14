@@ -198,6 +198,7 @@ def _bench_grounder(
     preds: list[LvisPrediction] = []
     latencies_ms: list[float] = []
     prompt_counts: list[int] = []
+    total_prompt_chunks = 0
     peak_nvml_mb = probe.used_vram_mb()
     peak_torch_mb = 0.0
 
@@ -209,11 +210,15 @@ def _bench_grounder(
         if frame_bgr is None:
             continue
 
-        cand_ids = list((img_info.pos_category_ids | img_info.neg_category_ids) & cats.keys())
+        # Prioritize positive categories first so cap[:30] never drops GT classes.
+        pos_ids = sorted(img_info.pos_category_ids & cats.keys())
+        neg_ids = sorted((img_info.neg_category_ids & cats.keys()) - set(pos_ids))
+        cand_ids = pos_ids + neg_ids
         if len(cand_ids) < 20:
-            extras = [cid for cid in all_cat_ids if cid not in cand_ids]
+            used_set = set(cand_ids)
+            extras = [cid for cid in all_cat_ids if cid not in used_set]
             cand_ids.extend(rng.sample(extras, min(20 - len(cand_ids), len(extras))))
-        cand_ids = sorted(set(cand_ids))[:30]
+        cand_ids = cand_ids[: max(30, len(pos_ids))]
 
         prompt_to_cid: dict[str, int] = {}
         prompts: list[str] = []
@@ -223,6 +228,9 @@ def _bench_grounder(
                 prompt_to_cid[clean_name] = cid
                 prompts.append(clean_name)
         prompt_counts.append(len(prompts))
+        total_prompt_chunks += (
+            len(prompts) + adapter.max_prompts_per_call - 1
+        ) // adapter.max_prompts_per_call
 
         t0 = time.perf_counter()
         dets = adapter.ground(frame_bgr, prompts, score_threshold=score_threshold)
@@ -261,6 +269,7 @@ def _bench_grounder(
         "score_threshold": score_threshold,
         "num_images": len(images),
         "mean_prompts_per_image": round(float(np.mean(prompt_counts)), 2),
+        "total_prompt_chunks": int(total_prompt_chunks),
         "ap": round(eval_res.ap, 4),
         "ap_rare": round(eval_res.ap_rare, 4) if eval_res.ap_rare is not None else None,
         "ap_common": round(eval_res.ap_common, 4) if eval_res.ap_common is not None else None,

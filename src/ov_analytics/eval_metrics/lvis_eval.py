@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -138,7 +139,11 @@ def compute_lvis_ap(
         if ann.image_id not in img_map:
             continue
         x, y, w, h = ann.bbox_xywh
-        if w <= 0.0 or h <= 0.0:
+        if (
+            not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h))
+            or w <= 0.0
+            or h <= 0.0
+        ):
             continue
         is_ign = bool(ann.ignore or ann.is_crowd)
         gt_by_cat_img[(ann.category_id, ann.image_id)].append(((x, y, x + w, y + h), is_ign))
@@ -149,8 +154,18 @@ def compute_lvis_ap(
     # Cap max_dets_per_img across all categories per image.
     preds_by_img: dict[int, list[LvisPrediction]] = defaultdict(list)
     for pred in predictions:
-        if pred.image_id in img_map:
-            preds_by_img[pred.image_id].append(pred)
+        if pred.image_id not in img_map:
+            continue
+        px1, py1, px2, py2 = pred.bbox_xyxy
+        if not (
+            math.isfinite(pred.score)
+            and math.isfinite(px1)
+            and math.isfinite(py1)
+            and math.isfinite(px2)
+            and math.isfinite(py2)
+        ):
+            continue
+        preds_by_img[pred.image_id].append(pred)
 
     preds_by_cat_img: dict[tuple[int, int], list[LvisPrediction]] = defaultdict(list)
     for img_id, img_preds in preds_by_img.items():
