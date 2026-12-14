@@ -10,14 +10,15 @@ import numpy as np
 import pytest
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
 from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.tracking.types import TrackOutput
 
 from ov_analytics.adapters.owlv2 import filter_and_nms_detections
 from ov_analytics.adapters.protocols import SyntheticEmbeddingEncoder
-from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.pipeline.hot_path import HotPathPipeline
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
-from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig, open_vocab_tracker_preset
 
 
 def _make_track(
@@ -517,3 +518,264 @@ def test_tracking_validators_reject_bool_and_non_finite() -> None:
         AppearanceReIdLinker(max_gap_frames=True)
     with pytest.raises(ValueError, match="max_center_dist_ratio"):
         AppearanceReIdLinker(max_center_dist_ratio=float("inf"))
+    with pytest.raises(ValueError, match="ambiguity_margin"):
+        AppearanceReIdLinker(ambiguity_margin=True)
+
+
+def test_filter_and_nms_nested_same_class_and_cross_class_scale_guard() -> None:
+    dets = [
+        # Full bus + nested half-bus duplicate (IoU=0.44, IoMin=1.0, area ratio=0.44).
+        OpenVocabDetection(
+            xyxy=(100.0, 100.0, 300.0, 260.0), conf=0.88, label="bus", prompt_index=0
+        ),
+        OpenVocabDetection(
+            xyxy=(110.0, 110.0, 230.0, 225.0), conf=0.60, label="bus", prompt_index=0
+        ),
+        # Co-located rider on larger motorbike (IoU>=0.75, area ratio > 1.8 -> both kept).
+        OpenVocabDetection(
+            xyxy=(400.0, 120.0, 580.0, 360.0), conf=0.85, label="motorbike", prompt_index=1
+        ),
+        OpenVocabDetection(
+            xyxy=(430.0, 125.0, 535.0, 320.0), conf=0.80, label="person", prompt_index=2
+        ),
+    ]
+    kept = filter_and_nms_detections(dets, (640, 480))
+    assert [(d.label, round(d.conf, 2)) for d in kept] == [
+        ("bus", 0.88),
+        ("motorbike", 0.85),
+        ("person", 0.80),
+    ]
+
+
+def test_open_vocab_preset_and_batch_upsert_rollback(tmp_path: Path) -> None:
+    preset = open_vocab_tracker_preset()
+    assert preset.stage_order_mode == "p2_per_class_deferred"
+    assert preset.enable_oru is False
+
+    index = SemanticVideoIndex(tmp_path / "batch.db", embedding_dim=4, gallery_backend="numpy")
+    try:
+        good_emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        bad_emb = np.array([1.0, 0.0], dtype=np.float32)
+        with pytest.raises(AppError, match="shape"):
+            index.upsert_observations_batch(
+                [
+                    ObservationBatchItem(
+                        track_id=1,
+                        cam_id="cam0",
+                        class_label="car",
+                        frame_idx=0,
+                        ts_ms=0,
+                        bbox_xyxy=(10.0, 10.0, 50.0, 50.0),
+                        conf=0.9,
+                        embedding=good_emb,
+                    ),
+                    ObservationBatchItem(
+                        track_id=2,
+                        cam_id="cam0",
+                        class_label="car",
+                        frame_idx=0,
+                        ts_ms=0,
+                        bbox_xyxy=(60.0, 10.0, 100.0, 50.0),
+                        conf=0.9,
+                        embedding=bad_emb,
+                    ),
+                ]
+            )
+        assert index.track_count() == 0
+
+        uids = index.upsert_observations_batch(
+            [
+                ObservationBatchItem(
+                    track_id=1,
+                    cam_id="cam0",
+                    class_label="car",
+                    frame_idx=0,
+                    ts_ms=0,
+                    bbox_xyxy=(10.0, 10.0, 50.0, 50.0),
+                    conf=0.9,
+                    embedding=good_emb,
+                ),
+                ObservationBatchItem(
+                    track_id=2,
+                    cam_id="cam0",
+                    class_label="bus",
+                    frame_idx=0,
+                    ts_ms=0,
+                    bbox_xyxy=(60.0, 10.0, 100.0, 50.0),
+                    conf=0.85,
+                    embedding=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+                ),
+            ]
+        )
+        assert len(uids) == 2
+        assert index.track_count() == 2
+        assert len(index) == 2
+    finally:
+        index.close()
+
+
+def test_hot_path_reindex_cooldown_skips_redundant_encode(tmp_path: Path) -> None:
+    proto = np.zeros(768, dtype=np.float32)
+    proto[4] = 1.0
+
+    class _CountingEncoder(_ScriptedEncoder):
+        def __init__(self, key_to_vec: dict[int, np.ndarray]) -> None:
+            super().__init__(key_to_vec)
+            self.encode_calls = 0
+
+        def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
+            self.encode_calls += 1
+            return super().encode_crops(crops_bgr)
+
+    script = {
+        idx: [
+            OpenVocabDetection(
+                xyxy=(100.0, 100.0, 200.0, 200.0), conf=0.82, label="car", prompt_index=0
+            )
+        ]
+        for idx in range(7)
+    }
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-cd",
+        keyframe_interval=1,
+        reindex_cooldown_frames=5,
+        enable_cmc=False,
+        adaptive_keyframe_stride=False,
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    enc = _CountingEncoder({1: proto})
+    index = SemanticVideoIndex(tmp_path / "cd.db", embedding_dim=768, gallery_backend="numpy")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ScriptedGrounder(script),
+        encoder=enc,
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    try:
+        for idx in range(7):
+            f = np.full((320, 480, 3), 50, dtype=np.uint8)
+            f[0, 0, 0] = idx
+            res = pipeline.process_frame(
+                VideoFrame(frame_idx=idx, ts_ms=idx * 50, frame_bgr=f, cam_id="cam-cd"), ["car"]
+            )
+            assert [t.track_id for t in res.tracks] == [1]
+
+        # Encoded on frame 0 and 5 only; frames 1-4 and 6 skipped without losing Re-ID state.
+        assert enc.encode_calls == 2
+        assert index.track_count() == 1
+        assert pipeline._reid is not None
+        assert 1 in pipeline._reid._active
+        assert 1 not in pipeline._reid._lost
+    finally:
+        index.close()
+
+
+def test_reid_hungarian_class_gate_ambiguity_and_warp() -> None:
+    linker = AppearanceReIdLinker(
+        cos_threshold=0.78,
+        max_gap_frames=10,
+        max_center_dist_ratio=0.40,
+        ambiguity_margin=0.05,
+    )
+    e1 = np.zeros(768, dtype=np.float32)
+    e1[0] = 1.0
+    e_near = np.zeros(768, dtype=np.float32)
+    e_near[0] = 0.80
+    e_near[1] = 0.60
+
+    # Frame 0: track 1 (class 0) at (50, 50, 130, 150).
+    linker.resolve_and_update(
+        [_make_track(1, (50.0, 50.0, 130.0, 150.0), class_id=0)],
+        np.stack([e1]),
+        frame_idx=0,
+        frame_wh=(640, 480),
+    )
+    linker.resolve_and_update(
+        [], np.empty((0, 768), dtype=np.float32), frame_idx=1, frame_wh=(640, 480)
+    )
+
+    # Class mismatch (class_id=1) requires cos >= 0.86; 0.80 is rejected.
+    out_diff_cls = linker.resolve_and_update(
+        [_make_track(2, (55.0, 50.0, 135.0, 150.0), class_id=1)],
+        np.stack([e_near]),
+        frame_idx=2,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out_diff_cls] == [2]
+
+    # Warp lost boxes by +80px right and verify ambiguity rejection when two lost tracks tie.
+    linker.reset()
+    e_a = np.zeros(768, dtype=np.float32)
+    e_a[5] = 1.0
+    e_b = np.zeros(768, dtype=np.float32)
+    e_b[5] = 0.99
+    e_b[6] = float(np.sqrt(1.0 - 0.99**2))
+    linker.resolve_and_update(
+        [
+            _make_track(10, (40.0, 50.0, 120.0, 150.0)),
+            _make_track(11, (60.0, 50.0, 140.0, 150.0)),
+        ],
+        np.stack([e_a, e_b]),
+        frame_idx=0,
+        frame_wh=(640, 480),
+    )
+    linker.resolve_and_update(
+        [], np.empty((0, 768), dtype=np.float32), frame_idx=1, frame_wh=(640, 480)
+    )
+    warp = np.array([[1.0, 0.0, 80.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    linker.warp_lost_boxes(warp)
+    assert linker._lost[10].last_xyxy[0] == pytest.approx(120.0)
+
+    # Ambiguity margin rejects match because e_a vs e_b only differ by ~0.01 < 0.05.
+    out_amb = linker.resolve_and_update(
+        [_make_track(12, (125.0, 50.0, 205.0, 150.0))],
+        np.stack([e_a]),
+        frame_idx=2,
+        frame_wh=(640, 480),
+    )
+    assert [t.track_id for t in out_amb] == [12]
+
+
+def test_adaptive_stride_ignores_pending_tracks_on_static_scene(tmp_path: Path) -> None:
+    script = {
+        idx: [
+            OpenVocabDetection(
+                xyxy=(80.0, 80.0, 180.0, 180.0), conf=0.35, label="car", prompt_index=0
+            )
+        ]
+        for idx in range(7)
+    }
+    cfg = PipelineConfig.for_open_vocab(
+        "cam-static",
+        keyframe_interval=5,
+        adaptive_keyframe_stride=True,
+        adaptive_min_stride=2,
+        enable_cmc=False,
+        enable_reid_recovery=False,
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    index = SemanticVideoIndex(tmp_path / "stat.db", embedding_dim=768, gallery_backend="numpy")
+    pipeline = HotPathPipeline(
+        cfg,
+        grounder=_ScriptedGrounder(script),
+        encoder=SyntheticEmbeddingEncoder(dim=768),
+        index=index,
+        tracker_backend="auto",
+        publish_jpeg=False,
+    )
+    try:
+        grounded_frames = []
+        for idx in range(7):
+            f = np.full((320, 480, 3), 50, dtype=np.uint8)
+            f[0, 0, 0] = idx
+            res = pipeline.process_frame(
+                VideoFrame(frame_idx=idx, ts_ms=idx * 50, frame_bgr=f, cam_id="cam-static"),
+                ["car"],
+            )
+            if res.ran_grounder:
+                grounded_frames.append(idx)
+        assert grounded_frames == [0, 5]
+    finally:
+        index.close()

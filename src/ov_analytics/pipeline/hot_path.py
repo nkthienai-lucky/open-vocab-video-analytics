@@ -20,7 +20,7 @@ from cv_edge_sdk.tracking.types import RawDetection, TrackOutput
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder, BaseOpenVocabGrounder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
-from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
 from ov_analytics.runtime.vram_governor import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
@@ -109,7 +109,8 @@ class HotPathPipeline:
         self._lock = threading.RLock()
         self._track_id_offset = 0
         self._max_emitted_track_id = 0
-        self._live_raw_ids: set[int] = set()
+        self._live_raw_ids: dict[int, int] = {}
+        self._last_indexed_frame: dict[int, int] = {}
 
         self._motion_gate = MotionGate(config.motion_gate)
         self._cmc = SparseFlowCMC(config.cmc) if config.enable_cmc else None
@@ -143,6 +144,7 @@ class HotPathPipeline:
             self._last_foreground_boxes = []
             self._frames_since_ground = self.config.keyframe_interval
             self._live_raw_ids.clear()
+            self._last_indexed_frame.clear()
             self._tracker.reset()
             self._labels = DynamicLabelRegistry()
             self._track_id_offset = self._max_emitted_track_id
@@ -212,13 +214,15 @@ class HotPathPipeline:
         with self._lock:
             gate_decision = self._motion_gate.evaluate(frame.frame_bgr)
             affine_warp: np.ndarray | None = None
-            if self._cmc is not None:
+            if self._cmc is not None and gate_decision.reason != "static_skip":
                 affine_warp = self._cmc.estimate(
                     frame.frame_bgr,
                     mask_boxes=self._last_foreground_boxes,
                     frame_id=frame.frame_idx,
                     ts_ms=frame.ts_ms,
                 )
+            if self._reid is not None and affine_warp is not None:
+                self._reid.warp_lost_boxes(affine_warp)
 
             effective_stride = self.config.keyframe_interval
             if self.config.adaptive_keyframe_stride:
@@ -227,7 +231,11 @@ class HotPathPipeline:
                     if affine_warp is not None
                     else 0.0
                 )
-                if self._tracker.pending_track_count > 0 or shift_px > 0.02 * float(max(w, h)):
+                cmc_fallback = self._cmc is not None and self._cmc.last_fallback_reason not in (
+                    None,
+                    "first_frame",
+                )
+                if shift_px > 0.02 * float(max(w, h)) or cmc_fallback:
                     effective_stride = min(
                         self.config.keyframe_interval,
                         self.config.adaptive_min_stride,
@@ -254,11 +262,12 @@ class HotPathPipeline:
             else:
                 ran_grounder = True
                 self._frames_since_ground = 0
+                ground_threshold = min(float(score_threshold), float(self.config.tracker.conf_low))
                 with self._governor.acquire_tier("hot"):
                     detections = self._grounder.ground(
                         frame.frame_bgr,
                         valid_prompts,
-                        score_threshold=score_threshold,
+                        score_threshold=ground_threshold,
                     )
                 raw_dets = [
                     RawDetection(
@@ -280,9 +289,16 @@ class HotPathPipeline:
                 trk.xyxy for trk in raw_tracks if trk.time_since_update <= 2
             ]
             for trk in raw_tracks:
-                self._live_raw_ids.add(int(trk.track_id))
+                self._live_raw_ids[int(trk.track_id)] = frame.frame_idx
             for closed in self._tracker.pop_closed_tracks():
-                self._live_raw_ids.discard(int(closed.track_id))
+                self._live_raw_ids.pop(int(closed.track_id), None)
+            max_age_cutoff = max(self.config.tracker.effective_lost_buffer, 1) + 5
+            for stale_rid in [
+                rid
+                for rid, last_f in self._live_raw_ids.items()
+                if (frame.frame_idx - last_f) > max_age_cutoff
+            ]:
+                self._live_raw_ids.pop(stale_rid, None)
 
             tracks = (
                 [
@@ -295,26 +311,54 @@ class HotPathPipeline:
 
             if ran_grounder:
                 valid_tracks, crops = self._extract_valid_crops(frame.frame_bgr, tracks)
-                valid_offset_ids = {int(t.track_id) for t in valid_tracks}
+                cooldown = self.config.reindex_cooldown_frames
+                selected_tracks: list[TrackOutput] = []
+                selected_crops: list[np.ndarray] = []
+                unencoded_active: list[TrackOutput] = []
+
+                for trk, crop in zip(valid_tracks, crops, strict=True):
+                    if cooldown <= 0:
+                        selected_tracks.append(trk)
+                        selected_crops.append(crop)
+                        continue
+                    is_unknown = self._reid is not None and not self._reid.has_mapping(trk.track_id)
+                    cid = (
+                        self._reid.canonical_id_for(trk.track_id)
+                        if self._reid is not None
+                        else trk.track_id
+                    )
+                    due_refresh = (
+                        frame.frame_idx - self._last_indexed_frame.get(cid, -(10**9))
+                    ) >= cooldown
+                    if is_unknown or due_refresh:
+                        selected_tracks.append(trk)
+                        selected_crops.append(crop)
+                    else:
+                        unencoded_active.append(trk)
+
+                encoded_or_unencoded_ids = {int(t.track_id) for t in selected_tracks} | {
+                    int(t.track_id) for t in unencoded_active
+                }
                 live_offset_ids = [
                     rid + self._track_id_offset
                     for rid in self._live_raw_ids
-                    if (rid + self._track_id_offset) not in valid_offset_ids
+                    if (rid + self._track_id_offset) not in encoded_or_unencoded_ids
                 ]
-                if crops:
+                if selected_crops:
                     with self._governor.acquire_tier("hot"):
-                        embeddings = self._encoder.encode_crops(crops)
+                        embeddings = self._encoder.encode_crops(selected_crops)
                     if self._reid is not None:
-                        valid_tracks = self._reid.resolve_and_update(
-                            valid_tracks,
+                        selected_tracks = self._reid.resolve_and_update(
+                            selected_tracks,
                             embeddings,
                             frame_idx=frame.frame_idx,
                             frame_wh=(w, h),
                             live_raw_ids=live_offset_ids,
+                            unencoded_active_tracks=unencoded_active,
                         )
                         tracks = self._reid.remap_tracks(tracks)
-                    for trk, emb in zip(valid_tracks, embeddings, strict=True):
-                        self._index.upsert_observation(
+                    batch_items = [
+                        ObservationBatchItem(
                             track_id=trk.track_id,
                             cam_id=self.config.cam_id,
                             class_label=self._labels.label_for(trk.class_id),
@@ -324,7 +368,17 @@ class HotPathPipeline:
                             conf=trk.conf,
                             embedding=emb,
                         )
-                        indexed_count += 1
+                        for trk, emb in zip(selected_tracks, embeddings, strict=True)
+                    ]
+                    indexed_count = len(self._index.upsert_observations_batch(batch_items))
+                    for trk in selected_tracks:
+                        self._last_indexed_frame[int(trk.track_id)] = frame.frame_idx
+                    if len(self._last_indexed_frame) > 4096:
+                        prune_before = frame.frame_idx - max(cooldown * 4, 500)
+                        for k in [
+                            cid for cid, lf in self._last_indexed_frame.items() if lf < prune_before
+                        ]:
+                            self._last_indexed_frame.pop(k, None)
                 elif self._reid is not None:
                     self._reid.resolve_and_update(
                         [],
@@ -332,6 +386,7 @@ class HotPathPipeline:
                         frame_idx=frame.frame_idx,
                         frame_wh=(w, h),
                         live_raw_ids=live_offset_ids,
+                        unencoded_active_tracks=unencoded_active,
                     )
                     tracks = self._reid.remap_tracks(tracks)
             elif self._reid is not None:
@@ -343,31 +398,32 @@ class HotPathPipeline:
                     *(int(trk.track_id) for trk in tracks),
                 )
 
-            jpeg_bytes: bytes | None = None
-            if self._publish_jpeg:
-                ok, buf = cv2.imencode(".jpg", frame.frame_bgr)
-                if ok:
-                    jpeg_bytes = buf.tobytes()
+        # Encode MJPEG & publish outside self._lock so API calls never stall on JPEG CPU work.
+        jpeg_bytes: bytes | None = None
+        if self._publish_jpeg:
+            ok, buf = cv2.imencode(".jpg", frame.frame_bgr)
+            if ok:
+                jpeg_bytes = buf.tobytes()
 
-            self._live_hub.publish(
-                {
-                    "cam_id": self.config.cam_id,
-                    "frame_idx": frame.frame_idx,
-                    "ts_ms": frame.ts_ms,
-                    "track_count": len(tracks),
-                    "gate_reason": gate_decision.reason,
-                },
-                jpeg_bytes=jpeg_bytes,
-            )
+        self._live_hub.publish(
+            {
+                "cam_id": self.config.cam_id,
+                "frame_idx": frame.frame_idx,
+                "ts_ms": frame.ts_ms,
+                "track_count": len(tracks),
+                "gate_reason": gate_decision.reason,
+            },
+            jpeg_bytes=jpeg_bytes,
+        )
 
-            return HotPathFrameResult(
-                frame_idx=frame.frame_idx,
-                ts_ms=frame.ts_ms,
-                ran_grounder=ran_grounder,
-                gate_reason=gate_decision.reason,
-                tracks=tuple(tracks),
-                indexed_count=indexed_count,
-            )
+        return HotPathFrameResult(
+            frame_idx=frame.frame_idx,
+            ts_ms=frame.ts_ms,
+            ran_grounder=ran_grounder,
+            gate_reason=gate_decision.reason,
+            tracks=tuple(tracks),
+            indexed_count=indexed_count,
+        )
 
     def run_source(
         self,
