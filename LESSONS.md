@@ -46,4 +46,6 @@ Kiểm toán trực tiếp mã nguồn `cv-edge-sdk v0.1.0` (`ba592bca457641d450
 
 ## 2. Post-Execution Incidents (Từ `M1` trở đi)
 
-*(Chưa có sự cố thực thi — mục này sẽ được ghi từ Milestone `M1` trở đi theo đúng `project-delivery-workflow`.)*
+- **2026-12-14 [WARNING] `SQLiteWalConnection.transaction()` kết hợp `executescript()` gây `sqlite3.OperationalError: cannot commit - no transaction is active`:** Khi khởi tạo DDL trong `SemanticVideoIndex.__init__`, bọc `self._db.executescript(_DDL_SCRIPT)` bên trong `with self._db.transaction():` đã lỗi lúc thoát context vì `sqlite3.Connection.executescript()` tự động phát `COMMIT` ngầm trước khi chạy script, đóng mất `BEGIN IMMEDIATE` của `transaction()`. **Phòng ngừa:** Chỉ gọi `executescript()` ngoài `transaction()` (chỉ dưới `self._lock`), còn `with self._db.transaction():` chỉ dùng cho các lệnh `execute()` / `executemany()`.
+- **2026-12-14 [SUCCESS] Hoàn tất `M1` (`99dfee7`) — Guardrails, SDK Bridge & Core Contracts:** `./ops/verify.sh` PASS trong `3.79s` (`38` files formatted, `ruff` + `TID251` 0 errors, `mypy --strict` 15 files 0 issues, `25 passed`), `VectorGallery(dim=768)` Rust vs Python parity `max_abs_diff = 2.65e-08` (`9.20×` ở `N=1k`, `5.50×` ở `N=10k`), `HotPathPipeline` synthetic MP4 `480.49 FPS` (`tracker=rust`), và `SQLiteWalConnection` `6×50` stress `300/300` rows (`33.24 ms`).
+
