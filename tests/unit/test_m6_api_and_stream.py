@@ -401,7 +401,7 @@ def test_service_state_rejects_mismatched_shared_instances(tmp_path: Path) -> No
 def test_hot_path_pipeline_reset_tracking_clears_stale_tracks(tmp_path: Path) -> None:
     from cv_edge_sdk.ingest.protocol import VideoFrame
 
-    cfg = PipelineConfig(cam_id="cam_reset", keyframe_interval=1)
+    cfg = PipelineConfig(cam_id="cam_reset", keyframe_interval=5)
     index = SemanticVideoIndex(tmp_path / "reset.sqlite3", gallery_backend="python")
     pipeline = HotPathPipeline(
         cfg,
@@ -420,14 +420,24 @@ def test_hot_path_pipeline_reset_tracking_clears_stale_tracks(tmp_path: Path) ->
         score_threshold=0.2,
     )
     assert len(res1.tracks) == 1
+    assert res1.tracks[0].track_id == 1
+    assert pipeline.active_track_count == 1
 
-    # Reset tracking -> a blank frame should have 0 stale/coasting tracks.
+    # Reset tracking clears active tracker & motion gate, and shifts epoch IDs so SQLite
+    # tracks/observations cannot collide with pre-reset track #1.
     pipeline.reset_tracking()
-    blank = np.zeros((240, 320, 3), dtype=np.uint8)
+    assert pipeline.active_track_count == 0
+
+    # Non-keyframe after reset runs warmup & starts a fresh track_id=2 (not stale track 1).
     res2 = pipeline.process_frame(
-        VideoFrame(frame_idx=1, ts_ms=40, frame_bgr=blank, cam_id="cam_reset"),
-        ["red box"],
+        VideoFrame(frame_idx=0, ts_ms=0, frame_bgr=frame_box, cam_id="cam_reset"),
+        ["blue square"],
         score_threshold=0.2,
     )
-    assert res2.tracks == ()
+    assert res2.gate_reason == "warmup"
+    assert len(res2.tracks) == 1
+    assert res2.tracks[0].track_id == 2
+    assert res2.tracks[0].hits == 1
+    assert res2.tracks[0].age_frames == 1
+    assert index.track_count() == 2
     index.close()

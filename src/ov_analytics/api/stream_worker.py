@@ -139,6 +139,7 @@ class RtspStreamManager:
         prompts: Sequence[str],
         *,
         score_threshold: float | None = None,
+        reset_tracking: bool = False,
     ) -> dict[str, Any]:
         """Atomically update active grounding prompts and optional score threshold."""
         cleaned = validate_stream_prompts(prompts)
@@ -149,6 +150,9 @@ class RtspStreamManager:
             self._prompts = cleaned
             if new_thresh is not None:
                 self._score_threshold = new_thresh
+            if reset_tracking:
+                self._pipeline.reset_tracking()
+                self._buffer.clear()
         return self.status()
 
     def latest_clip_frames(self, max_frames: int = 4) -> list[np.ndarray]:

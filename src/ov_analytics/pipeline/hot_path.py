@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import cv2
@@ -102,6 +103,9 @@ class HotPathPipeline:
         )
         self._publish_jpeg = bool(publish_jpeg)
         self._tracker_backend: Literal["auto", "rust", "python"] = tracker_backend
+        self._lock = threading.RLock()
+        self._track_id_offset = 0
+        self._max_raw_track_id = 0
 
         self._motion_gate = MotionGate(config.motion_gate)
         self._tracker = UnifiedTracker(
@@ -112,13 +116,18 @@ class HotPathPipeline:
         self._labels = DynamicLabelRegistry()
 
     def reset_tracking(self) -> None:
-        """Reset MotionGate and UnifiedTracker state cleanly across stream reconnects/cuts."""
-        self._motion_gate = MotionGate(self.config.motion_gate)
-        self._tracker = UnifiedTracker(
-            self.config.tracker,
-            backend=self._tracker_backend,
-            registry=OV_ERROR_REGISTRY,
-        )
+        """Atomically reset MotionGate, UnifiedTracker, and label registry across scene cuts."""
+        with self._lock:
+            self._motion_gate.reset()
+            self._tracker.reset()
+            self._labels = DynamicLabelRegistry()
+            self._track_id_offset += self._max_raw_track_id
+            self._max_raw_track_id = 0
+
+    @property
+    def active_track_count(self) -> int:
+        with self._lock:
+            return int(self._tracker.alive_track_count)
 
     @property
     def live_hub(self) -> LiveFrameHub:
@@ -130,7 +139,8 @@ class HotPathPipeline:
 
     @property
     def tracker_backend_name(self) -> str:
-        return self._tracker.backend_name
+        with self._lock:
+            return self._tracker.backend_name
 
     def _validate_prompts(self, prompts: Sequence[str]) -> list[str]:
         cleaned = [p.strip() for p in prompts if p and p.strip()]
@@ -175,87 +185,105 @@ class HotPathPipeline:
         """Process a single VideoFrame through MotionGate, Grounder, Tracker, and Index."""
         valid_prompts = self._validate_prompts(prompts)
         h, w = frame.frame_bgr.shape[:2]
-        gate_decision = self._motion_gate.evaluate(frame.frame_bgr)
-        is_keyframe = (frame.frame_idx % self.config.keyframe_interval) == 0
-        should_ground = gate_decision.reason in ("warmup", "periodic_refresh") or (
-            gate_decision.should_run_detector and is_keyframe
-        )
 
-        ran_grounder = False
-        indexed_count = 0
-        tracks: list[TrackOutput]
+        with self._lock:
+            gate_decision = self._motion_gate.evaluate(frame.frame_bgr)
+            is_keyframe = (frame.frame_idx % self.config.keyframe_interval) == 0
+            should_ground = gate_decision.reason in ("warmup", "periodic_refresh") or (
+                gate_decision.should_run_detector and is_keyframe
+            )
 
-        if not should_ground:
-            tracks = self._tracker.predict_only(
-                frame.frame_idx,
-                frame.ts_ms,
-                frame_wh=(w, h),
-                is_stride_skip=True,
-            )
-        else:
-            ran_grounder = True
-            with self._governor.acquire_tier("hot"):
-                detections = self._grounder.ground(
-                    frame.frame_bgr,
-                    valid_prompts,
-                    score_threshold=score_threshold,
+            ran_grounder = False
+            indexed_count = 0
+            raw_tracks: list[TrackOutput]
+
+            if not should_ground:
+                raw_tracks = self._tracker.predict_only(
+                    frame.frame_idx,
+                    frame.ts_ms,
+                    frame_wh=(w, h),
+                    is_stride_skip=True,
                 )
-            raw_dets = [
-                RawDetection(
-                    xyxy=det.xyxy,
-                    conf=det.conf,
-                    class_id=self._labels.get_or_register(det.label),
-                )
-                for det in detections
-            ]
-            tracks = self._tracker.update(
-                raw_dets,
-                frame.frame_idx,
-                frame.ts_ms,
-                frame_wh=(w, h),
-            )
-            valid_tracks, crops = self._extract_valid_crops(frame.frame_bgr, tracks)
-            if crops:
+            else:
+                ran_grounder = True
                 with self._governor.acquire_tier("hot"):
-                    embeddings = self._encoder.encode_crops(crops)
-                for trk, emb in zip(valid_tracks, embeddings, strict=True):
-                    self._index.upsert_observation(
-                        track_id=trk.track_id,
-                        cam_id=self.config.cam_id,
-                        class_label=self._labels.label_for(trk.class_id),
-                        frame_idx=frame.frame_idx,
-                        ts_ms=frame.ts_ms,
-                        bbox_xyxy=trk.xyxy,
-                        conf=trk.conf,
-                        embedding=emb,
+                    detections = self._grounder.ground(
+                        frame.frame_bgr,
+                        valid_prompts,
+                        score_threshold=score_threshold,
                     )
-                    indexed_count += 1
+                raw_dets = [
+                    RawDetection(
+                        xyxy=det.xyxy,
+                        conf=det.conf,
+                        class_id=self._labels.get_or_register(det.label),
+                    )
+                    for det in detections
+                ]
+                raw_tracks = self._tracker.update(
+                    raw_dets,
+                    frame.frame_idx,
+                    frame.ts_ms,
+                    frame_wh=(w, h),
+                )
 
-        jpeg_bytes: bytes | None = None
-        if self._publish_jpeg:
-            ok, buf = cv2.imencode(".jpg", frame.frame_bgr)
-            if ok:
-                jpeg_bytes = buf.tobytes()
+            if raw_tracks:
+                self._max_raw_track_id = max(
+                    self._max_raw_track_id,
+                    *(int(trk.track_id) for trk in raw_tracks),
+                )
+            tracks = (
+                [
+                    replace(trk, track_id=int(trk.track_id) + self._track_id_offset)
+                    for trk in raw_tracks
+                ]
+                if self._track_id_offset > 0
+                else list(raw_tracks)
+            )
 
-        self._live_hub.publish(
-            {
-                "cam_id": self.config.cam_id,
-                "frame_idx": frame.frame_idx,
-                "ts_ms": frame.ts_ms,
-                "track_count": len(tracks),
-                "gate_reason": gate_decision.reason,
-            },
-            jpeg_bytes=jpeg_bytes,
-        )
+            if ran_grounder:
+                valid_tracks, crops = self._extract_valid_crops(frame.frame_bgr, tracks)
+                if crops:
+                    with self._governor.acquire_tier("hot"):
+                        embeddings = self._encoder.encode_crops(crops)
+                    for trk, emb in zip(valid_tracks, embeddings, strict=True):
+                        self._index.upsert_observation(
+                            track_id=trk.track_id,
+                            cam_id=self.config.cam_id,
+                            class_label=self._labels.label_for(trk.class_id),
+                            frame_idx=frame.frame_idx,
+                            ts_ms=frame.ts_ms,
+                            bbox_xyxy=trk.xyxy,
+                            conf=trk.conf,
+                            embedding=emb,
+                        )
+                        indexed_count += 1
 
-        return HotPathFrameResult(
-            frame_idx=frame.frame_idx,
-            ts_ms=frame.ts_ms,
-            ran_grounder=ran_grounder,
-            gate_reason=gate_decision.reason,
-            tracks=tuple(tracks),
-            indexed_count=indexed_count,
-        )
+            jpeg_bytes: bytes | None = None
+            if self._publish_jpeg:
+                ok, buf = cv2.imencode(".jpg", frame.frame_bgr)
+                if ok:
+                    jpeg_bytes = buf.tobytes()
+
+            self._live_hub.publish(
+                {
+                    "cam_id": self.config.cam_id,
+                    "frame_idx": frame.frame_idx,
+                    "ts_ms": frame.ts_ms,
+                    "track_count": len(tracks),
+                    "gate_reason": gate_decision.reason,
+                },
+                jpeg_bytes=jpeg_bytes,
+            )
+
+            return HotPathFrameResult(
+                frame_idx=frame.frame_idx,
+                ts_ms=frame.ts_ms,
+                ran_grounder=ran_grounder,
+                gate_reason=gate_decision.reason,
+                tracks=tuple(tracks),
+                indexed_count=indexed_count,
+            )
 
     def run_source(
         self,
