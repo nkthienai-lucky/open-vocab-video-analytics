@@ -243,7 +243,7 @@ class Siglip2Encoder:
 
         cleaned: list[str] = []
         for idx, raw in enumerate(texts):
-            s = raw.strip()
+            s = raw.strip().lower()
             if not s:
                 raise ov_error("CV_QUERY_001", f"texts[{idx}] must not be blank")
             cleaned.append(s)
@@ -387,5 +387,9 @@ def export_siglip2_vision_onnx(
             "max": (32, 3, imgsz_hw[0], imgsz_hw[1]),
         },
     )
+    if hasattr(model, "logit_scale") and model.logit_scale is not None:
+        meta["logit_scale"] = float(model.logit_scale.exp().detach().float().reshape(()).item())
+    if hasattr(model, "logit_bias") and model.logit_bias is not None:
+        meta["logit_bias"] = float(model.logit_bias.detach().float().reshape(()).item())
     write_sidecar_meta(out_path, meta)
     return out_path

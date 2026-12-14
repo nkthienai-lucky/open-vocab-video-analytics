@@ -248,6 +248,16 @@ def _extract_yes_no_token_ids(tokenizer: Any) -> tuple[list[int], list[int]]:
     return yes_ids, no_ids
 
 
+def _logsumexp_finite(vals: list[float]) -> float:
+    if any(not math.isfinite(v) and v != float("-inf") for v in vals):
+        return float("nan")
+    finite = [v for v in vals if math.isfinite(v)]
+    if not finite:
+        return float("-inf")
+    m = max(finite)
+    return m + math.log(sum(math.exp(v - m) for v in finite))
+
+
 def _parse_yesno_and_logit_prob(
     ans_text: str,
     *,
@@ -255,13 +265,21 @@ def _parse_yesno_and_logit_prob(
     scores: Any = None,
     tokenizer: Any = None,
 ) -> VlmVerificationOutput:
-    """Parse Yes/No answer and calibrate confidence from binary softmax logits if available."""
+    """Parse Yes/No answer and calibrate confidence via logsumexp logits when available."""
     cleaned = ans_text.strip() if isinstance(ans_text, str) else ""
-    match = re.search(r"\b(yes|no)\b", cleaned.lower())
-    if match is None:
-        raise ov_error("CV_VLM_003", f"Expected Yes/No from VLM, got: {cleaned[:120]!r}")
-    ans_is_yes = match.group(1) == "yes"
-    starts_with_verdict = re.match(r"^(yes|no)\b", cleaned.lower()) is not None
+    lowered = cleaned.lower()
+    lead = re.match(r"^\s*(yes|no)\b", lowered)
+    if lead is not None:
+        verdict_tok = lead.group(1)
+        starts_with_verdict = True
+    else:
+        all_matches = re.findall(r"\b(yes|no)\b", lowered)
+        if not all_matches:
+            raise ov_error("CV_VLM_003", f"Expected Yes/No from VLM, got: {cleaned[:120]!r}")
+        verdict_tok = all_matches[-1]
+        starts_with_verdict = False
+
+    ans_is_yes = verdict_tok == "yes"
     p_yes = 0.85 if ans_is_yes else 0.15
 
     yes_ids, no_ids = _extract_yes_no_token_ids(tokenizer)
@@ -269,8 +287,8 @@ def _parse_yesno_and_logit_prob(
     if starts_with_verdict and scores and len(scores) > 0 and yes_ids and no_ids:
         step0 = scores[0]
         row = step0[0] if getattr(step0, "ndim", 1) > 1 else step0
-        z_yes = max(float(row[tid].item()) for tid in yes_ids)
-        z_no = max(float(row[tid].item()) for tid in no_ids)
+        z_yes = _logsumexp_finite([float(row[tid].item()) for tid in yes_ids])
+        z_no = _logsumexp_finite([float(row[tid].item()) for tid in no_ids])
         if math.isfinite(z_yes) and math.isfinite(z_no):
             diff = max(-60.0, min(60.0, z_yes - z_no))
             logit_p_yes = 1.0 / (1.0 + math.exp(-diff))
@@ -446,6 +464,7 @@ class SmolVLM2Adapter:
                         bnb_4bit_quant_type="nf4",
                         bnb_4bit_use_double_quant=True,
                         bnb_4bit_compute_dtype=torch.bfloat16,
+                        llm_int8_skip_modules=["vision_model", "connector"],
                     )
                     self._active_quantization = "nf4_4bit"
                 elif not use_cuda or self.quantization == "fp32":

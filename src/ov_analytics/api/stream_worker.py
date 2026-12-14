@@ -156,14 +156,21 @@ class RtspStreamManager:
         return self.status()
 
     def latest_clip_frames(self, max_frames: int = 4) -> list[np.ndarray]:
-        """Return copies of up to `max_frames` most recent buffered BGR frames."""
+        """Return copies of up to `max_frames` uniformly sampled buffered BGR frames."""
         if isinstance(max_frames, bool) or max_frames < 1:
             raise ov_error("CV_GROUND_003", f"max_frames must be >= 1, got {max_frames!r}")
+        k = int(max_frames)
         with self._lock:
             if not self._buffer:
                 return []
-            items = list(self._buffer)[-int(max_frames) :]
-            return [frame.copy() for frame in items]
+            frames = list(self._buffer)
+            n = len(frames)
+            if n <= k:
+                return [frame.copy() for frame in frames]
+            if k == 1:
+                return [frames[-1].copy()]
+            indices = np.linspace(0, n - 1, num=k, dtype=int)
+            return [frames[int(idx)].copy() for idx in indices]
 
     def start(self) -> None:
         """Spawn background stream worker thread."""

@@ -366,9 +366,14 @@ class SemanticVideoIndex:
         with self._lock:
             logit_scale = self._logit_scale
             logit_bias = self._logit_bias
+            fetch_k = (
+                min(max(q.top_k * 5, 25), max(len(self._gallery), q.top_k))
+                if q.deduplicate_tracks
+                else q.top_k
+            )
             hits = self._gallery.search(
                 emb_arr,
-                top_k=q.top_k,
+                top_k=fetch_k,
                 allowed_camera_ids=allowed_cams,
                 min_t_ms=q.min_t_ms,
                 max_t_ms=q.max_t_ms,
@@ -398,7 +403,20 @@ class SemanticVideoIndex:
                 )
             )
         matches.sort(key=lambda m: (-m.calibrated_score, -m.raw_cosine, m.uid))
-        return matches
+        if not q.deduplicate_tracks:
+            return matches
+
+        deduped: list[QueryMatch] = []
+        seen_tracks: set[tuple[str, int]] = set()
+        for match in matches:
+            key = (match.cam_id, match.track_id)
+            if key in seen_tracks:
+                continue
+            seen_tracks.add(key)
+            deduped.append(match)
+            if len(deduped) >= q.top_k:
+                break
+        return deduped
 
     def close(self) -> None:
         with self._lock:

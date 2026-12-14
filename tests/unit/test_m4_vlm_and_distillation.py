@@ -318,7 +318,9 @@ def test_smolvlm2_verify_event_multi_image_shedding_and_oom(
     )
     yn_yes = yn_adapter.verify_event("ev-yn-1", frames[:2], "bicycles outdoors")
     assert yn_yes.verified is True
-    assert yn_yes.confidence == pytest.approx(1.0 / (1.0 + math.exp(-3.0)), rel=1e-4)
+    z_yes_1 = math.log(math.exp(4.0) + math.exp(2.0))
+    z_no_1 = math.log(math.exp(1.0) + math.exp(0.5))
+    assert yn_yes.confidence == pytest.approx(1.0 / (1.0 + math.exp(-(z_yes_1 - z_no_1))), rel=1e-4)
 
     yn_adapter._model = _FakeLogitModel(
         np.array([0.0, 0.5, 0.2, 3.5, 1.0], dtype=np.float32),
@@ -326,7 +328,9 @@ def test_smolvlm2_verify_event_multi_image_shedding_and_oom(
     )
     yn_no = yn_adapter.verify_event("ev-yn-2", frames[:2], "swan on water")
     assert yn_no.verified is False
-    assert yn_no.confidence == pytest.approx(1.0 / (1.0 + math.exp(-3.0)), rel=1e-4)
+    z_yes_2 = math.log(math.exp(0.5) + math.exp(0.2))
+    z_no_2 = math.log(math.exp(3.5) + math.exp(1.0))
+    assert yn_no.confidence == pytest.approx(1.0 / (1.0 + math.exp(-(z_no_2 - z_yes_2))), rel=1e-4)
 
     with pytest.raises(AppError) as exc_bad_yn:
         yn_adapter.verify_event("ev-yn-3", frames[:2], "something")
@@ -604,8 +608,8 @@ def test_distillation_trainer_student_save_load_and_metrics(tmp_path: Path) -> N
             )
         )
 
-    assert teacher_output_to_soft_prob(samples[0].teacher_output) == pytest.approx(0.96)
-    assert teacher_output_to_soft_prob(samples[1].teacher_output) == pytest.approx(0.05)
+    assert teacher_output_to_soft_prob(samples[0].teacher_output) == pytest.approx(0.92)
+    assert teacher_output_to_soft_prob(samples[1].teacher_output) == pytest.approx(0.10)
 
     trainer = DistillationTrainer(l2_reg=1e-2, logit_scale=10.0, logit_bias=-2.0)
     student = trainer.fit(samples)
