@@ -18,8 +18,13 @@ from ov_analytics.pipeline.hot_path import (
     HotPathPipeline,
     HotPathSummary,
 )
+from ov_analytics.pipeline.reid_recovery import (
+    AppearanceReIdLinker,
+    TrackAppearanceEntry,
+)
 
 __all__ = [
+    "AppearanceReIdLinker",
     "AsyncVlmWorker",
     "DistillationSample",
     "DistillationTrainer",
@@ -29,6 +34,7 @@ __all__ = [
     "HotPathFrameResult",
     "HotPathPipeline",
     "HotPathSummary",
+    "TrackAppearanceEntry",
     "compute_event_metrics",
     "extract_clip_features",
     "teacher_output_to_soft_prob",

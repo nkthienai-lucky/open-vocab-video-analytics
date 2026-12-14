@@ -6,6 +6,7 @@ import math
 from typing import Annotated, Any, Literal
 
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
+from cv_edge_sdk.tracking.cmc import CMCConfig
 from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
@@ -383,6 +384,48 @@ class VramBudgetConfig(_StrictModel):
         return self
 
 
+def open_vocab_tracker_preset(**overrides: Any) -> UnifiedTrackerConfig:
+    """Return a UnifiedTrackerConfig tuned for noisy keyframe open-vocab detection."""
+    defaults: dict[str, Any] = {
+        "high_conf": 0.28,
+        "conf_low": 0.18,
+        "activation_thres": 0.30,
+        "min_consecutive_frames": 2,
+        "instant_confirm_conf": 0.55,
+        "fast_confirm_conf": 0.42,
+        "tentative_max_miss": 2,
+        "allocate_id_on_confirm": True,
+        "beta_1": 0.25,
+        "b_base": 0.40,
+        "min_biou_s1": 0.18,
+        "min_biou_s2": 0.12,
+        "min_biou_s3": 0.08,
+        "stage3_max_tsu": 15,
+        "lost_track_buffer_frames": 25,
+        "cross_class_matching": True,
+        "cross_class_min_biou": 0.30,
+        "enable_class_voting": True,
+        "class_vote_decay": 0.85,
+        "enable_oru": True,
+        "oru_mode": "obs_anchor_interp",
+        "ocm_weight": 0.15,
+        "cmc_after_predict": True,
+        "dedup_before_spawn": True,
+        "dedup_active_only": True,
+        "dedup_rank_mode": "hits_age_conf",
+        "spawn_nested_guard": True,
+        "spawn_overlap_iou_max": 0.45,
+        "dup_track_iou_thres": 0.50,
+        "dup_track_nested_iou": 0.40,
+        "dup_track_nested_iomin": 0.85,
+        "clip_to_frame": True,
+        "clip_predicted_boxes": True,
+        "emit_coasting_on_predict_only": True,
+    }
+    defaults.update(overrides)
+    return UnifiedTrackerConfig(**defaults)
+
+
 class PipelineConfig(_StrictModel):
     """Top-level configuration for HotPathPipeline and cascade policies."""
 
@@ -393,6 +436,14 @@ class PipelineConfig(_StrictModel):
     siglip_logit_bias: float = -2.0
     allow_non_commercial_teacher: StrictBool = False
     privacy_mode: Literal["strict", "relaxed"] = "strict"
+    enable_cmc: StrictBool = True
+    adaptive_keyframe_stride: StrictBool = True
+    adaptive_min_stride: int = Field(default=2, ge=1)
+    enable_reid_recovery: StrictBool = True
+    reid_cos_threshold: float = Field(default=0.78, ge=0.0, le=1.0)
+    reid_max_gap_frames: int = Field(default=30, ge=1)
+    reid_max_center_dist_ratio: float = Field(default=0.40, gt=0.0)
+    reid_ema_alpha: float = Field(default=0.30, gt=0.0, le=1.0)
 
     @field_validator("cam_id")
     @classmethod
@@ -400,15 +451,43 @@ class PipelineConfig(_StrictModel):
         return _strip_non_empty(value)
 
     motion_gate: MotionGateConfig = Field(default_factory=MotionGateConfig)
+    cmc: CMCConfig = Field(default_factory=CMCConfig)
     tracker: UnifiedTrackerConfig = Field(default_factory=UnifiedTrackerConfig)
     vram_budget: VramBudgetConfig = Field(default_factory=VramBudgetConfig)
 
-    @field_validator("keyframe_interval", "embedding_dim", mode="before")
+    @field_validator(
+        "keyframe_interval",
+        "embedding_dim",
+        "adaptive_min_stride",
+        "reid_max_gap_frames",
+        mode="before",
+    )
     @classmethod
     def _check_ints(cls, value: Any) -> int:
         return _reject_bool_int(value)
 
-    @field_validator("siglip_logit_scale", "siglip_logit_bias", mode="before")
+    @field_validator(
+        "siglip_logit_scale",
+        "siglip_logit_bias",
+        "reid_cos_threshold",
+        "reid_max_center_dist_ratio",
+        "reid_ema_alpha",
+        mode="before",
+    )
     @classmethod
     def _check_floats(cls, value: Any) -> float:
         return _reject_bool_float(value)
+
+    @classmethod
+    def for_open_vocab(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
+        """Build a PipelineConfig with open-vocab tracker, CMC, adaptive stride, and Re-ID."""
+        defaults: dict[str, Any] = {
+            "cam_id": cam_id,
+            "keyframe_interval": 5,
+            "enable_cmc": True,
+            "adaptive_keyframe_stride": True,
+            "enable_reid_recovery": True,
+            "tracker": open_vocab_tracker_preset(),
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
