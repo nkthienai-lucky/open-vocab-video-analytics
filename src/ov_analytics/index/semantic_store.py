@@ -244,6 +244,12 @@ class SemanticVideoIndex:
                 "Embedding contains NaN or Inf values",
                 details={"expected_dim": self._dim},
             )
+        if float(np.linalg.norm(arr.astype(np.float64))) < 1e-12:
+            raise ov_error(
+                "CV_QUERY_002",
+                "Embedding norm must be non-zero",
+                details={"expected_dim": self._dim},
+            )
         return arr
 
     def upsert_observation(
@@ -288,7 +294,7 @@ class SemanticVideoIndex:
 
         obs_uids: list[str] = []
         with self._lock, self._db.transaction():
-            for track_uid, obs_uid, item, emb_arr in validated:
+            for track_uid, obs_uid, item, _emb_arr in validated:
                 exists = self._db.fetchone(
                     "SELECT 1 FROM observations WHERE uid = ?",
                     (obs_uid,),
@@ -335,6 +341,7 @@ class SemanticVideoIndex:
                         float(item.conf),
                     ),
                 )
+            for _track_uid, obs_uid, item, emb_arr in validated:
                 self._gallery.upsert(
                     uid=obs_uid,
                     global_id=str(item.track_id),

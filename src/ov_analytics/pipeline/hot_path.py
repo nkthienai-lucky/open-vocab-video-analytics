@@ -69,6 +69,17 @@ class HotPathSummary:
     embeddings_indexed: int
 
 
+_CMC_MOTION_FALLBACKS = frozenset(
+    {
+        "insufficient_inliers",
+        "flow_failed",
+        "insufficient_tracked_points",
+        "translation_out_of_bounds",
+        "scale_out_of_bounds",
+    }
+)
+
+
 class HotPathPipeline:
     """Tier 1 Hot Path connecting cv-edge-sdk primitives with open-vocab indexing."""
 
@@ -126,6 +137,7 @@ class HotPathPipeline:
         )
         self._last_foreground_boxes: list[tuple[float, float, float, float]] = []
         self._frames_since_ground = config.keyframe_interval
+        self._ground_step = 0
         self._tracker = UnifiedTracker(
             config.tracker,
             backend=self._tracker_backend,
@@ -143,6 +155,7 @@ class HotPathPipeline:
                 self._reid.reset()
             self._last_foreground_boxes = []
             self._frames_since_ground = self.config.keyframe_interval
+            self._ground_step = 0
             self._live_raw_ids.clear()
             self._last_indexed_frame.clear()
             self._tracker.reset()
@@ -207,7 +220,7 @@ class HotPathPipeline:
         *,
         score_threshold: float = 0.25,
     ) -> HotPathFrameResult:
-        """Process a single VideoFrame through MotionGate, Grounder, Tracker, and Index."""
+        """Process one VideoFrame sequentially through MotionGate, Grounder, Tracker, and Index."""
         valid_prompts = self._validate_prompts(prompts)
         h, w = frame.frame_bgr.shape[:2]
 
@@ -231,9 +244,9 @@ class HotPathPipeline:
                     if affine_warp is not None
                     else 0.0
                 )
-                cmc_fallback = self._cmc is not None and self._cmc.last_fallback_reason not in (
-                    None,
-                    "first_frame",
+                cmc_fallback = (
+                    self._cmc is not None
+                    and self._cmc.last_fallback_reason in _CMC_MOTION_FALLBACKS
                 )
                 if shift_px > 0.02 * float(max(w, h)) or cmc_fallback:
                     effective_stride = min(
@@ -262,6 +275,7 @@ class HotPathPipeline:
             else:
                 ran_grounder = True
                 self._frames_since_ground = 0
+                self._ground_step += 1
                 ground_threshold = min(float(score_threshold), float(self.config.tracker.conf_low))
                 with self._governor.acquire_tier("hot"):
                     detections = self._grounder.ground(
@@ -289,14 +303,14 @@ class HotPathPipeline:
                 trk.xyxy for trk in raw_tracks if trk.time_since_update <= 2
             ]
             for trk in raw_tracks:
-                self._live_raw_ids[int(trk.track_id)] = frame.frame_idx
+                self._live_raw_ids[int(trk.track_id)] = self._ground_step
             for closed in self._tracker.pop_closed_tracks():
                 self._live_raw_ids.pop(int(closed.track_id), None)
-            max_age_cutoff = max(self.config.tracker.effective_lost_buffer, 1) + 5
+            max_step_cutoff = max(self.config.tracker.effective_lost_buffer, 1) + 2
             for stale_rid in [
                 rid
-                for rid, last_f in self._live_raw_ids.items()
-                if (frame.frame_idx - last_f) > max_age_cutoff
+                for rid, last_step in self._live_raw_ids.items()
+                if (self._ground_step - last_step) > max_step_cutoff
             ]:
                 self._live_raw_ids.pop(stale_rid, None)
 

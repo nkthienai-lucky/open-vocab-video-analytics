@@ -168,7 +168,7 @@ class AppearanceReIdLinker:
         if affine_warp is None or not self._lost:
             return
         warp_arr = np.asarray(affine_warp, dtype=np.float64)
-        if warp_arr.shape != (2, 3):
+        if warp_arr.shape != (2, 3) or not np.isfinite(warp_arr).all():
             return
         for entry in self._lost.values():
             entry.last_xyxy = _warp_xyxy(entry.last_xyxy, warp_arr)
@@ -279,6 +279,7 @@ class AppearanceReIdLinker:
         if unknown_indices and eligible_lost:
             num_u = len(unknown_indices)
             num_l = len(eligible_lost)
+            cost_mat = np.full((num_u, num_l), 1e6, dtype=np.float64)
             sim_mat = np.full((num_u, num_l), -1.0, dtype=np.float64)
             valid_mat = np.zeros((num_u, num_l), dtype=bool)
 
@@ -308,21 +309,31 @@ class AppearanceReIdLinker:
                     )
                     if cos_sim >= req_cos:
                         sim_mat[u_pos, l_pos] = cos_sim
+                        cost_mat[u_pos, l_pos] = -cos_sim
                         valid_mat[u_pos, l_pos] = True
 
             if bool(np.any(valid_mat)):
-                row_ind, col_ind = linear_sum_assignment(-sim_mat)
+                row_ind, col_ind = linear_sum_assignment(cost_mat)
                 for u_pos, l_pos in zip(row_ind, col_ind, strict=True):
                     if not valid_mat[u_pos, l_pos]:
                         continue
                     assigned_sim = float(sim_mat[u_pos, l_pos])
                     if self.ambiguity_margin > 0.0:
-                        competing = [
+                        row_comp = [
                             float(sim_mat[u_pos, k])
                             for k in range(num_l)
                             if k != l_pos and valid_mat[u_pos, k]
                         ]
-                        if competing and (assigned_sim - max(competing)) < self.ambiguity_margin:
+                        col_comp = [
+                            float(sim_mat[r, l_pos])
+                            for r in range(num_u)
+                            if r != u_pos and valid_mat[r, l_pos]
+                        ]
+                        competitors = row_comp + col_comp
+                        if (
+                            competitors
+                            and (assigned_sim - max(competitors)) < self.ambiguity_margin
+                        ):
                             continue
                     matched_unknown[unknown_indices[u_pos]] = eligible_lost[l_pos][0]
 

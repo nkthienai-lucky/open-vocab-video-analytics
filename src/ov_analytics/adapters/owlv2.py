@@ -186,14 +186,14 @@ def _suppress_same_class_nested(
 def _cross_class_nms_indices(
     boxes: np.ndarray,
     scores: np.ndarray,
-    iou_threshold: float,
+    overlap_threshold: float,
     area_ratio_max: float,
 ) -> list[int]:
-    """Cross-class greedy NMS suppressing near-equal-scale synonym duplicates only."""
+    """Cross-class greedy NMS suppressing near-equal-scale synonym duplicates by IoMin."""
     n = int(boxes.shape[0])
     if n == 0:
         return []
-    if iou_threshold >= 1.0:
+    if overlap_threshold >= 1.0:
         return list(range(n))
 
     x1 = boxes[:, 0]
@@ -215,13 +215,12 @@ def _cross_class_nms_indices(
         xx2 = np.minimum(x2[i], x2[rest])
         yy2 = np.minimum(y2[i], y2[rest])
         inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
-        union = areas[i] + areas[rest] - inter
+        min_a = np.minimum(areas[i], areas[rest])
+        max_a = np.maximum(areas[i], areas[rest])
         with np.errstate(divide="ignore", invalid="ignore"):
-            iou = np.where(union > 0.0, inter / union, 0.0)
-            min_a = np.minimum(areas[i], areas[rest])
-            max_a = np.maximum(areas[i], areas[rest])
+            iomin = np.where(min_a > 0.0, inter / min_a, 0.0)
             area_ratio = np.where(min_a > 0.0, max_a / min_a, float("inf"))
-        suppress = (iou >= iou_threshold) & (area_ratio <= area_ratio_max)
+        suppress = (iomin >= overlap_threshold) & (area_ratio <= area_ratio_max)
         order = rest[~suppress]
     return keep
 
@@ -364,6 +363,7 @@ class Owlv2Adapter:
         self._model: Any = None
         self._post_fn: Any = None
         self._post_has_text_labels = False
+        self._image_embedder_has_interp = False
         self._model_dtype: Any = None
         self._text_cache: OrderedDict[tuple[str, ...], tuple[Any, Any]] = OrderedDict()
         self._last_peak_vram_mb: float | None = None
@@ -402,18 +402,26 @@ class Owlv2Adapter:
                 else:
                     target_dtype = torch.float32
 
+                from_pretrained_params = inspect.signature(
+                    AutoModelForZeroShotObjectDetection.from_pretrained
+                ).parameters
+                dtype_kw: dict[str, Any] = (
+                    {"dtype": target_dtype}
+                    if "dtype" in from_pretrained_params
+                    else {"torch_dtype": target_dtype}
+                )
                 try:
                     processor = AutoProcessor.from_pretrained(self.model_id, local_files_only=True)
                     model = AutoModelForZeroShotObjectDetection.from_pretrained(
                         self.model_id,
                         local_files_only=True,
-                        dtype=target_dtype,
+                        **dtype_kw,
                     )
                 except OSError:
                     processor = AutoProcessor.from_pretrained(self.model_id)
                     model = AutoModelForZeroShotObjectDetection.from_pretrained(
                         self.model_id,
-                        dtype=target_dtype,
+                        **dtype_kw,
                     )
                 model.to(target_device, dtype=target_dtype)
                 model.eval()
@@ -422,6 +430,13 @@ class Owlv2Adapter:
                     post_fn = processor.post_process_object_detection
                 self._post_fn = post_fn
                 self._post_has_text_labels = "text_labels" in inspect.signature(post_fn).parameters
+                if hasattr(model, "image_embedder"):
+                    self._image_embedder_has_interp = (
+                        "interpolate_pos_encoding"
+                        in inspect.signature(model.image_embedder).parameters
+                    )
+                else:
+                    self._image_embedder_has_interp = False
                 self._processor = processor
                 self._model = model
                 self._model_dtype = target_dtype
@@ -446,6 +461,7 @@ class Owlv2Adapter:
             self._processor = None
             self._post_fn = None
             self._post_has_text_labels = False
+            self._image_embedder_has_interp = False
             self._model_dtype = None
             self._text_cache.clear()
             gc.collect()
@@ -457,7 +473,7 @@ class Owlv2Adapter:
             except Exception:
                 pass
 
-    def _get_cached_text_features(self, chunk: Sequence[str], torch_mod: Any) -> tuple[Any, Any]:
+    def _get_cached_text_features(self, chunk: Sequence[str]) -> tuple[Any, Any]:
         key = tuple(chunk)
         cached = self._text_cache.get(key)
         if cached is not None:
@@ -577,11 +593,27 @@ class Owlv2Adapter:
                             if self._model_dtype is not None
                             else img_inputs["pixel_values"].dtype,
                         )
-                        img_out = self._model.image_embedder(pixel_values=pixel_values)
+                        expected_sz = getattr(
+                            getattr(getattr(self._model, "config", None), "vision_config", None),
+                            "image_size",
+                            None,
+                        )
+                        interp_pos = isinstance(expected_sz, int) and (
+                            pixel_values.shape[-2] != expected_sz
+                            or pixel_values.shape[-1] != expected_sz
+                        )
+                        img_out = (
+                            self._model.image_embedder(
+                                pixel_values=pixel_values,
+                                interpolate_pos_encoding=interp_pos,
+                            )
+                            if self._image_embedder_has_interp
+                            else self._model.image_embedder(pixel_values=pixel_values)
+                        )
                         feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
                         batch_size, nh, nw, hidden_dim = feature_map.shape
                         image_feats = torch.reshape(feature_map, (batch_size, nh * nw, hidden_dim))
-                        pred_boxes = self._model.box_predictor(image_feats, feature_map, False)
+                        pred_boxes = self._model.box_predictor(image_feats, feature_map, interp_pos)
                     else:
                         image_feats = None
                         pred_boxes = None
@@ -593,7 +625,7 @@ class Owlv2Adapter:
                             and image_feats is not None
                             and pred_boxes is not None
                         ):
-                            query_embeds, query_mask = self._get_cached_text_features(chunk, torch)
+                            query_embeds, query_mask = self._get_cached_text_features(chunk)
                             pred_logits, _ = self._model.class_predictor(
                                 image_feats, query_embeds, query_mask
                             )
@@ -607,7 +639,14 @@ class Owlv2Adapter:
                                 images=pil_img,
                                 return_tensors="pt",
                             )
-                            moved = {k: v.to(self.device) for k, v in inputs.items()}
+                            moved = {
+                                k: (
+                                    v.to(self.device, dtype=self._model_dtype)
+                                    if self._model_dtype is not None and v.is_floating_point()
+                                    else v.to(self.device)
+                                )
+                                for k, v in inputs.items()
+                            }
                             outputs = self._model(**moved)
 
                         post_kwargs: dict[str, Any] = {
