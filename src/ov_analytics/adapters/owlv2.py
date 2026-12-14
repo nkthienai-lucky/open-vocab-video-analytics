@@ -9,17 +9,27 @@ import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+from cv_edge_sdk.inference.runner import build_sidecar_meta, sha256_file, write_sidecar_meta
 from cv_edge_sdk.observability.errors import AppError
 
 from ov_analytics.errors import ov_error
+from ov_analytics.runtime.multi_tensor_runner import BaseMultiTensorRunner
 from ov_analytics.runtime.vram_governor import VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection
 
 DEFAULT_OWLV2_MODEL = "google/owlv2-base-patch16-ensemble"
+
+
+@dataclass(slots=True)
+class _Owlv2DetectionOutputsFallback:
+    pred_boxes: Any
+    logits: Any
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -326,6 +336,7 @@ class Owlv2Adapter:
         same_class_nested_iomin: float = 0.85,
         same_class_nested_area_ratio: float = 0.65,
         cross_class_area_ratio_max: float = 1.8,
+        vision_runner: BaseMultiTensorRunner | None = None,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -358,6 +369,7 @@ class Owlv2Adapter:
         self.same_class_nested_area_ratio = same_class_nested_area_ratio
         self.cross_class_area_ratio_max = cross_class_area_ratio_max
         self._governor = governor
+        self._vision_runner = vision_runner
         self._lock = threading.RLock()
         self._processor: Any = None
         self._model: Any = None
@@ -571,52 +583,92 @@ class Owlv2Adapter:
                     self._post_fn = post_fn
                     self._post_has_text_labels = has_text_labels
 
-                supports_decoupled = (
-                    hasattr(self._model, "image_embedder")
-                    and hasattr(self._model, "owlv2")
+                has_class_head = (
+                    hasattr(self._model, "owlv2")
                     and hasattr(self._model.owlv2, "get_text_features")
                     and hasattr(self._model, "class_predictor")
-                    and hasattr(self._model, "box_predictor")
+                )
+                supports_decoupled = has_class_head and (
+                    self._vision_runner is not None
+                    or (
+                        hasattr(self._model, "image_embedder")
+                        and hasattr(self._model, "box_predictor")
+                    )
                 )
 
                 with torch.inference_mode():
                     target_sizes = torch.tensor([[h, w]], device=self.device)
                     if supports_decoupled:
-                        from transformers.models.owlv2.modeling_owlv2 import (
-                            Owlv2ObjectDetectionOutput,
-                        )
+                        try:
+                            from transformers.models.owlv2.modeling_owlv2 import (
+                                Owlv2ObjectDetectionOutput,
+                            )
+
+                            output_cls: Any = Owlv2ObjectDetectionOutput
+                        except ImportError:
+                            output_cls = _Owlv2DetectionOutputsFallback
 
                         img_inputs = self._processor(images=pil_img, return_tensors="pt")
-                        pixel_values = img_inputs["pixel_values"].to(
-                            self.device,
-                            dtype=self._model_dtype
-                            if self._model_dtype is not None
-                            else img_inputs["pixel_values"].dtype,
-                        )
-                        expected_sz = getattr(
-                            getattr(getattr(self._model, "config", None), "vision_config", None),
-                            "image_size",
-                            None,
-                        )
-                        interp_pos = isinstance(expected_sz, int) and (
-                            pixel_values.shape[-2] != expected_sz
-                            or pixel_values.shape[-1] != expected_sz
-                        )
-                        img_out = (
-                            self._model.image_embedder(
-                                pixel_values=pixel_values,
-                                interpolate_pos_encoding=interp_pos,
+                        if self._vision_runner is not None:
+                            pv_np = np.ascontiguousarray(
+                                img_inputs["pixel_values"].detach().float().cpu().numpy(),
+                                dtype=np.float32,
                             )
-                            if self._image_embedder_has_interp
-                            else self._model.image_embedder(pixel_values=pixel_values)
-                        )
-                        feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
-                        batch_size, nh, nw, hidden_dim = feature_map.shape
-                        image_feats = torch.reshape(feature_map, (batch_size, nh * nw, hidden_dim))
-                        pred_boxes = self._model.box_predictor(image_feats, feature_map, interp_pos)
+                            runner_out = self._vision_runner.infer_multi({"pixel_values": pv_np})
+                            if "image_feats" not in runner_out or "pred_boxes" not in runner_out:
+                                raise ov_error(
+                                    "CV_MODEL_002",
+                                    "OWLv2 vision_runner missing 'image_feats' or 'pred_boxes'",
+                                )
+                            out_dtype = (
+                                self._model_dtype
+                                if self._model_dtype is not None
+                                else torch.float32
+                            )
+                            image_feats = torch.from_numpy(
+                                np.ascontiguousarray(runner_out["image_feats"])
+                            ).to(device=self.device, dtype=out_dtype)
+                            pred_boxes = torch.from_numpy(
+                                np.ascontiguousarray(runner_out["pred_boxes"])
+                            ).to(device=self.device, dtype=out_dtype)
+                        else:
+                            pixel_values = img_inputs["pixel_values"].to(
+                                self.device,
+                                dtype=self._model_dtype
+                                if self._model_dtype is not None
+                                else img_inputs["pixel_values"].dtype,
+                            )
+                            expected_sz = getattr(
+                                getattr(
+                                    getattr(self._model, "config", None), "vision_config", None
+                                ),
+                                "image_size",
+                                None,
+                            )
+                            interp_pos = isinstance(expected_sz, int) and (
+                                pixel_values.shape[-2] != expected_sz
+                                or pixel_values.shape[-1] != expected_sz
+                            )
+                            img_out = (
+                                self._model.image_embedder(
+                                    pixel_values=pixel_values,
+                                    interpolate_pos_encoding=interp_pos,
+                                )
+                                if self._image_embedder_has_interp
+                                else self._model.image_embedder(pixel_values=pixel_values)
+                            )
+                            feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
+                            batch_size, nh, nw, hidden_dim = feature_map.shape
+                            image_feats = torch.reshape(
+                                feature_map, (batch_size, nh * nw, hidden_dim)
+                            )
+                            pred_boxes = self._model.box_predictor(
+                                image_feats, feature_map, interp_pos
+                            )
                     else:
                         image_feats = None
                         pred_boxes = None
+                        output_cls = None
 
                     for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
                         chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
@@ -629,7 +681,7 @@ class Owlv2Adapter:
                             pred_logits, _ = self._model.class_predictor(
                                 image_feats, query_embeds, query_mask
                             )
-                            outputs: Any = Owlv2ObjectDetectionOutput(
+                            outputs: Any = output_cls(
                                 pred_boxes=pred_boxes,
                                 logits=pred_logits,
                             )
@@ -722,3 +774,110 @@ class Owlv2Adapter:
             same_class_nested_area_ratio=self.same_class_nested_area_ratio,
             cross_class_area_ratio_max=self.cross_class_area_ratio_max,
         )
+
+
+def export_owlv2_vision_onnx(
+    onnx_path: Path | str,
+    *,
+    model_id: str = DEFAULT_OWLV2_MODEL,
+    opset: int = 17,
+    device: str = "cpu",
+    imgsz_hw: tuple[int, int] = (960, 960),
+) -> Path:
+    """Export OWLv2 image_embedder + box_predictor to single-file ONNX with sidecar metadata."""
+    if len(imgsz_hw) != 2 or imgsz_hw[0] <= 0 or imgsz_hw[1] <= 0:
+        raise ValueError(f"imgsz_hw must be positive (H, W), got {imgsz_hw!r}")
+    if isinstance(opset, bool) or not isinstance(opset, int) or opset < 11:
+        raise ValueError(f"opset must be integer >= 11, got {opset!r}")
+
+    import onnx
+    import torch
+    import torch.nn as nn
+    from transformers import AutoModelForZeroShotObjectDetection
+
+    out_path = Path(onnx_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    target_device = device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu"
+
+    try:
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id, local_files_only=True)
+    except OSError:
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id)
+    model = model.to(target_device).float().eval()
+
+    has_interp = (
+        hasattr(model, "image_embedder")
+        and "interpolate_pos_encoding" in inspect.signature(model.image_embedder).parameters
+    )
+    expected_sz = getattr(
+        getattr(getattr(model, "config", None), "vision_config", None),
+        "image_size",
+        None,
+    )
+    use_interp = isinstance(expected_sz, int) and (
+        imgsz_hw[0] != expected_sz or imgsz_hw[1] != expected_sz
+    )
+
+    class _Owlv2VisionBoxWrapper(nn.Module):  # type: ignore[misc]
+        def __init__(self, inner: Any) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, pixel_values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            img_out = (
+                self.inner.image_embedder(
+                    pixel_values=pixel_values,
+                    interpolate_pos_encoding=use_interp,
+                )
+                if has_interp
+                else self.inner.image_embedder(pixel_values=pixel_values)
+            )
+            feature_map = img_out[0] if isinstance(img_out, tuple) else img_out
+            batch_size, nh, nw, hidden_dim = feature_map.shape
+            image_feats = torch.reshape(feature_map, (batch_size, nh * nw, hidden_dim))
+            pred_boxes = self.inner.box_predictor(image_feats, feature_map, use_interp)
+            return image_feats, pred_boxes
+
+    wrapper = _Owlv2VisionBoxWrapper(model).eval()
+    dummy = torch.randn(1, 3, imgsz_hw[0], imgsz_hw[1], device=target_device, dtype=torch.float32)
+
+    with torch.inference_mode():
+        torch.onnx.export(
+            wrapper,
+            (dummy,),
+            str(out_path),
+            input_names=["pixel_values"],
+            output_names=["image_feats", "pred_boxes"],
+            opset_version=int(opset),
+            do_constant_folding=True,
+            dynamo=False,
+        )
+
+    loaded_model = onnx.load_model(str(out_path), load_external_data=True)
+    onnx.save_model(loaded_model, str(out_path), save_as_external_data=False)
+    for ext_file in out_path.parent.glob(f"{out_path.name}.data*"):
+        ext_file.unlink(missing_ok=True)
+    extra_data = out_path.with_suffix(out_path.suffix + ".data")
+    if extra_data.is_file():
+        extra_data.unlink()
+
+    vision_params = (
+        sum(p.numel() for p in model.owlv2.vision_model.parameters())
+        if hasattr(model, "owlv2") and hasattr(model.owlv2, "vision_model")
+        else sum(p.numel() for p in model.parameters())
+    )
+    meta = build_sidecar_meta(
+        precision="fp32",
+        onnx_sha256=sha256_file(out_path),
+        param_count=int(vision_params),
+        imgsz_hw=imgsz_hw,
+        input_name="pixel_values",
+        output_names=("image_feats", "pred_boxes"),
+        input_shapes={
+            "min": (1, 3, imgsz_hw[0], imgsz_hw[1]),
+            "opt": (1, 3, imgsz_hw[0], imgsz_hw[1]),
+            "max": (1, 3, imgsz_hw[0], imgsz_hw[1]),
+        },
+    )
+    write_sidecar_meta(out_path, meta)
+    return out_path

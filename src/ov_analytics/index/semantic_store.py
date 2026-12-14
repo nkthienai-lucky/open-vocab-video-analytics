@@ -108,6 +108,7 @@ class SemanticVideoIndex:
         siglip_logit_scale: float = 10.0,
         siglip_logit_bias: float = -2.0,
         gallery_backend: Literal["auto", "rust", "python"] = "auto",
+        retention_max_observations: int | None = None,
     ) -> None:
         if isinstance(embedding_dim, bool) or embedding_dim <= 0:
             raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
@@ -119,10 +120,20 @@ class SemanticVideoIndex:
             raise ValueError(f"siglip_logit_scale must be finite > 0, got {siglip_logit_scale!r}")
         if isinstance(siglip_logit_bias, bool) or not math.isfinite(siglip_logit_bias):
             raise ValueError(f"siglip_logit_bias must be finite, got {siglip_logit_bias!r}")
+        if retention_max_observations is not None and (
+            isinstance(retention_max_observations, bool)
+            or not isinstance(retention_max_observations, int)
+            or retention_max_observations < 1
+        ):
+            raise ValueError(
+                "retention_max_observations must be strict int >= 1 when set, got "
+                f"{retention_max_observations!r}"
+            )
 
         self._dim = int(embedding_dim)
         self._logit_scale = float(siglip_logit_scale)
         self._logit_bias = float(siglip_logit_bias)
+        self._retention_max_observations = retention_max_observations
         self._lock = threading.RLock()
         self._gallery = VectorGallery(
             dim=self._dim,
@@ -353,7 +364,79 @@ class SemanticVideoIndex:
                     part_vis=(1.0, 1.0),
                 )
                 obs_uids.append(obs_uid)
+            self._enforce_observation_retention_locked()
         return obs_uids
+
+    def _enforce_observation_retention_locked(self) -> None:
+        if self._retention_max_observations is None:
+            return
+        total_obs = self.observation_count()
+        excess = total_obs - self._retention_max_observations
+        if excess <= 0:
+            return
+        rows = self._db.fetchall(
+            "SELECT uid FROM observations ORDER BY ts_ms ASC, rowid ASC LIMIT ?",
+            (excess,),
+        )
+        old_uids = [str(r[0]) for r in rows]
+        if not old_uids:
+            return
+        self._gallery.delete_by_uids(old_uids)
+        placeholders = ",".join("?" for _ in old_uids)
+        self._db.execute(
+            f"DELETE FROM observations WHERE uid IN ({placeholders})",
+            old_uids,
+        )
+        self._db.execute(
+            """
+            DELETE FROM tracks
+            WHERE track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
+            """
+        )
+
+    def prune_older_than(
+        self,
+        cutoff_ts_ms: int,
+        *,
+        checkpoint_wal: bool = False,
+    ) -> dict[str, int]:
+        """Evict gallery entries and purge SQLite records strictly older than cutoff_ts_ms."""
+        if isinstance(cutoff_ts_ms, bool) or not isinstance(cutoff_ts_ms, int) or cutoff_ts_ms < 0:
+            raise ValueError(f"cutoff_ts_ms must be non-negative int, got {cutoff_ts_ms!r}")
+        with self._lock:
+            gallery_evicted = int(self._gallery.evict_older_than(cutoff_ts_ms))
+            with self._db.transaction():
+                obs_cur = self._db.execute(
+                    "DELETE FROM observations WHERE ts_ms < ?", (cutoff_ts_ms,)
+                )
+                mask_cur = self._db.execute(
+                    "DELETE FROM mask_events WHERE ts_ms < ?", (cutoff_ts_ms,)
+                )
+                vlm_cur = self._db.execute(
+                    "DELETE FROM vlm_verifications WHERE created_ts_ms < ?",
+                    (cutoff_ts_ms,),
+                )
+                trk_cur = self._db.execute(
+                    """
+                    DELETE FROM tracks
+                    WHERE last_ts_ms < ?
+                      AND track_uid NOT IN (SELECT DISTINCT track_uid FROM observations)
+                    """,
+                    (cutoff_ts_ms,),
+                )
+                obs_del = max(0, int(obs_cur.rowcount or 0))
+                mask_del = max(0, int(mask_cur.rowcount or 0))
+                vlm_del = max(0, int(vlm_cur.rowcount or 0))
+                trk_del = max(0, int(trk_cur.rowcount or 0))
+            if checkpoint_wal:
+                self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return {
+                "gallery": gallery_evicted,
+                "observations": obs_del,
+                "tracks": trk_del,
+                "mask_events": mask_del,
+                "vlm_verifications": vlm_del,
+            }
 
     @staticmethod
     def _build_sorted_matches(
