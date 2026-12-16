@@ -1,0 +1,13 @@
+{
+  "description": "Frozen dev/test split of the 30 DAVIS-2017 val sequences for the retrieval and tracking quality benchmarks. Chosen by hand from sequence content before any model was run on it; sequences that share a category query (cars, dogs, bicycles, motorcycles) are kept in the same split.",
+  "dev": [
+    "bike-packing", "bmx-trees", "breakdance", "camel", "goat",
+    "gold-fish", "horsejump-high", "india", "judo", "kite-surf",
+    "lab-coat", "mbike-trick", "motocross-jump", "scooter-black", "shooting"
+  ],
+  "test": [
+    "blackswan", "car-roundabout", "car-shadow", "cows", "dance-twirl",
+    "dog", "dogs-jump", "drift-chicane", "drift-straight", "libby",
+    "loading", "paragliding-launch", "parkour", "pigs", "soapbox"
+  ]
+}
