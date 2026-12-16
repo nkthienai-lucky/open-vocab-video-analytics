@@ -553,7 +553,7 @@ def test_trt_bf16_output_and_edge_error_paths_with_stubs(tmp_path: Path) -> None
 
     fake_ctx.unresolved_out = True
     with pytest.raises(AppError) as e_unres:
-        runner.infer({"x": np.ones((2, 4), dtype=np.float32)})
+        runner.infer({"x": np.ones((3, 4), dtype=np.float32)})
     assert e_unres.value.code_str == "CV_MODEL_002"
     fake_ctx.unresolved_out = False
 
