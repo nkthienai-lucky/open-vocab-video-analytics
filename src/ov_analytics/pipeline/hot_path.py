@@ -31,6 +31,7 @@ from ov_analytics.index.semantic_store import (
 from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker, EmbedIndexJob
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
 from ov_analytics.pipeline.object_motion import compensate_object_motion
+from ov_analytics.pipeline.objectness_recovery import admit_detections
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
 from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
@@ -745,6 +746,9 @@ class HotPathPipeline:
                 self._cmc_warp_history.append((frame.frame_idx, affine_warp))
 
             ground_threshold = min(float(score_threshold), float(self.config.tracker.conf_low))
+            recovery = self.config.objectness_recovery
+            if recovery.enabled:
+                ground_threshold = min(ground_threshold, recovery.score_floor)
 
             if self.config.async_grounding and self._ground_step > 0:
                 if self._async_grounder is None:
@@ -781,6 +785,13 @@ class HotPathPipeline:
                         )
                         async_res = None
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
+                    if recovery.enabled:
+                        async_res = replace(
+                            async_res,
+                            detections=admit_detections(
+                                async_res.detections, recovery, self.config.tracker
+                            ),
+                        )
                     ran_grounder = True
                     keyframe_started.append(True)
                     self._ground_step += 1
@@ -869,6 +880,8 @@ class HotPathPipeline:
                     self._record_grounding_outcome(False)
                     raise
                 self._record_grounding_outcome(True)
+                if recovery.enabled:
+                    detections = admit_detections(detections, recovery, self.config.tracker)
                 raw_dets = [
                     RawDetection(
                         xyxy=det.xyxy,

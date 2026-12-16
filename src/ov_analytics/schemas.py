@@ -110,6 +110,8 @@ class OpenVocabDetection(_StrictModel):
     conf: float = Field(ge=0.0, le=1.0)
     label: str = Field(min_length=1)
     prompt_index: int = Field(ge=0)
+    # Class-agnostic probability that the box contains an object, if the detector predicts one.
+    objectness: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @field_validator("label")
     @classmethod
@@ -404,6 +406,20 @@ def open_vocab_tracker_preset(**overrides: Any) -> UnifiedTrackerConfig:
     return UnifiedTrackerConfig(**defaults)
 
 
+class ObjectnessRecoveryConfig(_StrictModel):
+    """Which low-score detections may reach the tracker, see `pipeline/objectness_recovery.py`."""
+
+    enabled: StrictBool = False
+    # Boxes under this class score are never used.
+    score_floor: float = Field(default=0.10, ge=0.0, le=1.0)
+    # Objectness a box under `tracker.conf_low` needs to extend an existing track.
+    sustain_objectness: float = Field(default=0.20, ge=0.0, le=1.0)
+    # Objectness a box needs to start a tentative track, absolute and as a fraction of the highest
+    # objectness among the frame's admissible boxes.
+    spawn_objectness: float = Field(default=0.20, ge=0.0, le=1.0)
+    spawn_relative_objectness: float = Field(default=0.95, ge=0.0, le=1.0)
+
+
 class PipelineConfig(_StrictModel):
     """Top-level configuration for HotPathPipeline and cascade policies."""
 
@@ -436,6 +452,8 @@ class PipelineConfig(_StrictModel):
     class_aware_tracks: StrictBool = False
     # Move late async detections by the optical flow inside each box, not only by camera motion.
     async_object_motion: StrictBool = False
+    # Let low-score detections with high detector objectness start and extend tracks.
+    objectness_recovery: ObjectnessRecoveryConfig = Field(default_factory=ObjectnessRecoveryConfig)
     # Persist a small JPEG of every embedded crop with its observation, for result thumbnails.
     # Off by default: it puts pixels from the video into the index database.
     store_thumbnails: StrictBool = False
