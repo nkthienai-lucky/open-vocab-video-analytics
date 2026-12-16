@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import numpy as np
 import pytest
@@ -911,3 +911,133 @@ def test_server_exits_on_sigterm_while_mjpeg_client_has_stopped_reading(tmp_path
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10.0)
+
+
+# --- A stage behind the grounder that keeps failing must stay visible ---
+
+
+class _OneBoxGrounder:
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        return [
+            OpenVocabDetection(xyxy=(10.0, 10.0, 54.0, 54.0), conf=0.9, label="box", prompt_index=0)
+        ]
+
+
+class _SwitchableEncoder(SyntheticEmbeddingEncoder):
+    def __init__(self) -> None:
+        super().__init__(dim=768)
+        self.failing = True
+        self.crop_calls = 0
+
+    def encode_crops(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
+        self.crop_calls += 1
+        if self.failing:
+            raise ov_error("CV_REID_001", "crop encoder is dead")
+        return super().encode_crops(crops_bgr)
+
+
+def _detecting_pipeline(
+    index: SemanticVideoIndex,
+    encoder: _SwitchableEncoder,
+    *,
+    async_embedding: bool,
+    hub: LiveFrameHub | None = None,
+) -> HotPathPipeline:
+    cfg = PipelineConfig(
+        cam_id="cam-rob",
+        keyframe_interval=2,
+        async_embedding=async_embedding,
+        enable_cmc=False,
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    return HotPathPipeline(
+        cfg,
+        grounder=_OneBoxGrounder(),
+        encoder=encoder,
+        index=index,
+        live_hub=hub,
+        tracker_backend="python",
+        publish_jpeg=False,
+    )
+
+
+class _EndlessSource(_ParkedSource):
+    def __init__(self) -> None:
+        super().__init__(num_frames=0)
+
+    def read(self) -> VideoFrame | None:
+        time.sleep(0.01)
+        self.reads += 1
+        return _frame(self.reads - 1)
+
+
+def test_readyz_stays_unready_while_async_indexing_keeps_failing(tmp_path: Path) -> None:
+    encoder = _SwitchableEncoder()
+    source = _EndlessSource()
+    with _index(tmp_path) as index:
+        hub = LiveFrameHub()
+        pipe = _detecting_pipeline(index, encoder, async_embedding=True, hub=hub)
+        manager = RtspStreamManager(source, pipe, retry_backoff_sec=0.01)
+        state = ServiceState(
+            cam_id="cam-rob",
+            index=index,
+            text_encoder=encoder,
+            live_hub=hub,
+            stream_manager=manager,
+            manage_lifecycle=False,
+        )
+        with _running(source, manager), TestClient(create_app(state)) as client:
+            _wait_until(lambda: encoder.crop_calls >= 6)
+            assert index.observation_count() == 0
+            samples = []
+            for _ in range(40):
+                samples.append(client.get("/readyz").json()["reasons"])
+                time.sleep(0.02)
+            assert manager.status()["running"] is True
+            missed = [s for s in samples if "indexing_failing" not in s]
+            assert not missed, f"{len(missed)}/40 samples did not report it, e.g. {missed[0]}"
+
+            encoder.failing = False
+            _wait_until(lambda: client.get("/readyz").status_code == 200)
+            assert index.observation_count() > 0
+
+
+def test_indexing_failures_are_not_cleared_by_a_job_that_encoded_nothing(tmp_path: Path) -> None:
+    from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker
+
+    encoder = _SwitchableEncoder()
+    outcomes: list[bool] = []
+    worker = AsyncEmbedIndexWorker(
+        encoder, lambda _job, embeddings: len(embeddings), on_outcome=outcomes.append
+    )
+    crop = np.full((16, 16, 3), 90, dtype=np.uint8)
+
+    def _run(crops: list[np.ndarray]) -> None:
+        worker.submit(
+            frame_idx=0,
+            ts_ms=0,
+            frame_wh=(64, 64),
+            selected_tracks=[cast(Any, object()) for _ in crops],
+            selected_crops=crops,
+            unencoded_active=[],
+            live_offset_ids=[],
+        )
+        assert worker.drain(timeout_sec=5.0)
+
+    worker.start()
+    try:
+        _run([crop])
+        assert outcomes == [False]
+        _run([])
+        assert outcomes == [False]
+        encoder.failing = False
+        _run([crop])
+        assert outcomes == [False, True]
+    finally:
+        worker.stop()

@@ -99,6 +99,7 @@ class StreamStatusResponse(_StrictApiModel):
     consecutive_errors: int = 0
     grounder_consecutive_failures: int = 0
     failures_since_keyframe: int = 0
+    indexing_consecutive_failures: int = 0
     reconnect_count: int = 0
     reconnecting: bool = False
     error_counts: dict[str, int] = Field(default_factory=dict)
@@ -182,7 +183,8 @@ class ServiceState:
     probe: GpuMemoryProbe | None = None
     manage_lifecycle: bool = True
     # /readyz reports `grounder_failing` once this many grounding attempts in a row have failed,
-    # and `stream_frames_failing` once this many frames were dropped with no keyframe completing.
+    # `stream_frames_failing` once this many frames were dropped with no keyframe completing, and
+    # `indexing_failing` once this many async embed/index jobs in a row have failed.
     grounder_failure_threshold: int = 3
     # /readyz reports `stream_stalled:<cam>` when a running stream has not completed a frame for
     # `stream_stall_after_sec`, or has no first frame `stream_startup_grace_sec` after start.
@@ -431,6 +433,8 @@ def create_app(state: ServiceState) -> FastAPI:
                 reasons.append("grounder_failing")
             elif int(st.get("failures_since_keyframe", 0)) >= state.grounder_failure_threshold:
                 reasons.append("stream_frames_failing")
+            if int(st.get("indexing_consecutive_failures", 0)) >= state.grounder_failure_threshold:
+                reasons.append("indexing_failing")
             if _is_stalled(state, st):
                 reasons.append(f"stream_stalled:{state.stream_manager.pipeline.config.cam_id}")
 
@@ -457,6 +461,9 @@ def create_app(state: ServiceState) -> FastAPI:
                     state.grounder_failure_threshold
                 ):
                     reasons.append(f"stream_frames_failing:{cid}")
+                indexing_failures = int(sub_st.get("indexing_consecutive_failures", 0))
+                if indexing_failures >= state.grounder_failure_threshold:
+                    reasons.append(f"indexing_failing:{cid}")
                 if _is_stalled(state, sub_st):
                     reasons.append(f"stream_stalled:{cid}")
 

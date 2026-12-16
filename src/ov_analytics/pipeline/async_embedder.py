@@ -51,6 +51,7 @@ class AsyncEmbedIndexWorker:
         max_queue: int = 2,
         governor: VramBudgetGovernor | None = None,
         tier_name: TierName = "hot",
+        on_outcome: Callable[[bool], None] | None = None,
     ) -> None:
         if isinstance(max_queue, bool) or not isinstance(max_queue, int) or max_queue < 1:
             raise ValueError(f"max_queue must be strict int >= 1, got {max_queue!r}")
@@ -59,6 +60,9 @@ class AsyncEmbedIndexWorker:
 
         self._encoder = encoder
         self._on_complete = on_complete
+        # Called with False for a job that raised and True for one that encoded and indexed
+        # crops. A job without crops never touches the encoder, so it reports nothing.
+        self._on_outcome = on_outcome
         self._max_queue = int(max_queue)
         self._governor = governor
         self._tier_name: TierName = tier_name
@@ -173,6 +177,8 @@ class AsyncEmbedIndexWorker:
                     if not stale:
                         indexed_n = int(self._on_complete(job, embeddings))
                         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                        if self._on_outcome is not None and job.selected_crops:
+                            self._on_outcome(True)
                         with self._cond:
                             self._completed += 1
                             self._indexed_total += max(0, indexed_n)
@@ -184,6 +190,8 @@ class AsyncEmbedIndexWorker:
                             self._busy = False
                             self._cond.notify_all()
                 except Exception as exc:
+                    if self._on_outcome is not None:
+                        self._on_outcome(False)
                     with self._cond:
                         self._failed += 1
                         if (

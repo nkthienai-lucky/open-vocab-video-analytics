@@ -240,6 +240,7 @@ class HotPathPipeline:
         # Own lock: health is read by /readyz while `_lock` is held for a whole grounding call.
         self._grounder_health_lock = threading.Lock()
         self._grounder_consecutive_failures = 0
+        self._indexing_consecutive_failures = 0
         self._tracker = UnifiedTracker(
             config.tracker,
             backend=self._tracker_backend,
@@ -257,6 +258,18 @@ class HotPathPipeline:
         with self._grounder_health_lock:
             self._grounder_consecutive_failures = (
                 0 if succeeded else self._grounder_consecutive_failures + 1
+            )
+
+    @property
+    def indexing_consecutive_failures(self) -> int:
+        """Async embed/index jobs that failed since the last one that indexed crops."""
+        with self._grounder_health_lock:
+            return self._indexing_consecutive_failures
+
+    def _record_indexing_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._indexing_consecutive_failures = (
+                0 if succeeded else self._indexing_consecutive_failures + 1
             )
 
     def close(self) -> None:
@@ -867,6 +880,7 @@ class HotPathPipeline:
                             self._encoder,
                             self._on_async_embed_complete,
                             governor=self._governor,
+                            on_outcome=self._record_indexing_outcome,
                         )
                         self._async_embedder.start()
                     class_labels = tuple(

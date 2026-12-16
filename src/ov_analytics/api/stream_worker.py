@@ -476,6 +476,9 @@ class RtspStreamManager:
                 "grounder_consecutive_failures": int(
                     getattr(self._pipeline, "grounder_consecutive_failures", 0)
                 ),
+                "indexing_consecutive_failures": int(
+                    getattr(self._pipeline, "indexing_consecutive_failures", 0)
+                ),
                 "reconnect_count": self._reconnect_count,
                 "reconnecting": self._reconnecting,
                 "error_counts": dict(self._error_counts),
