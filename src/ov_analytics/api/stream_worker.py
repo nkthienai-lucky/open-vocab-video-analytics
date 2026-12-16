@@ -442,6 +442,9 @@ class RtspStreamManager:
                 "last_ts_ms": self._last_ts_ms,
                 "buffered_frames": len(self._buffer),
                 "consecutive_errors": self._consecutive_errors,
+                "grounder_consecutive_failures": int(
+                    getattr(self._pipeline, "grounder_consecutive_failures", 0)
+                ),
                 "reconnect_count": self._reconnect_count,
                 "reconnecting": self._reconnecting,
                 "error_counts": dict(self._error_counts),

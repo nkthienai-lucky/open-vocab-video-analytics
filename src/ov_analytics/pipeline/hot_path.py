@@ -237,12 +237,27 @@ class HotPathPipeline:
         self._last_async_embed_stats: dict[str, Any] | None = None
         self._embed_epoch = 0
         self._closed = False
+        # Own lock: health is read by /readyz while `_lock` is held for a whole grounding call.
+        self._grounder_health_lock = threading.Lock()
+        self._grounder_consecutive_failures = 0
         self._tracker = UnifiedTracker(
             config.tracker,
             backend=self._tracker_backend,
             registry=OV_ERROR_REGISTRY,
         )
         self._labels = DynamicLabelRegistry()
+
+    @property
+    def grounder_consecutive_failures(self) -> int:
+        """Grounding attempts (sync or async) that failed since the last one that succeeded."""
+        with self._grounder_health_lock:
+            return self._grounder_consecutive_failures
+
+    def _record_grounding_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._grounder_consecutive_failures = (
+                0 if succeeded else self._grounder_consecutive_failures + 1
+            )
 
     def close(self) -> None:
         """Stop background async grounder & embed workers (if enabled) idempotently."""
@@ -664,7 +679,9 @@ class HotPathPipeline:
             if self.config.async_grounding and self._ground_step > 0:
                 if self._async_grounder is None:
                     self._async_grounder = AsyncKeyframeGrounder(
-                        self._grounder, governor=self._governor
+                        self._grounder,
+                        governor=self._governor,
+                        on_outcome=self._record_grounding_outcome,
                     )
                     self._async_grounder.start()
                 prompts_tuple = tuple(valid_prompts)
@@ -761,12 +778,17 @@ class HotPathPipeline:
                 self._frames_since_ground = 0
                 self._ground_step += 1
                 self._last_async_prompts = tuple(valid_prompts)
-                with self._tier_ctx(self._grounder):
-                    detections = self._grounder.ground(
-                        frame.frame_bgr,
-                        valid_prompts,
-                        score_threshold=ground_threshold,
-                    )
+                try:
+                    with self._tier_ctx(self._grounder):
+                        detections = self._grounder.ground(
+                            frame.frame_bgr,
+                            valid_prompts,
+                            score_threshold=ground_threshold,
+                        )
+                except Exception:
+                    self._record_grounding_outcome(False)
+                    raise
+                self._record_grounding_outcome(True)
                 raw_dets = [
                     RawDetection(
                         xyxy=det.xyxy,

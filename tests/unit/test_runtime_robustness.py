@@ -1,0 +1,268 @@
+"""Regression tests for failure modes of the long-running stream service."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from typing import Any, Self
+
+import numpy as np
+import pytest
+from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
+from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.runtime.live_hub import LiveFrameHub
+from fastapi.testclient import TestClient
+
+from ov_analytics.adapters import SyntheticEmbeddingEncoder
+from ov_analytics.api import RtspStreamManager, ServiceState, create_app
+from ov_analytics.errors import ov_error
+from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.pipeline import HotPathPipeline
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
+
+
+def _frame(idx: int, cam_id: str = "cam-rob") -> VideoFrame:
+    return VideoFrame(
+        frame_idx=idx,
+        ts_ms=idx * 40,
+        frame_bgr=np.full((64, 64, 3), 90, dtype=np.uint8),
+        cam_id=cam_id,
+    )
+
+
+def _wait_until(pred: Callable[[], bool], *, timeout_sec: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_sec
+    while not pred():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Condition did not become true within timeout")
+        time.sleep(0.01)
+
+
+class _ParkedSource:
+    """Yields `num_frames` frames, then blocks in read() so the worker stays running."""
+
+    cam_id = "cam-rob"
+    width = 64
+    height = 64
+    fps = 25.0
+    active_kind = "synthetic"
+
+    def __init__(self, num_frames: int) -> None:
+        self._num_frames = num_frames
+        self.reads = 0
+        self.open_calls = 0
+        self.parked = threading.Event()
+        self.release = threading.Event()
+
+    def open(self) -> None:
+        self.open_calls += 1
+
+    def read(self) -> VideoFrame | None:
+        if self.reads < self._num_frames:
+            self.reads += 1
+            return _frame(self.reads - 1)
+        self.parked.set()
+        self.release.wait()
+        return None
+
+    def __iter__(self) -> Iterator[VideoFrame]:
+        return iter(())
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
+class _SwitchableGrounder:
+    def __init__(self, error: Callable[[], Exception] | None) -> None:
+        self.error = error
+        self.calls = 0
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        self.calls += 1
+        error = self.error
+        if error is not None:
+            raise error()
+        return []
+
+
+def _pipeline(
+    index: SemanticVideoIndex,
+    grounder: Any,
+    *,
+    keyframe_interval: int = 2,
+    async_grounding: bool = False,
+    hub: LiveFrameHub | None = None,
+) -> HotPathPipeline:
+    cfg = PipelineConfig(
+        cam_id="cam-rob",
+        keyframe_interval=keyframe_interval,
+        async_grounding=async_grounding,
+        enable_cmc=False,
+        motion_gate=MotionGateConfig(enabled=False),
+    )
+    return HotPathPipeline(
+        cfg,
+        grounder=grounder,
+        encoder=SyntheticEmbeddingEncoder(dim=768),
+        index=index,
+        live_hub=hub,
+        tracker_backend="python",
+        publish_jpeg=False,
+    )
+
+
+@contextmanager
+def _index(tmp_path: Path) -> Iterator[SemanticVideoIndex]:
+    index = SemanticVideoIndex(tmp_path / "rob.sqlite3", gallery_backend="python")
+    try:
+        yield index
+    finally:
+        index.close()
+
+
+@contextmanager
+def _running(source: _ParkedSource, manager: RtspStreamManager) -> Iterator[None]:
+    manager.start()
+    try:
+        yield
+    finally:
+        source.release.set()
+        manager.stop()
+
+
+# --- A detector that fails on every keyframe must not look healthy ---
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["single", "pool"])
+def test_readyz_reports_grounder_that_fails_on_every_keyframe(tmp_path: Path, pooled: bool) -> None:
+    from ov_analytics.pipeline.multi_stream import MultiStreamEdgePool
+
+    grounder = _SwitchableGrounder(lambda: ov_error("CV_GROUND_002", "detector is dead"))
+    source = _ParkedSource(num_frames=60)
+    with _index(tmp_path) as index:
+        hub = LiveFrameHub()
+        manager = RtspStreamManager(
+            source, _pipeline(index, grounder, hub=hub), retry_backoff_sec=0.01
+        )
+        pool = None
+        if pooled:
+            pool = MultiStreamEdgePool(index=index)
+            pool.add_stream("cam-rob", manager)
+        state = ServiceState(
+            cam_id="cam-rob",
+            index=index,
+            text_encoder=SyntheticEmbeddingEncoder(dim=768),
+            live_hub=hub,
+            stream_manager=None if pooled else manager,
+            stream_pool=pool,
+            manage_lifecycle=False,
+        )
+        with _running(source, manager), TestClient(create_app(state)) as client:
+            assert source.parked.wait(timeout=20.0)
+            st = manager.status()
+            # Non-keyframes succeed in between, which is what used to hide the failure.
+            assert st["running"] is True
+            assert grounder.calls >= 25
+            assert st["frames_processed"] >= 25
+            assert st["consecutive_errors"] == 0
+
+            resp = client.get("/readyz")
+            assert resp.status_code == 503, resp.json()
+            suffix = ":cam-rob" if pooled else ""
+            assert f"grounder_failing{suffix}" in resp.json()["reasons"]
+            assert st["grounder_consecutive_failures"] == grounder.calls
+
+
+def test_sync_grounder_failures_reset_only_on_successful_grounding(tmp_path: Path) -> None:
+    grounder = _SwitchableGrounder(lambda: RuntimeError("cuda launch failure"))
+    with _index(tmp_path) as index:
+        pipe = _pipeline(index, grounder, keyframe_interval=3)
+        assert pipe.grounder_consecutive_failures == 0
+        with pytest.raises(RuntimeError):
+            pipe.process_frame(_frame(0), ["box"])
+        assert pipe.grounder_consecutive_failures == 1
+        for idx in (1, 2):
+            assert not pipe.process_frame(_frame(idx), ["box"]).ran_grounder
+        assert pipe.grounder_consecutive_failures == 1
+        with pytest.raises(RuntimeError):
+            pipe.process_frame(_frame(3), ["box"])
+        assert pipe.grounder_consecutive_failures == 2
+        pipe.reset_tracking()
+        assert pipe.grounder_consecutive_failures == 2
+
+        grounder.error = None
+        assert pipe.process_frame(_frame(4), ["box"]).ran_grounder
+        assert pipe.grounder_consecutive_failures == 0
+
+
+def test_async_grounder_failures_reset_only_on_successful_grounding(tmp_path: Path) -> None:
+    grounder = _SwitchableGrounder(lambda: RuntimeError("worker detector failure"))
+    with _index(tmp_path) as index:
+        pipe = _pipeline(index, grounder, keyframe_interval=1, async_grounding=True)
+        idx = 0
+
+        def _step() -> None:
+            nonlocal idx
+            with suppress(RuntimeError):
+                pipe.process_frame(_frame(idx), ["box"])
+            idx += 1
+
+        def _failed_in_worker() -> bool:
+            _step()
+            return pipe.grounder_consecutive_failures >= 4
+
+        def _recovered() -> bool:
+            _step()
+            return pipe.grounder_consecutive_failures == 0
+
+        try:
+            _step()  # the first grounding is synchronous
+            assert pipe.grounder_consecutive_failures == 1
+            _wait_until(_failed_in_worker)
+            grounder.error = None
+            _wait_until(_recovered)
+        finally:
+            pipe.close()
+
+
+def test_readyz_tolerates_grounder_failures_below_threshold(tmp_path: Path) -> None:
+    grounder = _SwitchableGrounder(None)
+    source = _ParkedSource(num_frames=1)
+    with _index(tmp_path) as index:
+        hub = LiveFrameHub()
+        pipe = _pipeline(index, grounder, hub=hub)
+        manager = RtspStreamManager(source, pipe)
+        state = ServiceState(
+            cam_id="cam-rob",
+            index=index,
+            text_encoder=SyntheticEmbeddingEncoder(dim=768),
+            live_hub=hub,
+            stream_manager=manager,
+            manage_lifecycle=False,
+            grounder_failure_threshold=2,
+        )
+        with _running(source, manager), TestClient(create_app(state)) as client:
+            assert source.parked.wait(timeout=10.0)
+            pipe._record_grounding_outcome(False)
+            assert client.get("/readyz").status_code == 200
+            pipe._record_grounding_outcome(False)
+            resp = client.get("/readyz")
+            assert resp.status_code == 503
+            assert resp.json()["reasons"] == ["grounder_failing"]
+            pipe._record_grounding_outcome(True)
+            assert client.get("/readyz").status_code == 200

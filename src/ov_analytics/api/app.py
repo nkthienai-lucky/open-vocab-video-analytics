@@ -92,6 +92,7 @@ class StreamStatusResponse(_StrictApiModel):
     last_ts_ms: int | None = None
     buffered_frames: int = 0
     consecutive_errors: int = 0
+    grounder_consecutive_failures: int = 0
     reconnect_count: int = 0
     reconnecting: bool = False
     error_counts: dict[str, int] = Field(default_factory=dict)
@@ -174,6 +175,8 @@ class ServiceState:
     governor: VramBudgetGovernor | None = None
     probe: GpuMemoryProbe | None = None
     manage_lifecycle: bool = True
+    # /readyz reports `grounder_failing` once this many grounding attempts in a row have failed.
+    grounder_failure_threshold: int = 3
     _event_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _event_futures: dict[str, Future[VlmVerificationOutput]] = field(
         default_factory=dict, init=False, repr=False
@@ -183,6 +186,15 @@ class ServiceState:
     )
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.grounder_failure_threshold, bool)
+            or not isinstance(self.grounder_failure_threshold, int)
+            or self.grounder_failure_threshold < 1
+        ):
+            raise ValueError(
+                "grounder_failure_threshold must be int >= 1, got "
+                f"{self.grounder_failure_threshold!r}"
+            )
         if self.text_encoder.dim != self.index.dim:
             raise ov_error(
                 "CV_QUERY_002",
@@ -352,6 +364,8 @@ def create_app(state: ServiceState) -> FastAPI:
                 reasons.append("stream_reconnecting")
             if int(st.get("consecutive_errors", 0)) > 0:
                 reasons.append("stream_consecutive_errors")
+            if int(st.get("grounder_consecutive_failures", 0)) >= state.grounder_failure_threshold:
+                reasons.append("grounder_failing")
 
         if state.stream_pool is not None:
             pst = state.stream_pool.status()
@@ -369,6 +383,9 @@ def create_app(state: ServiceState) -> FastAPI:
                     reasons.append(f"stream_reconnecting:{cid}")
                 if int(sub_st.get("consecutive_errors", 0)) > 0:
                     reasons.append(f"stream_consecutive_errors:{cid}")
+                grounder_failures = int(sub_st.get("grounder_consecutive_failures", 0))
+                if grounder_failures >= state.grounder_failure_threshold:
+                    reasons.append(f"grounder_failing:{cid}")
 
         vlm_running: bool | None = None
         vlm_queue_pending = 0
@@ -441,6 +458,11 @@ def create_app(state: ServiceState) -> FastAPI:
             )
             mb.add_gauge(
                 "ov_stream_consecutive_errors", int(st.get("consecutive_errors", 0)), labels=labels
+            )
+            mb.add_gauge(
+                "ov_stream_grounder_consecutive_failures",
+                int(st.get("grounder_consecutive_failures", 0)),
+                labels=labels,
             )
             mb.add_gauge(
                 "ov_stream_pipeline_compute_fps",
