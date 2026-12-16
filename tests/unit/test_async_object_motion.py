@@ -182,3 +182,8 @@ def test_hot_path_feeds_the_tracker_the_compensated_box(tmp_path: Path, enabled:
     assert positions[source] + (lag * step if enabled else 0) == pytest.approx(
         fed[delivered_at][0], abs=2.0
     )
+
+
+def test_open_vocab_preset_compensates_object_motion_by_default() -> None:
+    assert PipelineConfig.for_open_vocab(cam_id="cam").async_object_motion is True
+    assert PipelineConfig(cam_id="cam").async_object_motion is False

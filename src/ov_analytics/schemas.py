@@ -484,6 +484,9 @@ class PipelineConfig(_StrictModel):
             "min_crop_size_px": 20,
             "min_crop_blur_var": 15.0,
             "crop_context_margin": 0.12,
+            # Chosen on the DAVIS dev split (docs/benchmarks/quality_tracking_dev_*.json).
+            # Only has an effect together with async_grounding=True.
+            "async_object_motion": True,
             "tracker": open_vocab_tracker_preset(),
         }
         defaults.update(overrides)
