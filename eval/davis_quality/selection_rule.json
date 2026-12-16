@@ -1,0 +1,27 @@
+{
+  "description": "How dev results decide which options become defaults. Committed before the first run of either benchmark with real models. Comparisons are on dev point estimates; paired CIs are reported but not required to exclude zero. Items are decided in order, each on top of the previous decisions.",
+  "items": [
+    {
+      "option": "Owlv2Adapter.strip_leading_article",
+      "adopt_if": "mean dev tracking F1 over L=0/3/6 does not decrease, dev moment MRR does not decrease, and at least one of the two increases"
+    },
+    {
+      "option": "PipelineConfig.class_aware_tracks",
+      "adopt_if": "dev tracking F1 at L=0 increases, dev MOTA at L=0 does not decrease, and dev moment MRR does not decrease"
+    },
+    {
+      "option": "PipelineConfig.async_object_motion",
+      "adopt_if": "dev tracking F1 increases at both L=3 and L=6 and dev MOTA decreases at neither"
+    },
+    {
+      "option": "query scoring (text templates, track_aggregation, lexical boost)",
+      "candidates": ["default", "templates", "top3_mean", "templates_top3_mean", "lexical_prob_0.10", "lexical_logit_1", "lexical_logit_2", "lexical_logit_4"],
+      "adopt_if": "take the candidate with the highest dev moment MRR; replace the default only if it is at least 0.02 higher and dev video R@5 does not decrease"
+    },
+    {
+      "option": "no-confident-match threshold",
+      "choose": "lowest threshold on the top-1 calibrated score that accepts at most 10% of the dev absent queries, for the adopted scoring"
+    }
+  ],
+  "test": "The test split is evaluated once per configuration, for the 499cc44 behavior and for the final defaults, after all decisions above are made. Nothing is changed in response to test numbers."
+}

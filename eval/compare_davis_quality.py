@@ -83,13 +83,31 @@ def main() -> None:
     parser.add_argument("after", type=Path)
     parser.add_argument("--before-variant", default="default")
     parser.add_argument("--after-variant", default="default")
+    parser.add_argument("--out", type=Path, default=None, help="also write a new artifact")
     args = parser.parse_args()
+    before = json.loads(args.before.read_text(encoding="utf-8"))
+    after = json.loads(args.after.read_text(encoding="utf-8"))
     result = compare(
-        json.loads(args.before.read_text(encoding="utf-8")),
-        json.loads(args.after.read_text(encoding="utf-8")),
-        before_variant=args.before_variant,
-        after_variant=args.after_variant,
+        before, after, before_variant=args.before_variant, after_variant=args.after_variant
     )
+    if args.out is not None:
+        report = {
+            "split": before["split"],
+            "ci": "95% paired percentile bootstrap, 10000 resamples of video clusters, seed 0",
+            "before": {
+                "artifact": args.before.name,
+                "variant": args.before_variant,
+                "provenance": before["provenance"],
+            },
+            "after": {
+                "artifact": args.after.name,
+                "variant": args.after_variant,
+                "provenance": after["provenance"],
+            },
+            "deltas": result,
+        }
+        with args.out.open("x", encoding="utf-8") as fh:
+            fh.write(json.dumps(report, indent=2) + "\n")
     print(json.dumps(result, indent=2))
 
 
