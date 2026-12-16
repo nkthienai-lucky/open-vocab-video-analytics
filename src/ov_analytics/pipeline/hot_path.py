@@ -707,7 +707,11 @@ class HotPathPipeline:
                     )
                     if self.config.async_object_motion and async_res.frame_bgr is not None:
                         warped_dets = compensate_object_motion(
-                            async_res.frame_bgr, frame.frame_bgr, async_res.detections, warped_dets
+                            async_res.frame_bgr,
+                            frame.frame_bgr,
+                            async_res.detections,
+                            warped_dets,
+                            self._camera_affine_since(async_res.frame_idx),
                         )
                     raw_dets = [
                         RawDetection(
@@ -998,6 +1002,19 @@ class HotPathPipeline:
             )
         ]
 
+    def _camera_affine_since(self, source_frame_idx: int) -> np.ndarray:
+        """Accumulated 2x3 CMC warp from `source_frame_idx` to the newest frame in history."""
+        mat = np.eye(3, dtype=np.float64)
+        for fidx, warp in self._cmc_warp_history:
+            if fidx <= source_frame_idx or warp is None:
+                continue
+            w_arr = np.asarray(warp, dtype=np.float64)
+            if w_arr.shape != (2, 3) or not np.isfinite(w_arr).all():
+                continue
+            step = np.vstack([w_arr, np.array([[0.0, 0.0, 1.0]], dtype=np.float64)])
+            mat = step @ mat
+        return mat[:2, :]
+
     def _project_detections_since(
         self,
         detections: Sequence[Any],
@@ -1017,17 +1034,7 @@ class HotPathPipeline:
                 cam_id=self.config.cam_id,
                 frame_id=source_frame_idx,
             )
-        mat = np.eye(3, dtype=np.float64)
-        for fidx, warp in self._cmc_warp_history:
-            if fidx <= source_frame_idx or warp is None:
-                continue
-            w_arr = np.asarray(warp, dtype=np.float64)
-            if w_arr.shape != (2, 3) or not np.isfinite(w_arr).all():
-                continue
-            step = np.vstack([w_arr, np.array([[0.0, 0.0, 1.0]], dtype=np.float64)])
-            mat = step @ mat
-
-        affine = mat[:2, :]
+        affine = self._camera_affine_since(source_frame_idx)
         has_transform = not np.allclose(affine, np.eye(2, 3, dtype=np.float64), atol=1e-6)
         w, h = float(frame_wh[0]), float(frame_wh[1])
         projected: list[tuple[int, _Box, float, str]] = []
