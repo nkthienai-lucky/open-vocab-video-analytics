@@ -34,6 +34,22 @@ class AsyncGroundResult:
     frame_bgr: np.ndarray | None = field(default=None, repr=False, compare=False)
 
 
+def _is_backed_by_immutable_bytes(frame: np.ndarray) -> bool:
+    """True only if nobody can change the pixels: a read-only array chain ending in `bytes`.
+
+    `writeable=False` alone proves nothing: a read-only view can sit on a writable array or a
+    bytearray, and a locked array can still have writable views taken before it was locked.
+    """
+    node: Any = frame
+    while isinstance(node, np.ndarray):
+        if node.flags.writeable:
+            return False
+        node = node.base
+    if isinstance(node, memoryview):
+        node = node.obj
+    return isinstance(node, bytes)
+
+
 @dataclass(slots=True)
 class _GroundJob:
     frame_idx: int
@@ -232,7 +248,7 @@ class AsyncKeyframeGrounder:
                 f"{getattr(frame_bgr, 'shape', None)} dtype={getattr(frame_bgr, 'dtype', None)}",
             )
 
-        frame_payload = frame_bgr if not frame_bgr.flags.writeable else frame_bgr.copy()
+        frame_payload = frame_bgr if _is_backed_by_immutable_bytes(frame_bgr) else frame_bgr.copy()
         with self._cond:
             if self._closed_explicitly:
                 raise ov_error("CV_GROUND_002", "AsyncKeyframeGrounder has been stopped")

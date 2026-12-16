@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -229,8 +229,8 @@ def test_async_grounder_retains_at_most_one_completed_frame() -> None:
     refs: list[weakref.ref[np.ndarray]] = []
     try:
         for i in range(3):
-            frame = np.full((64, 64, 3), i, dtype=np.uint8)
-            frame.flags.writeable = False  # stored by reference, so the weakref tracks it
+            # Backed by bytes, so it is stored by reference and the weakref tracks it.
+            frame = np.frombuffer(bytes([i]) * (64 * 64 * 3), dtype=np.uint8).reshape(64, 64, 3)
             refs.append(weakref.ref(frame))
             ag.submit(i, frame, ["car"], ts_ms=i * 33)
             del frame
@@ -251,5 +251,93 @@ def test_async_grounder_retains_at_most_one_completed_frame() -> None:
             time.sleep(0.005)
             gc.collect()
         assert all(r() is None for r in refs)
+    finally:
+        ag.stop()
+
+
+def _readonly_view_of_writable_array(value: int) -> tuple[np.ndarray, np.ndarray]:
+    base = np.full((32, 32, 3), value, dtype=np.uint8)
+    view = base[:]
+    view.flags.writeable = False
+    return view, base
+
+
+def _readonly_view_of_bytearray(value: int) -> tuple[np.ndarray, np.ndarray]:
+    buf = bytearray([value]) * (32 * 32 * 3)
+    view = np.frombuffer(memoryview(buf).toreadonly(), dtype=np.uint8).reshape(32, 32, 3)
+    return view, np.frombuffer(buf, dtype=np.uint8).reshape(32, 32, 3)
+
+
+def _locked_owner_with_locked_view_of_it(value: int) -> tuple[np.ndarray, np.ndarray]:
+    base = np.full((48, 32, 3), value, dtype=np.uint8)
+    writer = base[:32]  # taken while the owner was still writable, so it stays writable
+    base.flags.writeable = False
+    view = base[:32]
+    return view, writer
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        _readonly_view_of_writable_array,
+        _readonly_view_of_bytearray,
+        _locked_owner_with_locked_view_of_it,
+    ],
+    ids=["view-of-writable-array", "view-of-bytearray", "view-of-locked-array"],
+)
+def test_async_grounder_copies_readonly_views_over_mutable_memory(
+    make: Callable[[int], tuple[np.ndarray, np.ndarray]],
+) -> None:
+    """A producer may reuse the buffer behind a read-only view as soon as submit() returns."""
+    release = threading.Event()
+
+    class _Blocked:
+        def ground(
+            self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+        ) -> list[OpenVocabDetection]:
+            _ = (frame_bgr, prompts, score_threshold)
+            assert release.wait(timeout=10.0)
+            return []
+
+    view, writer = make(7)
+    assert not view.flags.writeable
+    ag = AsyncKeyframeGrounder(_Blocked())
+    ag.start()
+    try:
+        ag.submit(0, view, ["car"])
+        writer[...] = 200  # the producer writes the next frame into the same memory
+        release.set()
+        deadline = time.monotonic() + 5.0
+        res = None
+        while res is None and time.monotonic() < deadline:
+            res = ag.poll_result()
+            time.sleep(0.005)
+        assert res is not None and res.frame_bgr is not None
+        assert int(res.frame_bgr.min()) == int(res.frame_bgr.max()) == 7
+    finally:
+        release.set()
+        ag.stop()
+
+
+def test_async_grounder_does_not_copy_frames_backed_by_bytes() -> None:
+    frame = np.frombuffer(bytes(32 * 32 * 3), dtype=np.uint8).reshape(32, 32, 3)
+
+    class _Instant:
+        def ground(
+            self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+        ) -> list[OpenVocabDetection]:
+            _ = (frame_bgr, prompts, score_threshold)
+            return []
+
+    ag = AsyncKeyframeGrounder(_Instant())
+    ag.start()
+    try:
+        ag.submit(0, frame, ["car"])
+        deadline = time.monotonic() + 5.0
+        res = None
+        while res is None and time.monotonic() < deadline:
+            res = ag.poll_result()
+            time.sleep(0.005)
+        assert res is not None and res.frame_bgr is frame
     finally:
         ag.stop()
