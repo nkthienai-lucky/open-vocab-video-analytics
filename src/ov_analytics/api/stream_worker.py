@@ -176,6 +176,7 @@ class RtspStreamManager:
         self._last_frame_idx: int | None = None
         self._last_ts_ms: int | None = None
         self._last_frame_at: float | None = None
+        self._frame_started_at: float | None = None
         self._consecutive_errors = 0
         # Dropped frames in a row in this source session; bounded by the retry budget.
         self._frame_failure_streak = 0
@@ -478,6 +479,11 @@ class RtspStreamManager:
                     if self._last_frame_at is not None
                     else None
                 ),
+                "frame_in_flight_sec": (
+                    round(max(0.0, now - self._frame_started_at), 3)
+                    if self._frame_started_at is not None
+                    else None
+                ),
                 "uptime_sec": round(elapsed, 3),
                 "buffered_frames": len(self._buffer),
                 "consecutive_errors": self._consecutive_errors,
@@ -519,6 +525,8 @@ class RtspStreamManager:
         "stop" for config errors or a stop request (the stream should not be restarted).
         """
         t0 = time.monotonic()
+        with self._lock:
+            self._frame_started_at = self._clock()
         try:
             res = self._pipeline.process_frame(frame, prompts, score_threshold=threshold)
         except Exception as exc:
@@ -530,6 +538,7 @@ class RtspStreamManager:
                 safe_err = str(scrub_ov_secrets(f"Unhandled stream failure: {exc}"))
             fatal = _is_config_error(exc)
             with self._lock:
+                self._frame_started_at = None
                 self._last_error = safe_err
                 self._error_counts[code] = self._error_counts.get(code, 0) + 1
                 self._consecutive_errors += 1
@@ -568,6 +577,7 @@ class RtspStreamManager:
             self._last_frame_idx = res.frame_idx
             self._last_ts_ms = res.ts_ms
             self._last_frame_at = self._clock()
+            self._frame_started_at = None
             self._buffer.append(frame.frame_bgr.copy())
         return "ok"
 

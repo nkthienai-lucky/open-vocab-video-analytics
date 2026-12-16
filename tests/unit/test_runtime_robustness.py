@@ -1101,3 +1101,59 @@ def test_readyz_ignores_isolated_frame_drops_between_keyframes(tmp_path: Path) -
             assert st["error_counts"] == {"RuntimeError": 3}
             resp = client.get("/readyz")
             assert resp.status_code == 200, resp.json()
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["single", "pool"])
+def test_readyz_allows_a_slow_frame_in_flight_up_to_its_own_limit(
+    tmp_path: Path, pooled: bool
+) -> None:
+    from ov_analytics.pipeline.multi_stream import MultiStreamEdgePool
+
+    clock = _Clock()
+    source = _ParkedSource(num_frames=2)
+    loading, loaded = threading.Event(), threading.Event()
+    with _index(tmp_path) as index:
+        hub = LiveFrameHub()
+        pipe = _pipeline(index, _SwitchableGrounder(None), hub=hub)
+        real = pipe.process_frame
+        calls = 0
+
+        def _second_frame_loads_a_model(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                loading.set()
+                assert loaded.wait(timeout=20.0)
+            return real(*args, **kwargs)
+
+        pipe.process_frame = _second_frame_loads_a_model  # type: ignore[method-assign]
+        manager = RtspStreamManager(source, pipe, clock=clock)
+        pool = None
+        if pooled:
+            pool = MultiStreamEdgePool(index=index)
+            pool.add_stream("cam-rob", manager)
+        state = ServiceState(
+            cam_id="service",
+            index=index,
+            text_encoder=SyntheticEmbeddingEncoder(dim=768),
+            live_hub=hub,
+            stream_manager=None if pooled else manager,
+            stream_pool=pool,
+            manage_lifecycle=False,
+            stream_stall_after_sec=5.0,
+            stream_slow_frame_sec=45.0,
+        )
+        with _running(source, manager), TestClient(create_app(state)) as client:
+            try:
+                assert loading.wait(timeout=10.0)
+                clock.now += 30.0
+                resp = client.get("/readyz")
+                assert resp.status_code == 200, resp.json()
+                clock.now += 16.0
+                resp = client.get("/readyz")
+                assert resp.status_code == 503, resp.json()
+                assert resp.json()["reasons"] == ["stream_stalled:cam-rob"]
+            finally:
+                loaded.set()
+            assert source.parked.wait(timeout=10.0)
+            assert client.get("/readyz").status_code == 200
