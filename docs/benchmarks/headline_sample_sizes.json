@@ -1,0 +1,61 @@
+{
+  "git": {
+    "sha": "e425584a2534b76402ef0f06b252cdd4ebe3086b",
+    "dirty": false
+  },
+  "retrieval_r_at_1": {
+    "source": "eval/bench_m2_grounding_siglip2.py::_select_retrieval_crops (seed 42)",
+    "images_in_subset": 100,
+    "crops": 250,
+    "images_contributing_crops": 37,
+    "unique_query_labels": 108,
+    "image_ids_contributing_crops": [
+      8277,
+      21167,
+      28809,
+      47769,
+      51326,
+      86582,
+      136355,
+      143961,
+      199236,
+      213605,
+      220310,
+      227898,
+      229997,
+      230008,
+      270883,
+      284743,
+      286849,
+      302107,
+      323202,
+      344621,
+      363666,
+      364587,
+      383606,
+      384527,
+      389684,
+      391722,
+      396863,
+      404534,
+      410735,
+      422998,
+      429598,
+      443969,
+      446117,
+      458768,
+      473219,
+      560266,
+      563882
+    ]
+  },
+  "distillation_f1": {
+    "source": "eval/bench_m4_vlm_distillation.py::_build_split_queries",
+    "eval_videos": 15,
+    "eval_video_query_pairs": 45,
+    "eval_positive_pairs": 15,
+    "eval_pairs_whose_query_string_is_in_train": 37,
+    "unique_eval_query_strings": 25,
+    "unique_eval_query_strings_in_train": 21
+  }
+}
