@@ -1,0 +1,315 @@
+{
+  "git": {
+    "sha": "0b1daa151721efc2062a6bc3a7c05b904f72ce48",
+    "dirty": false
+  },
+  "hardware": {
+    "gpu_total_vram_mb": 8151
+  },
+  "protocol": {
+    "fps_per_camera": 30.0,
+    "frames_per_camera": 600,
+    "scenes": [
+      "car-shadow",
+      "cows",
+      "bus",
+      "horsejump-high"
+    ],
+    "playback": "DAVIS-2017 480p, all frames of each sequence, ping-pong",
+    "capture": "real-time, 1-slot drop-oldest",
+    "keyframe_interval": 5,
+    "prompts": [
+      "a car",
+      "a cow",
+      "a bus",
+      "a horse",
+      "a person"
+    ],
+    "box_recall": "class-agnostic, one-to-one, IoU >= 0.5 against boxes of DAVIS ground-truth object masks; box_recall scores processed frames, box_recall_realtime scores all offered frames with the newest output ready before the next frame was due",
+    "detection_age": "per processed frame: output-ready time minus scheduled capture time of the frame the newest applied detections were computed on"
+  },
+  "runs": {
+    "sync_b1": {
+      "async_grounding": false,
+      "batcher": {
+        "running": true,
+        "total_requests": 489,
+        "batches_dispatched": 370,
+        "mean_batch_size": 1.322,
+        "max_batch_size": 4,
+        "max_batch_wait_ms": 8.0
+      },
+      "aggregate": {
+        "frames_offered": 2400,
+        "frames_processed": 2296,
+        "frames_dropped": 104,
+        "fresh_detection_updates": 489,
+        "fresh_detection_hz_all_streams": 24.449,
+        "detection_age_ms_p50": 71.79,
+        "detection_age_ms_p95": 138.12,
+        "box_recall": 0.5808,
+        "box_recall_realtime": 0.5673
+      },
+      "per_stream": {
+        "car-shadow": {
+          "frames_offered": 600,
+          "frames_processed": 583,
+          "frames_dropped": 17,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 117,
+          "fresh_detection_hz": 5.85,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 71.18,
+          "detection_age_ms_p95": 137.48,
+          "gt_objects": 583,
+          "gt_objects_matched": 0,
+          "box_recall": 0.0,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 0,
+          "box_recall_realtime": 0.0
+        },
+        "cows": {
+          "frames_offered": 600,
+          "frames_processed": 580,
+          "frames_dropped": 20,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 116,
+          "fresh_detection_hz": 5.8,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 71.85,
+          "detection_age_ms_p95": 137.76,
+          "gt_objects": 580,
+          "gt_objects_matched": 580,
+          "box_recall": 1.0,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 597,
+          "box_recall_realtime": 0.995
+        },
+        "bus": {
+          "frames_offered": 600,
+          "frames_processed": 559,
+          "frames_dropped": 41,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 138,
+          "fresh_detection_hz": 6.9,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 71.78,
+          "detection_age_ms_p95": 142.83,
+          "gt_objects": 559,
+          "gt_objects_matched": 557,
+          "box_recall": 0.9964,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 593,
+          "box_recall_realtime": 0.9883
+        },
+        "horsejump-high": {
+          "frames_offered": 600,
+          "frames_processed": 574,
+          "frames_dropped": 26,
+          "duration_sec": 20.003,
+          "fresh_detection_updates": 118,
+          "fresh_detection_hz": 5.899,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 72.45,
+          "detection_age_ms_p95": 138.56,
+          "gt_objects": 1148,
+          "gt_objects_matched": 530,
+          "box_recall": 0.4617,
+          "gt_objects_realtime": 1200,
+          "gt_objects_matched_realtime": 512,
+          "box_recall_realtime": 0.4267
+        }
+      },
+      "nvml_vram_mb_after_run": 1143,
+      "owlv2_engine": "data/models/owlv2_vision_fp16.engine"
+    },
+    "async_b1": {
+      "async_grounding": true,
+      "batcher": {
+        "running": true,
+        "total_requests": 511,
+        "batches_dispatched": 281,
+        "mean_batch_size": 1.819,
+        "max_batch_size": 4,
+        "max_batch_wait_ms": 8.0
+      },
+      "aggregate": {
+        "frames_offered": 2400,
+        "frames_processed": 2392,
+        "frames_dropped": 8,
+        "fresh_detection_updates": 511,
+        "fresh_detection_hz_all_streams": 25.55,
+        "detection_age_ms_p50": 169.55,
+        "detection_age_ms_p95": 237.4,
+        "box_recall": 0.5334,
+        "box_recall_realtime": 0.5307
+      },
+      "per_stream": {
+        "car-shadow": {
+          "frames_offered": 600,
+          "frames_processed": 598,
+          "frames_dropped": 2,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 120,
+          "fresh_detection_hz": 6.0,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 169.9,
+          "detection_age_ms_p95": 237.64,
+          "gt_objects": 598,
+          "gt_objects_matched": 0,
+          "box_recall": 0.0,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 0,
+          "box_recall_realtime": 0.0
+        },
+        "cows": {
+          "frames_offered": 600,
+          "frames_processed": 598,
+          "frames_dropped": 2,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 120,
+          "fresh_detection_hz": 6.0,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 170.39,
+          "detection_age_ms_p95": 237.79,
+          "gt_objects": 598,
+          "gt_objects_matched": 598,
+          "box_recall": 1.0,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 597,
+          "box_recall_realtime": 0.995
+        },
+        "bus": {
+          "frames_offered": 600,
+          "frames_processed": 598,
+          "frames_dropped": 2,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 149,
+          "fresh_detection_hz": 7.45,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 137.68,
+          "detection_age_ms_p95": 236.59,
+          "gt_objects": 598,
+          "gt_objects_matched": 592,
+          "box_recall": 0.99,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 591,
+          "box_recall_realtime": 0.985
+        },
+        "horsejump-high": {
+          "frames_offered": 600,
+          "frames_processed": 598,
+          "frames_dropped": 2,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 122,
+          "fresh_detection_hz": 6.1,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 169.94,
+          "detection_age_ms_p95": 237.46,
+          "gt_objects": 1196,
+          "gt_objects_matched": 405,
+          "box_recall": 0.3386,
+          "gt_objects_realtime": 1200,
+          "gt_objects_matched_realtime": 404,
+          "box_recall_realtime": 0.3367
+        }
+      },
+      "nvml_vram_mb_after_run": 1163,
+      "owlv2_engine": "data/models/owlv2_vision_fp16.engine"
+    },
+    "async_dynamic_b4": {
+      "async_grounding": true,
+      "batcher": {
+        "running": true,
+        "total_requests": 511,
+        "batches_dispatched": 284,
+        "mean_batch_size": 1.799,
+        "max_batch_size": 4,
+        "max_batch_wait_ms": 8.0
+      },
+      "aggregate": {
+        "frames_offered": 2400,
+        "frames_processed": 2392,
+        "frames_dropped": 8,
+        "fresh_detection_updates": 511,
+        "fresh_detection_hz_all_streams": 25.55,
+        "detection_age_ms_p50": 139.4,
+        "detection_age_ms_p95": 237.29,
+        "box_recall": 0.5375,
+        "box_recall_realtime": 0.5347
+      },
+      "per_stream": {
+        "car-shadow": {
+          "frames_offered": 600,
+          "frames_processed": 598,
+          "frames_dropped": 2,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 120,
+          "fresh_detection_hz": 6.0,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 169.75,
+          "detection_age_ms_p95": 236.75,
+          "gt_objects": 598,
+          "gt_objects_matched": 0,
+          "box_recall": 0.0,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 0,
+          "box_recall_realtime": 0.0
+        },
+        "cows": {
+          "frames_offered": 600,
+          "frames_processed": 598,
+          "frames_dropped": 2,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 120,
+          "fresh_detection_hz": 6.0,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 170.36,
+          "detection_age_ms_p95": 237.74,
+          "gt_objects": 598,
+          "gt_objects_matched": 598,
+          "box_recall": 1.0,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 597,
+          "box_recall_realtime": 0.995
+        },
+        "bus": {
+          "frames_offered": 600,
+          "frames_processed": 598,
+          "frames_dropped": 2,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 149,
+          "fresh_detection_hz": 7.45,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 136.99,
+          "detection_age_ms_p95": 236.43,
+          "gt_objects": 598,
+          "gt_objects_matched": 592,
+          "box_recall": 0.99,
+          "gt_objects_realtime": 600,
+          "gt_objects_matched_realtime": 591,
+          "box_recall_realtime": 0.985
+        },
+        "horsejump-high": {
+          "frames_offered": 600,
+          "frames_processed": 598,
+          "frames_dropped": 2,
+          "duration_sec": 20.0,
+          "fresh_detection_updates": 122,
+          "fresh_detection_hz": 6.1,
+          "frames_before_first_detection": 0,
+          "detection_age_ms_p50": 139.35,
+          "detection_age_ms_p95": 237.29,
+          "gt_objects": 1196,
+          "gt_objects_matched": 417,
+          "box_recall": 0.3487,
+          "gt_objects_realtime": 1200,
+          "gt_objects_matched_realtime": 416,
+          "box_recall_realtime": 0.3467
+        }
+      },
+      "nvml_vram_mb_after_run": 1659,
+      "owlv2_engine": "data/models/owlv2_vision_b4_fp16.engine"
+    }
+  }
+}

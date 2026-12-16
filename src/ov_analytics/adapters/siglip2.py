@@ -7,7 +7,7 @@ import math
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,20 @@ DEFAULT_SIGLIP2_MODEL = "google/siglip2-base-patch16-224"
 def _is_cuda_oom(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return "out of memory" in msg or "cudaerrormemoryallocation" in msg
+
+
+def _resolve_hub_revision(model_id: str, model: Any) -> str | None:
+    """Commit hash of the loaded weights, from the model config or the hub cache layout."""
+    commit = getattr(getattr(model, "config", None), "_commit_hash", None)
+    if isinstance(commit, str) and commit:
+        return commit
+    with suppress(Exception):
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(model_id, "config.json")
+        if isinstance(cached, str) and Path(cached).parent.parent.name == "snapshots":
+            return Path(cached).parent.name
+    return None
 
 
 class Siglip2Encoder:
@@ -53,6 +67,7 @@ class Siglip2Encoder:
         self.enable_prompt_ensembling = bool(enable_prompt_ensembling)
         self._text_cache_size = int(text_cache_size)
         self._dim = 768
+        self._revision: str | None = None
         self._logit_scale = 10.0
         self._logit_bias = -2.0
         self._governor = governor
@@ -72,6 +87,11 @@ class Siglip2Encoder:
     @property
     def dim(self) -> int:
         return self._dim
+
+    @property
+    def revision(self) -> str | None:
+        """Hub commit hash of the loaded weights; None before the first load or if unknown."""
+        return self._revision
 
     @property
     def logit_scale(self) -> float:
@@ -113,6 +133,8 @@ class Siglip2Encoder:
                     model = AutoModel.from_pretrained(self.model_id)
                 model.to(target_device)
                 model.eval()
+
+                self._revision = _resolve_hub_revision(self.model_id, model)
 
                 if hasattr(model, "logit_scale") and model.logit_scale is not None:
                     self._logit_scale = float(

@@ -19,10 +19,15 @@ from cv_edge_sdk.runtime.live_hub import LiveFrameHub
 from cv_edge_sdk.tracking.cmc import SparseFlowCMC
 from cv_edge_sdk.tracking.tracker import UnifiedTracker
 from cv_edge_sdk.tracking.types import RawDetection, TrackOutput
+from scipy.optimize import linear_sum_assignment
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder, BaseOpenVocabGrounder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
-from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
+from ov_analytics.index.semantic_store import (
+    ObservationBatchItem,
+    SemanticVideoIndex,
+    encoder_identity,
+)
 from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker, EmbedIndexJob
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
@@ -60,6 +65,9 @@ class HotPathFrameResult:
     gate_reason: str
     tracks: tuple[TrackOutput, ...]
     indexed_count: int
+    # Frame whose grounder detections were applied on this frame. Equal to `frame_idx` for
+    # synchronous grounding, older for an async result, None when no detections were applied.
+    detection_frame_idx: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +79,46 @@ class HotPathSummary:
     motion_skips: int
     tracks_emitted: int
     embeddings_indexed: int
+
+
+_Box = tuple[float, float, float, float]
+
+
+def _match_tracks_to_source_boxes(
+    tracks: Sequence[TrackOutput],
+    projected: Sequence[tuple[int, _Box, float]],
+    detections: Sequence[Any],
+) -> dict[int, _Box]:
+    """Map each track updated this step to the source-frame box of the detection that updated it.
+
+    `projected` holds `(source_index, warped_box, conf)` for the detections fed to the tracker.
+    A matched track carries the confidence of its detection, so confidence gates the pairing and
+    overlap with the warped box breaks ties. Tracks without a confident pairing are left out.
+    """
+    updated = [trk for trk in tracks if trk.time_since_update == 0]
+    if not updated or not projected:
+        return {}
+    invalid = 1e6
+    cost = np.full((len(updated), len(projected)), invalid, dtype=np.float64)
+    for r, trk in enumerate(updated):
+        tx1, ty1, tx2, ty2 = trk.xyxy
+        for c, (_src, (dx1, dy1, dx2, dy2), conf) in enumerate(projected):
+            if abs(float(trk.conf) - conf) > 1e-4:
+                continue
+            iw = max(0.0, min(tx2, dx2) - max(tx1, dx1))
+            ih = max(0.0, min(ty2, dy2) - max(ty1, dy1))
+            inter = iw * ih
+            union = (tx2 - tx1) * (ty2 - ty1) + (dx2 - dx1) * (dy2 - dy1) - inter
+            iou = inter / union if union > 0.0 else 0.0
+            dist = math.hypot(0.5 * (tx1 + tx2 - dx1 - dx2), 0.5 * (ty1 + ty2 - dy1 - dy2))
+            cost[r, c] = (1.0 - iou) + 1e-6 * dist
+    matched: dict[int, _Box] = {}
+    for r, c in zip(*linear_sum_assignment(cost), strict=True):
+        if cost[r, c] >= invalid:
+            continue
+        x1, y1, x2, y2 = (float(v) for v in detections[projected[c][0]].xyxy)
+        matched[int(updated[r].track_id)] = (x1, y1, x2, y2)
+    return matched
 
 
 _CMC_MOTION_FALLBACKS = frozenset(
@@ -364,6 +412,13 @@ class HotPathPipeline:
         full[1, 2] /= float(sy)
         return full
 
+    def _upsert_observations(self, items: Sequence[ObservationBatchItem]) -> int:
+        # Bound at write time: lazily loaded encoders only know their revision after encoding.
+        identity = encoder_identity(self._encoder) if items else None
+        if identity is not None:
+            self._index.bind_encoder(*identity)
+        return len(self._index.upsert_observations_batch(items))
+
     def _on_async_embed_complete(self, job: EmbedIndexJob, embeddings: np.ndarray) -> int:
         with self._reid_lock:
             if self._closed or job.pipeline_epoch != self._embed_epoch:
@@ -387,22 +442,28 @@ class HotPathPipeline:
                 track_id=trk.track_id,
                 cam_id=self.config.cam_id,
                 class_label=lbl,
-                frame_idx=job.frame_idx,
-                ts_ms=job.ts_ms,
-                bbox_xyxy=trk.xyxy,
+                frame_idx=job.frame_idx if job.obs_frame_idx is None else job.obs_frame_idx,
+                ts_ms=job.ts_ms if job.obs_ts_ms is None else job.obs_ts_ms,
+                bbox_xyxy=box,
                 conf=trk.conf,
                 embedding=emb,
             )
-            for trk, lbl, emb in zip(selected_tracks, job.class_labels, embeddings, strict=True)
+            for trk, box, lbl, emb in zip(
+                selected_tracks,
+                job.obs_boxes or [t.xyxy for t in selected_tracks],
+                job.class_labels,
+                embeddings,
+                strict=True,
+            )
         ]
-        return len(self._index.upsert_observations_batch(batch_items))
+        return self._upsert_observations(batch_items)
 
-    def _crop_box_for_track(
-        self, trk: TrackOutput, frame_hw: tuple[int, int]
+    def _crop_box_for_xyxy(
+        self, xyxy: _Box, frame_hw: tuple[int, int]
     ) -> tuple[int, int, int, int] | None:
         h, w = frame_hw
         min_px = self.config.min_crop_size_px
-        x1_f, y1_f, x2_f, y2_f = (float(v) for v in trk.xyxy)
+        x1_f, y1_f, x2_f, y2_f = (float(v) for v in xyxy)
         bw = max(0.0, x2_f - x1_f)
         bh = max(0.0, y2_f - y1_f)
         if self._crop_context_margin > 0.0 and bw > 0.0 and bh > 0.0:
@@ -445,7 +506,7 @@ class HotPathPipeline:
         for trk in tracks:
             if trk.time_since_update > 0:
                 continue
-            box = self._crop_box_for_track(trk, (h, w))
+            box = self._crop_box_for_xyxy(trk.xyxy, (h, w))
             if box is None:
                 continue
             crop = self._slice_if_sharp(frame_bgr, box)
@@ -460,8 +521,13 @@ class HotPathPipeline:
         frame_bgr: np.ndarray,
         tracks: Sequence[TrackOutput],
         frame_idx: int,
+        source_boxes: dict[int, _Box] | None = None,
     ) -> tuple[list[TrackOutput], list[np.ndarray], list[TrackOutput]]:
-        """Rank cooldown-eligible tracks BEFORE slicing & running CV_32F Laplacian blur checks."""
+        """Rank cooldown-eligible tracks BEFORE slicing & running CV_32F Laplacian blur checks.
+
+        When `source_boxes` is given, `frame_bgr` is the earlier frame the detections came from
+        and each track is cropped at its box in that frame; tracks without one are not encoded.
+        """
         h, w = frame_bgr.shape[:2]
         cooldown = self.config.reindex_cooldown_frames
         crop_cap = self.config.max_crops_per_keyframe
@@ -472,7 +538,14 @@ class HotPathPipeline:
         for trk in tracks:
             if trk.time_since_update > 0:
                 continue
-            box = self._crop_box_for_track(trk, (h, w))
+            if source_boxes is None:
+                box = self._crop_box_for_xyxy(trk.xyxy, (h, w))
+            else:
+                src_xyxy = source_boxes.get(int(trk.track_id))
+                if src_xyxy is None:
+                    unencoded_active.append(trk)
+                    continue
+                box = self._crop_box_for_xyxy(src_xyxy, (h, w))
             if box is None:
                 continue
 
@@ -574,6 +647,12 @@ class HotPathPipeline:
             ran_grounder = False
             indexed_count = 0
             raw_tracks: list[TrackOutput]
+            # Where crops and observations come from: the current frame, unless an async
+            # grounding result arrives, in which case the (older) frame it was computed on.
+            crop_frame_bgr = frame.frame_bgr
+            obs_frame_idx = frame.frame_idx
+            obs_ts_ms = frame.ts_ms
+            raw_source_boxes: dict[int, _Box] | None = None
 
             if self._async_epoch_min_frame < 0:
                 self._async_epoch_min_frame = frame.frame_idx
@@ -617,7 +696,7 @@ class HotPathPipeline:
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
                     ran_grounder = True
                     self._ground_step += 1
-                    warped_dets = self._warp_detections_since(
+                    warped_dets = self._project_detections_since(
                         async_res.detections,
                         source_frame_idx=async_res.frame_idx,
                         frame_wh=(w, h),
@@ -628,7 +707,7 @@ class HotPathPipeline:
                             conf=det_conf,
                             class_id=self._labels.get_or_register(det_label),
                         )
-                        for det_box, det_conf, det_label in warped_dets
+                        for _src, det_box, det_conf, det_label in warped_dets
                     ]
                     raw_tracks = self._tracker.update(
                         raw_dets,
@@ -637,6 +716,17 @@ class HotPathPipeline:
                         frame_wh=(w, h),
                         affine_warp=affine_warp,
                     )
+                    obs_frame_idx = async_res.frame_idx
+                    obs_ts_ms = async_res.ts_ms
+                    if async_res.frame_bgr is None:
+                        raw_source_boxes = {}
+                    else:
+                        crop_frame_bgr = async_res.frame_bgr
+                        raw_source_boxes = _match_tracks_to_source_boxes(
+                            raw_tracks,
+                            [(src, box, conf) for src, box, conf, _lbl in warped_dets],
+                            async_res.detections,
+                        )
                 else:
                     raw_tracks = self._tracker.predict_only(
                         frame.frame_idx,
@@ -653,6 +743,7 @@ class HotPathPipeline:
                         frame.frame_bgr,
                         valid_prompts,
                         score_threshold=ground_threshold,
+                        ts_ms=frame.ts_ms,
                     )
                 else:
                     self._frames_since_ground += 1
@@ -718,9 +809,20 @@ class HotPathPipeline:
             )
 
             if ran_grounder:
-                selected_tracks, selected_crops, unencoded_active = self._select_and_extract_crops(
-                    frame.frame_bgr, tracks, frame.frame_idx
+                source_boxes = (
+                    None
+                    if raw_source_boxes is None
+                    else {rid + self._track_id_offset: box for rid, box in raw_source_boxes.items()}
                 )
+                selected_tracks, selected_crops, unencoded_active = self._select_and_extract_crops(
+                    crop_frame_bgr, tracks, frame.frame_idx, source_boxes
+                )
+                # Boxes in the coordinates of the frame the crops were cut from, aligned with
+                # `selected_tracks` (Re-ID remaps IDs but preserves order).
+                obs_boxes = [
+                    trk.xyxy if source_boxes is None else source_boxes[int(trk.track_id)]
+                    for trk in selected_tracks
+                ]
                 cooldown = self.config.reindex_cooldown_frames
 
                 active_now_raw_ids = {
@@ -760,6 +862,9 @@ class HotPathPipeline:
                             live_offset_ids=live_offset_ids,
                             class_labels=class_labels,
                             pipeline_epoch=pipeline_epoch,
+                            obs_frame_idx=obs_frame_idx,
+                            obs_ts_ms=obs_ts_ms,
+                            obs_boxes=obs_boxes,
                         )
                         if accepted:
                             for trk in selected_tracks:
@@ -799,15 +904,17 @@ class HotPathPipeline:
                             track_id=trk.track_id,
                             cam_id=self.config.cam_id,
                             class_label=self._labels.label_for(trk.class_id),
-                            frame_idx=frame.frame_idx,
-                            ts_ms=frame.ts_ms,
-                            bbox_xyxy=trk.xyxy,
+                            frame_idx=obs_frame_idx,
+                            ts_ms=obs_ts_ms,
+                            bbox_xyxy=box,
                             conf=trk.conf,
                             embedding=emb,
                         )
-                        for trk, emb in zip(selected_tracks, embeddings, strict=True)
+                        for trk, box, emb in zip(
+                            selected_tracks, obs_boxes, embeddings, strict=True
+                        )
                     ]
-                    indexed_count = len(self._index.upsert_observations_batch(batch_items))
+                    indexed_count = self._upsert_observations(batch_items)
                     with self._reid_lock:
                         for trk in selected_tracks:
                             self._last_indexed_frame[int(trk.track_id)] = frame.frame_idx
@@ -865,6 +972,7 @@ class HotPathPipeline:
             gate_reason=gate_decision.reason,
             tracks=tuple(tracks),
             indexed_count=indexed_count,
+            detection_frame_idx=obs_frame_idx if ran_grounder else None,
         )
 
     def _warp_detections_since(
@@ -875,6 +983,21 @@ class HotPathPipeline:
         frame_wh: tuple[int, int],
     ) -> list[tuple[tuple[float, float, float, float], float, str]]:
         """Project async detections forward from `source_frame_idx` via accumulated CMC warps."""
+        return [
+            (box, conf, label)
+            for _src, box, conf, label in self._project_detections_since(
+                detections, source_frame_idx=source_frame_idx, frame_wh=frame_wh
+            )
+        ]
+
+    def _project_detections_since(
+        self,
+        detections: Sequence[Any],
+        *,
+        source_frame_idx: int,
+        frame_wh: tuple[int, int],
+    ) -> list[tuple[int, _Box, float, str]]:
+        """Like `_warp_detections_since`, keeping each survivor's index into `detections`."""
         if (
             len(self._cmc_warp_history) == self._cmc_warp_history.maxlen
             and self._cmc_warp_history
@@ -899,8 +1022,8 @@ class HotPathPipeline:
         affine = mat[:2, :]
         has_transform = not np.allclose(affine, np.eye(2, 3, dtype=np.float64), atol=1e-6)
         w, h = float(frame_wh[0]), float(frame_wh[1])
-        projected: list[tuple[tuple[float, float, float, float], float, str]] = []
-        for det in detections:
+        projected: list[tuple[int, _Box, float, str]] = []
+        for src_idx, det in enumerate(detections):
             x1, y1, x2, y2 = (float(v) for v in det.xyxy)
             if has_transform:
                 pts = np.array(
@@ -917,7 +1040,9 @@ class HotPathPipeline:
             x2_c = max(0.0, min(w, x2))
             y2_c = max(0.0, min(h, y2))
             if x2_c - x1_c >= 1.0 and y2_c - y1_c >= 1.0:
-                projected.append(((x1_c, y1_c, x2_c, y2_c), float(det.conf), str(det.label)))
+                projected.append(
+                    (src_idx, (x1_c, y1_c, x2_c, y2_c), float(det.conf), str(det.label))
+                )
         return projected
 
     def run_source(

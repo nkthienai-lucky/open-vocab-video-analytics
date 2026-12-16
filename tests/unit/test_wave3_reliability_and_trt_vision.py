@@ -448,6 +448,9 @@ def test_readyz_endpoint_reflects_stream_vlm_and_vram_health(tmp_path: Path) -> 
         def total_vram_mb(self) -> int:
             return 8151
 
+    pause = threading.Event()
+    parked = threading.Event()
+
     class _LoopSource:
         cam_id = "cam-rz"
         width = 16
@@ -459,6 +462,9 @@ def test_readyz_endpoint_reflects_stream_vlm_and_vram_health(tmp_path: Path) -> 
             return None
 
         def read(self) -> VideoFrame | None:
+            while pause.is_set():
+                parked.set()
+                time.sleep(0.005)
             time.sleep(0.02)
             return VideoFrame(
                 frame_idx=0,
@@ -557,6 +563,10 @@ def test_readyz_endpoint_reflects_stream_vlm_and_vram_health(tmp_path: Path) -> 
         assert r_vram.status_code == 503
         assert any(r.startswith("vram_exceeded:") for r in r_vram.json()["reasons"])
 
+        # Park the worker: every processed frame resets the health flags injected below.
+        pause.set()
+        assert parked.wait(timeout=5.0)
+
         # Reconnecting flag -> 503
         probe.mb = 2000
         with mgr._lock:
@@ -576,6 +586,7 @@ def test_readyz_endpoint_reflects_stream_vlm_and_vram_health(tmp_path: Path) -> 
         # service_shutting_down -> 503
         with mgr._lock:
             mgr._consecutive_errors = 0
+        pause.clear()
         state._shutdown_event.set()
         r_shut = client.get("/readyz")
         assert r_shut.status_code == 503

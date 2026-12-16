@@ -275,18 +275,25 @@ def test_multi_stream_edge_pool_concurrent_streams_and_api(tmp_path: Path) -> No
     app = create_app(state)
     with TestClient(app) as client:
         pool.start_all()
+
+        def _frames_accounted_for(status: dict[str, Any]) -> int:
+            # async_capture is drop-oldest, so a loaded machine may skip frames by design.
+            dropped = sum(s["capture_dropped_frames"] for s in status["streams"].values())
+            return int(status["total_frames_processed"]) + int(dropped)
+
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             st_resp = client.get("/api/v1/streams/status")
             assert st_resp.status_code == 200
             st_json = st_resp.json()
-            if st_json["total_frames_processed"] >= 18 and st_json["running_streams"] == 0:
+            if _frames_accounted_for(st_json) >= 18 and st_json["running_streams"] == 0:
                 break
             time.sleep(0.02)
 
         final_st = client.get("/api/v1/streams/status").json()
         assert final_st["total_streams"] == 3
-        assert final_st["total_frames_processed"] == 18
+        assert _frames_accounted_for(final_st) == 18
+        assert all(s["frames_processed"] >= 1 for s in final_st["streams"].values())
         assert set(final_st["streams"].keys()) == set(cams)
         assert final_st["batcher"]["total_requests"] >= 3
 

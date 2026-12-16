@@ -29,7 +29,7 @@ from ov_analytics.api.stream_worker import (
     validate_stream_prompts,
 )
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error, scrub_ov_secrets
-from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.index.semantic_store import SemanticVideoIndex, encoder_identity
 from ov_analytics.pipeline.async_vlm_worker import AsyncVlmWorker
 from ov_analytics.pipeline.multi_stream import MultiStreamEdgePool
 from ov_analytics.runtime import GpuMemoryProbe, VramBudgetGovernor
@@ -236,6 +236,9 @@ def _execute_query(state: ServiceState, query: NaturalLanguageQuery) -> QueryRes
     q_embs = state.text_encoder.encode_text([query.query_text])
     if q_embs.ndim != 2 or q_embs.shape[0] < 1:
         raise ov_error("CV_QUERY_002", f"Unexpected text embedding shape: {q_embs.shape}")
+    identity = encoder_identity(state.text_encoder)
+    if identity is not None:
+        state.index.bind_encoder(*identity)
     scale = getattr(state.text_encoder, "logit_scale", None)
     bias = getattr(state.text_encoder, "logit_bias", None)
     if (

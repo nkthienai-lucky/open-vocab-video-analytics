@@ -403,7 +403,17 @@ def test_hotpath_cmc_cap_prefilter_lag_guard_and_async_embedding(
         res_lag = hp.process_frame(VideoFrame(20, 660, frame, "c-w9a"), ["car"])
         assert res_lag.ran_grounder is False
 
-        # Verify run_source() drains async embedder and surfaces CV_VRAM_001 error
+        # Verify run_source() drains async embedder and surfaces CV_VRAM_001 error. Frame 22 only
+        # submits crops once frame 20's background result is ready, so wait for it first.
+        deadline = time.monotonic() + 5.0
+        while True:
+            with hp._async_grounder._cond:
+                latest = hp._async_grounder._latest_result
+            if latest is not None and latest.frame_idx == 20:
+                break
+            assert time.monotonic() < deadline, "frame 20 grounding result never arrived"
+            time.sleep(0.005)
+        assert hp.drain_async(timeout_sec=5.0)
         embed_mode["fail"] = True
         with pytest.raises(AppError, match="CV_VRAM_001"):
             hp.run_source([VideoFrame(22, 726, frame, "c-w9a")], ["car"])  # type: ignore[arg-type]

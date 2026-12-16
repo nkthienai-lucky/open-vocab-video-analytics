@@ -305,6 +305,9 @@ class QueryMatch(_StrictModel):
 
     uid: str = Field(min_length=1)
     track_id: int
+    # Writing session (one SemanticVideoIndex instance) that produced the track. Identify a
+    # track by (run_id, cam_id, track_id); treat `uid` as opaque.
+    run_id: int = Field(default=0, ge=0)
     cam_id: str = Field(min_length=1)
     class_label: str = Field(min_length=1)
     t_start_ms: int = Field(ge=0)
@@ -312,7 +315,7 @@ class QueryMatch(_StrictModel):
     raw_cosine: float
     calibrated_score: float = Field(ge=0.0, le=1.0)
 
-    @field_validator("track_id", "t_start_ms", "t_end_ms", mode="before")
+    @field_validator("track_id", "run_id", "t_start_ms", "t_end_ms", mode="before")
     @classmethod
     def _check_ints(cls, value: Any) -> int:
         return _reject_bool_int(value)

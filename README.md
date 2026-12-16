@@ -73,12 +73,23 @@ flowchart LR
 |---|---|---|
 | **M0** | Khởi tạo repo, `LICENSE` (MIT), `.gitignore`, `STATUS.md` (`TBD`), `LESSONS.md`, `docs/01..03`, `ADR-001..004`, và **M1 Design Spec** qua Adversarial Spec Audit | **Done** |
 | **M1** | **Layer 6+2 first** (`pyproject.toml`, `./ops/verify.sh`, CI + `cv_edge_sdk_rs`, `TID251`, `mypy --strict`, `AGENTS.md`), `OV_ERROR_REGISTRY`, Pydantic schemas, `VramBudgetGovernor`, `SemanticVideoIndex` (`VectorGallery` + `SQLiteWalConnection`), `HotPathPipeline`, `MaskRLE` + `J&F` + `BoundedMemoryBankPolicy` + `hypothesis` & real-fixture tests | **Done** (`157fa9c`) |
-| **M2** | Open-Vocab Grounding (`Grounding-DINO-Tiny` / `OWLv2`) & `SigLIP 2` (`dim=768` + sigmoid calibration) — Benchmark `LVIS v1.0` minival (`100` ảnh phân tầng, ứng viên theo ảnh) & Retrieval trên `VectorGallery` Rust SIMD | **Done** (`7ca2413`) |
+| **M2** | Open-Vocab Grounding (`Grounding-DINO-Tiny` / `OWLv2`) & `SigLIP 2` (`dim=768` + sigmoid calibration) — Benchmark `LVIS v1.0` (`OWLv2 AP=0.5410`: **oracle-candidate vocabulary, 100-image subset, not comparable to standard LVIS AP**; prompt cả `1203` lớp trên cùng 100 ảnh: **`AP=0.5652`**, so với `0.5971` khi dùng prompt oracle với cùng hậu xử lý — `e425584`, [artifact](./docs/benchmarks/m2_lvis_owlv2_full_vocab.json), [control](./docs/benchmarks/m2_lvis_owlv2_oracle_matched.json)) & Retrieval trên `VectorGallery` Rust SIMD (`R@1=0.7500` trên **`250` GT crops từ `37` ảnh**, `108` queries) — caveats trong [STATUS.md §2.2–2.3](./STATUS.md) | **Done** (`7ca2413`) |
 | **M3** | Video Mask Tracking với `SAM 2.1 Hiera-Tiny` + `BoundedMemoryBankPolicy` — Benchmark `DAVIS-2017 val` ($\mathcal{J}\&\mathcal{F}=0.8333$) + `1,800`-frame soak (`432.3 MiB`); `SA-V`, `Ref-YouTube-VOS`, `LVOS v2` chờ archive | **Done** (`b6942a0`, core + `DAVIS-2017` + soak) |
-| **M4** | Async `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) Event Verification + Student Distillation & Ablation (`Baseline F1=0.6957` -> `SmolVLM2 F1=0.8889` -> `Student CPU F1=0.9286`, `0 MiB` extra VRAM) | **Done** (`7c9fd38`) |
+| **M4** | Async `SmolVLM2-2.2B-Instruct` (`4-bit NF4`) Event Verification + Student Distillation & Ablation (`Baseline F1=0.6957` -> `SmolVLM2 F1=0.8889` -> `Student CPU F1=0.9286`, `0 MiB` extra VRAM; **n = `15` eval videos / `45` video-query pairs, một split; `0.9286` vs `0.8889` chênh đúng 1 true positive; `37/45` cặp eval dùng lại query có trong train** — [STATUS.md §2.5](./STATUS.md)) | **Done** (`7c9fd38`) |
 | **M5** | RTX 5060 `sm_120` Optimization (`ONNX CUDA` / `TRT 10.16 FP16`, `CV_MODEL_004` Precision Gate, Soak Test `VramBudgetGovernor` 3-Tier) | **Done** (`e4f0c42`) |
 | **M6** | FastAPI Query/Ingest Service + `LiveFrameHub` + `MediaMTX` RTSP/WebRTC Integration + Final E2E Audit | **Done** (`4097243`) |
 | **Waves 1–3 & Release** | Edge Inference (`OWLv2 TRT FP16`, `NV12`/adaptive frame pacing, `SmolVLM2` NF4+BF16 vision, `SAM 2.1` occlusion skip, dedup query + SQLite WAL retention, `/readyz`, `/metrics` Prometheus, `ops/docker-compose.yml`, `ops/demo_server.py`, `900`-frame MediaMTX soak) | **Done** (`d009035` → `43ba1b5` + Soak/Ops) |
+
+### Đa luồng 4 camera: throughput và chất lượng đọc cùng nhau
+
+`539.38 FPS` (Wave 9B) là throughput **unpaced**, detector chỉ cập nhật trên `28/800` frame. Đo lại theo thời gian thực (4 camera DAVIS × `30 FPS`, `RTX 5060`, commit `0b1daa1`, lần chạy 1; [artifact](./docs/benchmarks/wave9b_multistream_paced.json), [lần chạy 2](./docs/benchmarks/wave9b_multistream_paced_run2.json), chi tiết ở [STATUS.md §2.8](./STATUS.md)):
+
+| Cấu hình | FPS xử lý (trên `120` đưa vào) | Fresh-detection Hz (4 cam) | Detection age p95 | Box recall@0.5 |
+|---|---|---|---|---|
+| Sync, `B=1` | `116.4` | `24.85` | `137.7 ms` | `0.573` |
+| Async, dynamic `B=4` (cấu hình `539 FPS`) | `119.7` | `25.55` | `236.1 ms` | `0.541` |
+
+Async giữ được gần như mọi frame nhưng detection cũ hơn và recall thấp hơn sync.
 
 ---
 
@@ -99,6 +110,8 @@ flowchart LR
   ```bash
   PYTHONPATH=. .venv/bin/python ops/demo_server.py --host 127.0.0.1 --port 8088
   ```
+
+- **Thay đổi API ở `/api/v1/query` (`run_id`, định dạng `uid`):** mỗi phần tử `matches[]` có thêm trường `run_id` (int, `>= 0`). Một track được định danh bằng bộ ba `(run_id, cam_id, track_id)`; `track_id` một mình có thể lặp lại sau khi restart. `uid` nên được coi là chuỗi opaque: run `0` giữ dạng cũ `cam:track:frame`, các run sau có dạng `cam:track~run:frame`. Một *run* là phiên ghi của **một instance `SemanticVideoIndex`**: hai instance không trộn track với nhau, nhưng nhiều pipeline dùng chung một instance thì chung run và `track_id` cùng camera vẫn có thể trùng. Embedding chỉ được trả về cho đúng encoder đã tạo ra nó (model id + revision).
 
 ---
 

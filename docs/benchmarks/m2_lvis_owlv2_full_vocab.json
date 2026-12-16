@@ -1,0 +1,40 @@
+{
+  "git": {
+    "sha": "e425584a2534b76402ef0f06b252cdd4ebe3086b",
+    "dirty": false
+  },
+  "hardware": {
+    "gpu_total_vram_mb": 8151,
+    "hard_ceiling_mb": 6656
+  },
+  "dataset": {
+    "name": "LVIS v1.0 val (COCO val2017 minival stratified subset)",
+    "seed": 42,
+    "num_images": 100,
+    "num_annotations": 1429,
+    "note": "Stratified subset (rare/common/frequent image quotas), scored with the repo's NumPy federated AP. Not the official LVIS val/minival number."
+  },
+  "owlv2_base": {
+    "model_id": "google/owlv2-base-patch16-ensemble",
+    "precision": "bf16",
+    "vocabulary": "full",
+    "num_categories": 1203,
+    "mean_prompted_categories_per_image": 1203.0,
+    "prompt_chunk_size": 64,
+    "score_threshold": 0.001,
+    "per_class_nms_iou": 0.5,
+    "max_dets_per_image": 300,
+    "num_images": 100,
+    "mean_detections_per_image": 300.0,
+    "ap": 0.5652,
+    "ap_rare": 0.5641,
+    "ap_common": 0.5891,
+    "ap_frequent": 0.5585,
+    "num_evaluated_categories": 269,
+    "load_and_text_encode_ms": 8388.7,
+    "mean_inference_ms": 67.15,
+    "mean_postprocess_ms": 309.88,
+    "peak_torch_vram_mb": 416.5,
+    "peak_nvml_vram_mb": 849
+  }
+}
