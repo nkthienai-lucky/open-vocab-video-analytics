@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Self
 
@@ -26,7 +27,7 @@ import ov_analytics
 from ov_analytics.adapters import SyntheticEmbeddingEncoder
 from ov_analytics.api import RtspStreamManager, ServiceState, create_app
 from ov_analytics.errors import ov_error
-from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.pipeline import HotPathPipeline
 from ov_analytics.runtime import TierName, VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection, PipelineConfig, VramBudgetConfig
@@ -729,3 +730,77 @@ def test_governor_admits_the_demo_workload_by_alternating_mask_and_vlm() -> None
         _use(gov, "hot", mb)
     assert shed == ["mask", "vlm"]
     assert gov.resident_mb_for("hot") == 2000
+
+
+# --- A failed COMMIT must not leave the index inside a dead transaction ---
+
+
+class _FailingCommitConnection:
+    """Proxy over sqlite3.Connection whose next COMMIT raises and leaves the transaction open."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self.fail_next_commit = False
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
+        if sql == "COMMIT" and self.fail_next_commit:
+            self.fail_next_commit = False
+            raise sqlite3.OperationalError("database or disk is full")
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def _observation(frame_idx: int) -> ObservationBatchItem:
+    emb = np.zeros(768, dtype=np.float32)
+    emb[0] = 1.0
+    return ObservationBatchItem(
+        track_id=1,
+        cam_id="cam-rob",
+        class_label="box",
+        frame_idx=frame_idx,
+        ts_ms=frame_idx * 40,
+        bbox_xyxy=(1.0, 2.0, 30.0, 40.0),
+        conf=0.9,
+        embedding=emb,
+    )
+
+
+def test_index_accepts_writes_again_after_a_failed_commit(tmp_path: Path) -> None:
+    with _index(tmp_path) as index:
+        index.upsert_observations_batch([_observation(0)])
+        proxy = _FailingCommitConnection(index._db.connection)
+        index._db._conn = proxy  # type: ignore[assignment]
+
+        proxy.fail_next_commit = True
+        with pytest.raises(AppError, match="commit failed"):
+            index.upsert_observations_batch([_observation(1)])
+        assert proxy.in_transaction is False
+        assert index.observation_count() == 1
+        assert len(index) == 1
+
+        index.upsert_observations_batch([_observation(2)])
+        assert index.observation_count() == 2
+        assert len(index) == 2
+        # Durable for other connections, and without the rows of the failed batch.
+        with closing(sqlite3.connect(tmp_path / "rob.sqlite3")) as other:
+            rows = other.execute("SELECT frame_idx FROM observations ORDER BY frame_idx").fetchall()
+        assert rows == [(0,), (2,)]
+
+
+def test_index_connection_recovers_from_a_real_commit_failure(tmp_path: Path) -> None:
+    with _index(tmp_path) as index:
+        db = index._db
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        db.execute(
+            "CREATE TABLE child (p INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)"
+        )
+        with pytest.raises(AppError, match="FOREIGN KEY constraint failed"), db.transaction():
+            db.execute("INSERT INTO child VALUES (42)")
+        assert not db.connection.in_transaction
+        with db.transaction():
+            db.execute("INSERT INTO parent VALUES (1)")
+        assert db.fetchall("SELECT id FROM parent") == [(1,)]
+        assert db.fetchall("SELECT p FROM child") == []

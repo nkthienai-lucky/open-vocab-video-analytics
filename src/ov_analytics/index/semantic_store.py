@@ -14,9 +14,9 @@ from typing import Any, Literal
 import numpy as np
 from cv_edge_sdk.observability.logging import StructuredLogger, get_logger
 from cv_edge_sdk.reid.gallery import VectorGallery
-from cv_edge_sdk.runtime.sqlite_wal import SQLiteWalConnection
 
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
+from ov_analytics.runtime.sqlite_wal import SQLiteWalConnection
 from ov_analytics.schemas import (
     NaturalLanguageQuery,
     QueryMatch,
