@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -28,6 +28,10 @@ class AsyncGroundResult:
     detections: list[OpenVocabDetection]
     infer_ms: float
     epoch: int = 0
+    ts_ms: int = 0
+    # The frame `detections` were computed on. Consumers must crop from this frame: by the time
+    # the result is polled, the stream has moved on by up to `max_async_lag_frames` frames.
+    frame_bgr: np.ndarray | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(slots=True)
@@ -37,6 +41,7 @@ class _GroundJob:
     prompts: tuple[str, ...]
     score_threshold: float
     epoch: int
+    ts_ms: int = 0
 
 
 class AsyncKeyframeGrounder:
@@ -167,6 +172,8 @@ class AsyncKeyframeGrounder:
                                 detections=dets,
                                 infer_ms=infer_ms,
                                 epoch=job.epoch,
+                                ts_ms=job.ts_ms,
+                                frame_bgr=job.frame_bgr,
                             )
                 except Exception as exc:
                     infer_ms = (time.perf_counter() - t0) * 1000.0
@@ -175,6 +182,8 @@ class AsyncKeyframeGrounder:
                         self._total_infer_ms += infer_ms
                         if not stop_evt.is_set() and job.epoch == self._epoch:
                             self._last_error = exc
+                # Do not pin a full-resolution frame while idling for the next job.
+                job = None
         finally:
             with self._cond:
                 if self._thread is current:
@@ -188,6 +197,7 @@ class AsyncKeyframeGrounder:
         prompts: Sequence[str],
         *,
         score_threshold: float = 0.25,
+        ts_ms: int = 0,
     ) -> bool:
         """Enqueue a keyframe copy (drop-oldest if busy); return False if an older job dropped."""
         if isinstance(frame_idx, bool) or not isinstance(frame_idx, int) or frame_idx < 0:
@@ -239,6 +249,7 @@ class AsyncKeyframeGrounder:
                 prompts=cleaned,
                 score_threshold=float(score_threshold),
                 epoch=self._epoch,
+                ts_ms=int(ts_ms),
             )
             dropped_old = self._pending_job is not None
             if dropped_old:

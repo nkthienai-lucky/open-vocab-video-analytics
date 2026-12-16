@@ -33,6 +33,11 @@ class EmbedIndexJob:
     unencoded_active: tuple[TrackOutput, ...]
     live_offset_ids: tuple[int, ...]
     class_labels: tuple[str, ...] = ()
+    # Set when the crops come from an earlier frame than `frame_idx` (async grounding): the
+    # observation is recorded at that frame, while Re-ID state stays on `frame_idx`.
+    obs_frame_idx: int | None = None
+    obs_ts_ms: int | None = None
+    obs_boxes: tuple[tuple[float, float, float, float], ...] = ()
 
 
 class AsyncEmbedIndexWorker:
@@ -209,6 +214,9 @@ class AsyncEmbedIndexWorker:
         live_offset_ids: Sequence[int],
         class_labels: Sequence[str] = (),
         pipeline_epoch: int = 0,
+        obs_frame_idx: int | None = None,
+        obs_ts_ms: int | None = None,
+        obs_boxes: Sequence[tuple[float, float, float, float]] = (),
     ) -> bool:
         """Copy small crops and enqueue job (drop-oldest when queue full)."""
         if len(selected_tracks) != len(selected_crops):
@@ -239,6 +247,9 @@ class AsyncEmbedIndexWorker:
                 unencoded_active=tuple(unencoded_active),
                 live_offset_ids=tuple(int(x) for x in live_offset_ids),
                 class_labels=tuple(str(lbl) for lbl in class_labels),
+                obs_frame_idx=obs_frame_idx,
+                obs_ts_ms=obs_ts_ms,
+                obs_boxes=tuple(obs_boxes),
             )
             dropped_old = False
             if len(self._queue) >= self._max_queue:
