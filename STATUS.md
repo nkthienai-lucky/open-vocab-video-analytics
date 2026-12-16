@@ -128,20 +128,22 @@
 
 ### 2.9. Text -> moment retrieval and tracking quality on DAVIS-2017 val, before/after
 
-`RTX 5060` + `i7-10700`, clean trees. **Before** = `b17c484` (the harness on top of `499cc44`, no runtime change). **After** = `dfd66fd` (final defaults). All 30 val videos, `15` dev / `15` test videos, split frozen before the first run ([split](./eval/davis_quality/split.json)); options were chosen on dev under a [rule committed before the first run](./eval/davis_quality/selection_rule.json) (`fcc14b9`), then test was run once per configuration.
+`RTX 5060` + `i7-10700`, clean trees. **Before** = `b17c484` (the harness on top of `499cc44`, no runtime change). **After** = `7deeea4` for tracking and `dfd66fd` for retrieval (`7deeea4` changes only the async path). All 30 val videos, `15` dev / `15` test videos, split frozen before the first run ([split](./eval/davis_quality/split.json)); options were chosen on dev under a [rule committed before the first run](./eval/davis_quality/selection_rule.json) (`fcc14b9`), then test was run once per configuration.
+
+> **Test was run a second time for the async path, only because of a bug fix.** The first run of the final configuration (`dfd66fd`) had object-motion compensation discarding camera zoom; code review found it, `7deeea4` fixes it, and the fixed-lag dev and test evaluations were re-run at that commit with nothing re-tuned. The numbers below are from the re-run. The first run is kept ([artifact](./docs/benchmarks/quality_tracking_test_final.json), [paired CIs](./docs/benchmarks/quality_tracking_test_final_vs_baseline.json)) and looked better at both lags (F1 delta `+0.047` / `+0.028`).
 
 Reproduce: `PYTHONPATH=src:. python -m eval.bench_davis_tracking --split test --out <new.json>` and `python -m eval.bench_davis_retrieval --split test --threshold-from <dev.json> --out <new.json>`; paired CIs with `python -m eval.compare_davis_quality`.
 
-**Tracking, test split** (`15` videos, class-agnostic CLEAR MOT matching at IoU `0.5`; `L` = frames between requesting detections and receiving them). Artifacts: [before](./docs/benchmarks/quality_tracking_test_baseline.json), [after](./docs/benchmarks/quality_tracking_test_final.json), [paired CIs](./docs/benchmarks/quality_tracking_test_final_vs_baseline.json).
+**Tracking, test split** (`15` videos, class-agnostic CLEAR MOT matching at IoU `0.5`; `L` = frames between requesting detections and receiving them). Artifacts: [before](./docs/benchmarks/quality_tracking_test_baseline.json), [after](./docs/benchmarks/quality_tracking_test_final_zoomfix.json), [paired CIs](./docs/benchmarks/quality_tracking_test_final_zoomfix_vs_baseline.json).
 
 | Metric | `L=0` (sync), before = after | `L=3` before | `L=3` after | `L=3` delta [95% CI] | `L=6` before | `L=6` after | `L=6` delta [95% CI] |
 |---|---|---|---|---|---|---|---|
-| Recall | `0.355` | `0.257` | `0.288` | `+0.031` [`+0.001`, `+0.069`] | `0.209` | `0.229` | `+0.020` [`+0.001`, `+0.060`] |
-| Precision | `0.693` | `0.519` | `0.607` | `+0.089` [`+0.017`, `+0.220`] | `0.470` | `0.513` | `+0.043` [`+0.001`, `+0.102`] |
-| F1 | `0.469` | `0.343` | `0.391` | `+0.047` [`+0.008`, `+0.100`] | `0.289` | `0.317` | `+0.028` [`+0.002`, `+0.073`] |
-| False positives / frame | `0.270` | `0.409` | `0.320` | `-0.089` [`-0.177`, `-0.017`] | `0.404` | `0.373` | `-0.032` [`-0.085`, `+0.001`] |
+| Recall | `0.355` | `0.257` | `0.288` | `+0.031` [`+0.001`, `+0.069`] | `0.209` | `0.224` | `+0.015` [`-0.001`, `+0.053`] |
+| Precision | `0.693` | `0.519` | `0.581` | `+0.063` [`+0.001`, `+0.179`] | `0.470` | `0.487` | `+0.017` [`-0.048`, `+0.082`] |
+| F1 | `0.469` | `0.343` | `0.385` | `+0.042` [`+0.001`, `+0.096`] | `0.289` | `0.307` | `+0.018` [`-0.008`, `+0.062`] |
+| False positives / frame | `0.270` | `0.409` | `0.356` | `-0.053` [`-0.130`, `0.000`] | `0.404` | `0.404` | `0.000` [`-0.070`, `+0.066`] |
 | Identity switches | `2` | `2` | `2` | `0` | `2` | `2` | `0` |
-| MOTA | `0.196` | `0.017` | `0.100` | `+0.083` [`+0.018`, `+0.163`] | `-0.028` | `0.011` | `+0.039` [`+0.001`, `+0.118`] |
+| MOTA | `0.196` | `0.017` | `0.079` | `+0.062` [`+0.001`, `+0.138`] | `-0.028` | `-0.013` | `+0.015` [`-0.039`, `+0.093`] |
 
 **Text -> moment retrieval, test split** (`30` positive queries against one index of all 30 videos; a moment hit needs the right video and IoU `>= 0.3` with a target object's GT box). Before and after are identical: the only default that changed affects async grounding, and indexing here is synchronous. Artifacts: [before](./docs/benchmarks/quality_retrieval_test_baseline.json), [after](./docs/benchmarks/quality_retrieval_test_final.json), [paired CIs](./docs/benchmarks/quality_retrieval_test_final_vs_baseline.json).
 
@@ -156,14 +158,14 @@ Reproduce: `PYTHONPATH=src:. python -m eval.bench_davis_tracking --split test --
 
 | Option | Dev result vs before | Default |
 |---|---|---|
-| `async_object_motion` | F1 `0.369 -> 0.381` at `L=3`, `0.310 -> 0.326` at `L=6`; MOTA `-0.065 -> -0.044`, `-0.126 -> -0.098` | **on** in `PipelineConfig.for_open_vocab` |
+| `async_object_motion` | F1 `0.369 -> 0.381` at `L=3`, `0.310 -> 0.324` at `L=6`; MOTA `-0.065 -> -0.044`, `-0.126 -> -0.100` (re-measured at `7deeea4`, [artifact](./docs/benchmarks/quality_tracking_dev_final_zoomfix.json); selected on the pre-fix code and still passes the rule) | **on** in `PipelineConfig.for_open_vocab` |
 | `class_aware_tracks` | F1 `0.4575 -> 0.4581` at `L=0`: `5` fewer false-positive boxes in one video, no recall change | off. Passed the rule, rejected by hand: it splits an object whose label oscillates between `cow` and `cattle` into two tracks (existing test), which this benchmark cannot see |
 | `strip_leading_article` | MRR `0.534 -> 0.529`, video R@5 `0.938 -> 0.875`; mean F1 over lags `0.379 -> 0.387`, MOTA lower at all three lags | off (negative) |
 | SigLIP 2 text templates | MRR `0.534 -> 0.446` (AUROC vs absent queries `0.916 -> 0.972`) | off (negative) |
 | Track score = mean of top-3 observations | MRR `0.534 -> 0.538`, video R@5 `0.938 -> 0.906` | off (under the `+0.02` bar) |
 | Lexical boost: probability `0.10`, logit `1` / `2` / `4` | MRR `0.534` for all four | off (no effect) |
 
-> **How to read it.** Each split has 15 videos, the intervals are percentile bootstraps over videos with no multiple-comparison correction, and several lower bounds are close to zero. The test gain comes from 4 of 15 videos (at `L=3` none got worse, at `L=6` one dropped by `0.006` F1). A fixed lag models detector latency deterministically; this is not a wall-clock streaming run. Object-motion compensation costs `5.73 ms` mean / `14.11 ms` p95 per applied async result on the `i7-10700` (`dfd66fd`, [artifact](./docs/benchmarks/quality_object_motion_latency.json)); end-to-end FPS was not re-measured. Queries and their target object ids were written by Claude and are not human-verified. DAVIS annotates foreground objects only, so tracks and retrievals on unannotated objects count as errors. The 15-prompt index vocabulary was chosen to cover DAVIS categories, so these numbers do not measure detection of unknown classes.
+> **How to read it.** Each split has 15 videos and there is no multiple-comparison correction. Tracking intervals are percentile bootstraps over videos. Retrieval intervals resample groups of queries that share the same set of target videos (`17` groups on test); a video can appear in more than one group, so they are not a bootstrap over independent videos. The test gain is concentrated: without `paragliding-launch` the `L=3` F1 delta falls from `+0.042` to `+0.017`, and without `car-roundabout` the `L=6` delta falls from `+0.018` to `-0.002`. The supported claim is an improvement at `L=3`; `L=6` is inconclusive on test. A fixed lag models detector latency deterministically; this is not a wall-clock streaming run. Object-motion compensation costs `5.74 ms` mean / `13.71 ms` p95 per applied async result, measured at `480p` with `4.1` boxes per call on average on the `i7-10700` (`7deeea4`, [artifact](./docs/benchmarks/quality_object_motion_latency_zoomfix.json)); it runs per box and is not capped, so crowded or larger frames will cost more, and end-to-end FPS was not re-measured. Queries and their target object ids were written by Claude and are not human-verified. DAVIS annotates foreground objects only, so tracks and retrievals on unannotated objects count as errors. The 15-prompt index vocabulary was chosen to cover DAVIS categories, so these numbers do not measure detection of unknown classes.
 
 ### 2.10. Folder demo, one end-to-end check on the `RTX 5060` (functional, not a benchmark)
 

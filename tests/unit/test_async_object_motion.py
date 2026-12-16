@@ -37,6 +37,10 @@ def _scene(x: int, y: int, *, pan: int = 0) -> np.ndarray:
     return frame
 
 
+def _translation(dx: float, dy: float) -> np.ndarray:
+    return np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+
+
 def _det(x: float, y: float) -> OpenVocabDetection:
     return OpenVocabDetection(
         xyxy=(x, y, x + SIZE, y + SIZE), conf=0.9, label="box", prompt_index=0
@@ -44,10 +48,18 @@ def _det(x: float, y: float) -> OpenVocabDetection:
 
 
 def _compensate(
-    source: np.ndarray, current: np.ndarray, det: OpenVocabDetection, prior: Any
+    source: np.ndarray,
+    current: np.ndarray,
+    det: OpenVocabDetection,
+    prior: Any,
+    camera: np.ndarray | None = None,
 ) -> tuple[float, float, float, float]:
     ((idx, box, conf, label),) = compensate_object_motion(
-        source, current, [det], [(0, prior, det.conf, det.label)]
+        source,
+        current,
+        [det],
+        [(0, prior, det.conf, det.label)],
+        _translation(0, 0) if camera is None else camera,
     )
     assert (idx, conf, label) == (0, 0.9, "box")
     return box
@@ -65,8 +77,57 @@ def test_box_follows_an_object_moving_over_a_static_background(dx: int, dy: int)
 def test_camera_estimate_seeds_the_search_for_object_plus_camera_motion() -> None:
     det = _det(120, 100)
     prior = (150.0, 100.0, 150.0 + SIZE, 100.0 + SIZE)
-    box = _compensate(_scene(120, 100), _scene(166, 100, pan=30), det, prior)
+    box = _compensate(_scene(120, 100), _scene(166, 100, pan=30), det, prior, _translation(30, 0))
     assert box_iou(box, (166.0, 100.0, 166.0 + SIZE, 100.0 + SIZE)) > 0.93
+
+
+def _zoom(factor: float) -> np.ndarray:
+    cx, cy = W / 2, H / 2
+    return np.array([[factor, 0.0, (1 - factor) * cx], [0.0, factor, (1 - factor) * cy]])
+
+
+@pytest.mark.parametrize("factor", [0.9, 1.1, 1.2, 1.3])
+@pytest.mark.parametrize(("dx", "dy"), [(0, 0), (12, -8)])
+def test_box_takes_its_size_from_the_camera_zoom(factor: float, dx: int, dy: int) -> None:
+    camera = _zoom(factor)
+    det = _det(140, 95)
+    source = _scene(140, 95)
+    with_object_motion = camera + np.array([[0.0, 0.0, dx], [0.0, 0.0, dy]])
+    # The object moves by (dx, dy) on top of the zoom; the background only zooms.
+    current = cv2.warpAffine(
+        _texture((H, W), seed=1), camera, (W, H), borderMode=cv2.BORDER_REFLECT
+    )
+    object_only = cv2.warpAffine(source, with_object_motion, (W, H))
+    mask = np.zeros((H, W), dtype=np.uint8)
+    mask[95 : 95 + SIZE, 140 : 140 + SIZE] = 255
+    moved = cv2.warpAffine(mask, with_object_motion, (W, H)) > 127
+    current[moved] = object_only[moved]
+
+    x1, y1, x2, y2 = det.xyxy
+    prior = (
+        factor * x1 + camera[0, 2],
+        factor * y1 + camera[1, 2],
+        factor * x2 + camera[0, 2],
+        factor * y2 + camera[1, 2],
+    )
+    expected = (prior[0] + dx, prior[1] + dy, prior[2] + dx, prior[3] + dy)
+    box = _compensate(source, current, det, prior, camera)
+
+    assert box[2] - box[0] == pytest.approx(factor * SIZE, abs=0.5)
+    assert box[3] - box[1] == pytest.approx(factor * SIZE, abs=0.5)
+    assert box_iou(box, expected) > 0.93
+
+
+def test_size_comes_from_the_unclipped_camera_box() -> None:
+    """A clipped prior must not shrink a box whose object has moved back into the frame."""
+    camera = _translation(40, 0)
+    det = _det(W - SIZE - 10, 100)
+    prior = (W - SIZE + 30.0, 100.0, float(W), 190.0)
+    with mock.patch(
+        "ov_analytics.pipeline.object_motion._median_flow", return_value=np.array([-60.0, 0.0])
+    ):
+        box = _compensate(_scene(150, 100), _scene(150, 100), det, prior, camera)
+    assert box == pytest.approx((W - SIZE - 30.0, 100.0, W - 30.0, 190.0))
 
 
 def test_textureless_box_keeps_the_camera_estimate() -> None:
