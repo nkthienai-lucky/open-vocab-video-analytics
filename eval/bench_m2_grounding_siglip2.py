@@ -1,10 +1,23 @@
-"""Real RTX 5060 benchmark for Grounding-DINO-Tiny, OWLv2, and SigLIP 2 + VectorGallery."""
+"""Real RTX 5060 benchmark for Grounding-DINO-Tiny, OWLv2, and SigLIP 2 + VectorGallery.
+
+Two grounding protocols, selected with `--vocab`:
+
+* `oracle` (default): each image is prompted with its ground-truth positive categories plus
+  negatives/distractors (~20 prompts). This is the protocol behind the committed
+  `m2_grounding_siglip2_benchmark.json`. Its AP is NOT comparable to standard LVIS AP.
+* `full`: OWLv2 only, every image is prompted with all LVIS v1 categories, low score threshold,
+  per-class NMS and top-300 detections per image.
+
+Both use the same seeded image subset and the repo's NumPy federated AP (not lvis-api).
+Existing output files are never overwritten; pass a new `--out`.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import random
+import subprocess
 import time
 import urllib.request
 import zipfile
@@ -26,9 +39,14 @@ from ov_analytics.eval_metrics import (
     compute_lvis_ap,
     compute_recall_at_k,
 )
+from ov_analytics.eval_metrics.lvis_full_vocab import select_topk_detections
 from ov_analytics.runtime import NvmlGpuProbe, VramBudgetGovernor
 from ov_analytics.schemas import VramBudgetConfig
 
+DEFAULT_OUT_PATHS = {
+    "oracle": Path("docs/benchmarks/m2_grounding_siglip2_benchmark.json"),
+    "full": Path("docs/benchmarks/m2_lvis_owlv2_full_vocab.json"),
+}
 LVIS_VAL_URL = "https://dl.fbaipublicfiles.com/LVIS/lvis_v1_val.json.zip"
 DEFAULT_COCO_VAL_DIR = Path(
     "/home/ad1/Code/AI-Engineer-CV/smart-traffic-vn/data/raw/coco_val2017/val2017"
@@ -281,6 +299,121 @@ def _bench_grounder(
     }
 
 
+def _bench_owlv2_full_vocab(
+    *,
+    cats: dict[int, LvisCategory],
+    images: list[LvisImageInfo],
+    image_paths: dict[int, Path],
+    annotations: list[LvisAnnotation],
+    governor: VramBudgetGovernor,
+    probe: NvmlGpuProbe,
+    score_threshold: float,
+    nms_iou: float,
+    max_dets: int,
+    chunk_size: int,
+) -> dict[str, Any]:
+    cat_ids = sorted(cats)
+    prompts = [cats[cid].name.replace("_", " ").strip() for cid in cat_ids]
+    num_chunks = -(-len(prompts) // chunk_size)
+    if num_chunks > 64:
+        raise ValueError(
+            f"{num_chunks} prompt chunks do not fit the adapter's 64-entry text-embedding cache; "
+            f"raise --chunk-size (got {chunk_size})"
+        )
+
+    adapter = Owlv2Adapter(governor=governor, max_prompts_per_call=chunk_size)
+    # First call loads weights and encodes all category prompts; later images hit the cache.
+    t_warm = time.perf_counter()
+    adapter.score_vocabulary(np.zeros((64, 64, 3), dtype=np.uint8), prompts)
+    load_and_text_encode_ms = (time.perf_counter() - t_warm) * 1000.0
+
+    preds: list[LvisPrediction] = []
+    infer_ms: list[float] = []
+    post_ms: list[float] = []
+    dets_per_image: list[int] = []
+    peak_nvml_mb = probe.used_vram_mb()
+    peak_torch_mb = 0.0
+
+    for done, img_info in enumerate(images, start=1):
+        frame_bgr = cv2.imread(str(image_paths[img_info.id]))
+        if frame_bgr is None:
+            raise RuntimeError(f"Failed to read {image_paths[img_info.id]}")
+
+        t0 = time.perf_counter()
+        boxes, scores = adapter.score_vocabulary(frame_bgr, prompts)
+        t1 = time.perf_counter()
+        sel = select_topk_detections(
+            boxes, scores, score_threshold=score_threshold, nms_iou=nms_iou, max_dets=max_dets
+        )
+        t2 = time.perf_counter()
+        infer_ms.append((t1 - t0) * 1000.0)
+        post_ms.append((t2 - t1) * 1000.0)
+        dets_per_image.append(int(sel.scores.size))
+
+        peak_nvml_mb = max(peak_nvml_mb, probe.used_vram_mb())
+        if adapter.last_peak_vram_mb is not None:
+            peak_torch_mb = max(peak_torch_mb, adapter.last_peak_vram_mb)
+
+        for box, cls_idx, score in zip(sel.boxes_xyxy, sel.class_indices, sel.scores, strict=True):
+            x1, y1, x2, y2 = (float(v) for v in box)
+            preds.append(
+                LvisPrediction(
+                    image_id=img_info.id,
+                    category_id=cat_ids[int(cls_idx)],
+                    bbox_xyxy=(x1, y1, x2, y2),
+                    score=float(score),
+                )
+            )
+        if done % 10 == 0 or done == len(images):
+            print(f"[full-vocab] {done}/{len(images)} images", flush=True)
+
+    eval_res = compute_lvis_ap(
+        categories=list(cats.values()),
+        images=images,
+        annotations=annotations,
+        predictions=preds,
+        max_dets_per_img=max_dets,
+    )
+    adapter.unload()
+    governor.evict_tier("hot")
+
+    return {
+        "model_id": adapter.model_id,
+        "precision": "bf16",
+        "vocabulary": "full",
+        "num_prompted_categories": len(prompts),
+        "prompt_chunk_size": chunk_size,
+        "prompt_chunks_per_image": num_chunks,
+        "score_threshold": score_threshold,
+        "per_class_nms_iou": nms_iou,
+        "max_dets_per_image": max_dets,
+        "num_images": len(images),
+        "mean_detections_per_image": round(float(np.mean(dets_per_image)), 2),
+        "ap": round(eval_res.ap, 4),
+        "ap_rare": round(eval_res.ap_rare, 4) if eval_res.ap_rare is not None else None,
+        "ap_common": round(eval_res.ap_common, 4) if eval_res.ap_common is not None else None,
+        "ap_frequent": round(eval_res.ap_frequent, 4) if eval_res.ap_frequent is not None else None,
+        "num_evaluated_categories": eval_res.num_evaluated_categories,
+        "load_and_text_encode_ms": round(load_and_text_encode_ms, 2),
+        "mean_inference_ms": round(float(np.mean(infer_ms)), 2),
+        "mean_postprocess_ms": round(float(np.mean(post_ms)), 2),
+        "peak_torch_vram_mb": round(peak_torch_mb, 1),
+        "peak_nvml_vram_mb": int(peak_nvml_mb),
+    }
+
+
+def _git_revision() -> dict[str, Any]:
+    def _git(*argv: str) -> str:
+        return subprocess.run(
+            ["git", *argv], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    return {
+        "sha": _git("rev-parse", "HEAD"),
+        "dirty": bool(_git("status", "--porcelain", "--untracked-files=no")),
+    }
+
+
 def _bench_siglip2_retrieval(
     *,
     cats: dict[int, LvisCategory],
@@ -393,7 +526,17 @@ def main() -> None:
     parser.add_argument("--lvis-dir", type=Path, default=Path("data/raw/lvis"))
     parser.add_argument("--num-images", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--vocab", choices=("oracle", "full"), default="oracle")
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--score-threshold", type=float, default=0.001, help="full mode only")
+    parser.add_argument("--nms-iou", type=float, default=0.5, help="full mode only")
+    parser.add_argument("--max-dets", type=int, default=300, help="full mode only")
+    parser.add_argument("--chunk-size", type=int, default=64, help="full mode only")
     args = parser.parse_args()
+
+    out_path: Path = args.out if args.out is not None else DEFAULT_OUT_PATHS[args.vocab]
+    if out_path.exists():
+        parser.error(f"{out_path} already exists and will not be overwritten; pass a new --out")
 
     lvis_json = _ensure_lvis_val_json(args.lvis_dir)
     cats, images, image_paths, annotations = _load_stratified_lvis_minival(
@@ -405,6 +548,41 @@ def main() -> None:
 
     probe = NvmlGpuProbe(device_index=0)
     governor = VramBudgetGovernor(VramBudgetConfig(), probe=probe)
+
+    if args.vocab == "full":
+        full_report = {
+            "git": _git_revision(),
+            "hardware": {
+                "gpu_total_vram_mb": probe.total_vram_mb(),
+                "hard_ceiling_mb": governor.config.hard_ceiling_mb,
+            },
+            "dataset": {
+                "name": "LVIS v1.0 val (COCO val2017 minival stratified subset)",
+                "seed": args.seed,
+                "num_images": len(images),
+                "num_annotations": len(annotations),
+                "note": (
+                    "Stratified subset (rare/common/frequent image quotas), scored with the "
+                    "repo's NumPy federated AP. Not the official LVIS val/minival number."
+                ),
+            },
+            "owlv2_base": _bench_owlv2_full_vocab(
+                cats=cats,
+                images=images,
+                image_paths=image_paths,
+                annotations=annotations,
+                governor=governor,
+                probe=probe,
+                score_threshold=args.score_threshold,
+                nms_iou=args.nms_iou,
+                max_dets=args.max_dets,
+                chunk_size=args.chunk_size,
+            ),
+        }
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(full_report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(full_report, indent=2))
+        return
 
     dino_res = _bench_grounder(
         "Grounding-DINO-Tiny",
@@ -453,7 +631,6 @@ def main() -> None:
         "owlv2_base": owl_res,
         "siglip2_retrieval": siglip_res,
     }
-    out_path = Path("docs/benchmarks/m2_grounding_siglip2_benchmark.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))

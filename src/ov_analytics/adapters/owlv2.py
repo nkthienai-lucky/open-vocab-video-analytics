@@ -1283,6 +1283,73 @@ class Owlv2Adapter:
             raise ov_error("CV_GROUND_002", f"OWLv2 inference failed: {exc}") from exc
         return all_results
 
+    def score_vocabulary(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return every predicted box and its sigmoid score for every prompt, for evaluation.
+
+        Unlike `ground()` there is no score threshold, argmax over a prompt chunk, NMS or
+        detection cap, so the result does not depend on `max_prompts_per_call`. Text
+        embeddings come from the per-chunk cache and are reused across images.
+
+        Returns `(boxes_xyxy, scores)` with shapes `(P, 4)` in pixels and `(P, len(prompts))`.
+        """
+        valid_prompts = self._validate_inputs(prompts, 0.0)
+        if len(valid_prompts) != len(prompts):
+            raise ov_error("CV_GROUND_003", "prompts must contain non-blank strings only")
+        _validate_owlv2_bgr_frame(frame_bgr, label="frame_bgr")
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+
+        lease_ctx = (
+            self._governor.acquire_tier("hot", self.estimated_vram_mb)
+            if self._governor is not None
+            else nullcontext()
+        )
+        with lease_ctx, self._lock:
+            self.load()
+            import torch
+
+            use_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
+            if use_cuda:
+                torch.cuda.reset_peak_memory_stats(self.device)
+            score_chunks: list[np.ndarray] = []
+            with torch.inference_mode():
+                pv_gpu_pre: Any = None
+                pv_np: np.ndarray | None = None
+                if use_cuda:
+                    pv_gpu_pre = _preprocess_owlv2_bgr_to_cuda_tensor(
+                        frame_bgr, self._extract_target_hw(), device=self.device, torch_mod=torch
+                    )
+                else:
+                    pv_np = _preprocess_owlv2_bgr_to_nchw(frame_bgr, self._extract_target_hw())
+                image_feats, pred_boxes = self._run_vision_tensor_locked(
+                    pv_gpu_pre=pv_gpu_pre,
+                    pv_np=pv_np,
+                    pv_tensor=None,
+                    torch_mod=torch,
+                    expected_batch=1,
+                )
+                for start in range(0, len(valid_prompts), self.max_prompts_per_call):
+                    chunk = valid_prompts[start : start + self.max_prompts_per_call]
+                    query_embeds, query_mask = self._get_cached_text_features(chunk)
+                    logits, _ = self._model.class_predictor(image_feats, query_embeds, query_mask)
+                    score_chunks.append(torch.sigmoid(logits[0].float()).cpu().numpy())
+                cxcywh = pred_boxes[0].float().cpu().numpy()
+            if use_cuda:
+                self._last_peak_vram_mb = float(
+                    torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+                )
+
+        # OWLv2 pads bottom/right to a square, so normalised boxes scale by the longer side.
+        side = float(max(h, w))
+        half = 0.5 * cxcywh[:, 2:]
+        xyxy = np.concatenate([cxcywh[:, :2] - half, cxcywh[:, :2] + half], axis=1) * side
+        xyxy[:, 0::2] = np.clip(xyxy[:, 0::2], 0.0, float(w))
+        xyxy[:, 1::2] = np.clip(xyxy[:, 1::2], 0.0, float(h))
+        return xyxy.astype(np.float32), np.concatenate(score_chunks, axis=1)
+
     def ground(
         self,
         frame_bgr: np.ndarray,
