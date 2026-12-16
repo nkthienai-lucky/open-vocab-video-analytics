@@ -1041,3 +1041,59 @@ def test_indexing_failures_are_not_cleared_by_a_job_that_encoded_nothing(tmp_pat
         assert outcomes == [False, True]
     finally:
         worker.stop()
+
+
+# --- Reconnect backoff must grow while sessions keep failing ---
+
+
+@pytest.mark.parametrize("async_capture", [False, True], ids=["sync", "async-capture"])
+@pytest.mark.parametrize(
+    ("good_frames_per_session", "expected_attempts"),
+    [([1, 1, 1, 1], [1, 2, 3, 4]), ([3, 3, 3, 3], [1, 2, 3, 4]), ([1, 1, 4, 1], [1, 2, 1, 2])],
+    ids=["one-good-frame", "good-frames-equal-to-budget", "healthy-session-resets"],
+)
+def test_reconnect_backoff_resets_only_after_a_healthy_session(
+    tmp_path: Path,
+    async_capture: bool,
+    good_frames_per_session: list[int],
+    expected_attempts: list[int],
+) -> None:
+    source = _EndlessSource()
+    with _index(tmp_path) as index:
+        pipe = _pipeline(index, _SwitchableGrounder(None))
+        real = pipe.process_frame
+        calls_in_session = 0
+        seen_session = 0
+
+        def _good_then_dead(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls_in_session, seen_session
+            if source.open_calls != seen_session:
+                seen_session = source.open_calls
+                calls_in_session = 0
+            calls_in_session += 1
+            session = min(seen_session, len(good_frames_per_session)) - 1
+            if calls_in_session > good_frames_per_session[session]:
+                raise RuntimeError("stream turns bad")
+            return real(*args, **kwargs)
+
+        pipe.process_frame = _good_then_dead  # type: ignore[method-assign]
+        manager = RtspStreamManager(
+            source,
+            pipe,
+            async_capture=async_capture,
+            auto_reconnect=True,
+            max_reconnect_attempts=20,
+            max_consecutive_retryable_errors=3,
+            retry_backoff_sec=0.01,
+            reconnect_initial_backoff_sec=0.01,
+        )
+        attempts: list[int] = []
+
+        def _record_attempt(attempt: int) -> float:
+            attempts.append(attempt)
+            return 0.01
+
+        manager._compute_reconnect_delay_sec = _record_attempt  # type: ignore[method-assign]
+        with _running(source, manager):
+            _wait_until(lambda: len(attempts) >= 4, timeout_sec=30.0)
+        assert attempts[:4] == expected_attempts

@@ -179,6 +179,7 @@ class RtspStreamManager:
         self._consecutive_errors = 0
         # Dropped frames in a row in this source session; bounded by the retry budget.
         self._frame_failure_streak = 0
+        self._good_frame_streak = 0
         # Dropped frames since the last frame that completed a grounding step. Non-keyframes
         # skip most of the pipeline, so their success says nothing about the keyframe path.
         self._failures_since_keyframe = 0
@@ -300,6 +301,7 @@ class RtspStreamManager:
                 }
                 with self._lock:
                     self._frame_failure_streak = 0
+                    self._good_frame_streak = 0
                 try:
                     if self._async_capture:
                         fatal_stop, disconnect_reason = self._run_async_capture_session(
@@ -330,7 +332,8 @@ class RtspStreamManager:
 
                             outcome = self._process_captured_frame(frame, prompts, threshold)
                             if outcome == "ok":
-                                attempt = 0
+                                if self._session_is_healthy():
+                                    attempt = 0
                             elif outcome == "exhausted":
                                 disconnect_reason = "Frame failure budget exhausted"
                                 break
@@ -420,6 +423,15 @@ class RtspStreamManager:
                 self._reconnecting = False
                 self._running = False
                 self._stopped_monotonic = self._clock()
+
+    def _session_is_healthy(self) -> bool:
+        """True once this session has a longer run of good frames than the failure budget.
+
+        Only then does the reconnect backoff start over: a source that yields a frame or two
+        after every reopen and then fails again would otherwise reconnect in a tight loop.
+        """
+        with self._lock:
+            return self._good_frame_streak > self._max_consecutive_retryable_errors
 
     def status(self) -> dict[str, Any]:
         """Return scrubbed real-time telemetry for GET /api/v1/stream/status."""
@@ -523,6 +535,7 @@ class RtspStreamManager:
                 self._error_counts[code] = self._error_counts.get(code, 0) + 1
                 self._consecutive_errors += 1
                 self._frame_failure_streak += 1
+                self._good_frame_streak = 0
                 self._failures_since_keyframe += 1
                 exhausted = self._frame_failure_streak > self._max_consecutive_retryable_errors
             log = self._logger.error if fatal or exhausted else self._logger.warning
@@ -544,6 +557,7 @@ class RtspStreamManager:
         with self._lock:
             self._consecutive_errors = 0
             self._frame_failure_streak = 0
+            self._good_frame_streak += 1
             self._reconnecting = False
             self._total_compute_sec += dt
             self._compute_ms_window.append(dt * 1000.0)
@@ -647,7 +661,8 @@ class RtspStreamManager:
                 if frame is not None:
                     outcome = self._process_captured_frame(frame, prompts, threshold)
                     if outcome == "ok":
-                        flags["reset_attempt"] = True
+                        if self._session_is_healthy():
+                            flags["reset_attempt"] = True
                     elif outcome == "exhausted":
                         return False, "Frame failure budget exhausted"
                     elif outcome == "stop":
