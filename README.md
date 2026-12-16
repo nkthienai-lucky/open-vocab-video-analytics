@@ -114,7 +114,7 @@ Async giữ được gần như mọi frame nhưng detection cũ hơn và recall
 
 ### Chất lượng: text -> moment retrieval và tracking trên DAVIS-2017 val
 
-15 video dev để chọn cấu hình, 15 video test chỉ chạy một lần. Trước = `b17c484` (hành vi của `499cc44`), sau = `7deeea4` cho tracking và `dfd66fd` cho retrieval, `RTX 5060`. CI 95% bootstrap theo video với tracking, theo nhóm query cùng tập video đích với retrieval. Tập test được chạy lần thứ hai chỉ vì sửa bug zoom ở bù chuyển động, không tune lại; chi tiết và caveats ở [STATUS.md §2.9](./STATUS.md).
+15 video dev để chọn cấu hình, 15 video test chạy một lần cho mỗi cấu hình, cộng thêm một lần chạy lại sau khi sửa bug zoom ở bù chuyển động (không tune lại). Trước = `b17c484` (hành vi của `499cc44`), sau = `7deeea4` cho tracking và `dfd66fd` cho retrieval, `RTX 5060`. CI 95% bootstrap theo video với tracking, theo nhóm query cùng tập video đích với retrieval. Chi tiết và caveats ở [STATUS.md §2.9](./STATUS.md).
 
 | Tập test (15 video) | Trước | Sau | Delta [95% CI] | Artifact |
 |---|---|---|---|---|
