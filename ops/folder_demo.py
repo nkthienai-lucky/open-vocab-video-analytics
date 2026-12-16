@@ -63,6 +63,9 @@ SCORE_THRESHOLD = 0.22
 # Bump when the same settings would index different rows, so existing indexes are rebuilt.
 # 2: indexing switched to `PipelineConfig.for_open_vocab_search`.
 _MANIFEST_VERSION = 2
+# Camera id prefix of a video's new rows while it is being re-indexed. `scan_videos` skips
+# dot-paths, so no video can have such an id.
+_STAGING_PREFIX = ".reindexing/"
 
 
 class IndexBusyError(RuntimeError):
@@ -154,10 +157,15 @@ def _load_manifest(path: Path) -> dict[str, Any]:
 
 
 def _save_manifest(
-    path: Path, videos_dir: str, settings: dict[str, Any], videos: dict[str, Any]
+    path: Path,
+    videos_dir: str,
+    settings: dict[str, Any],
+    videos: dict[str, Any],
+    stale: dict[str, Any],
 ) -> None:
+    """`videos` are indexed with `settings`; `stale` are still served from an earlier indexing."""
     tmp = path.with_name(path.name + ".tmp")
-    content = {"videos_dir": videos_dir, "settings": settings, "videos": videos}
+    content = {"videos_dir": videos_dir, "settings": settings, "videos": videos, "stale": stale}
     tmp.write_text(json.dumps(content, indent=2), "utf-8")
     os.replace(tmp, path)
 
@@ -212,9 +220,11 @@ def ingest_folder(
     """Bring `index` in line with the videos in `videos_dir`.
 
     A video is skipped if the manifest says it was fully indexed with these settings and its size
-    and mtime have not changed. Rows of every other video (changed, removed, or left half written
-    by an interrupted run) are deleted first. `make_grounder` is only called if there is work,
-    and before anything is deleted, so a detector that cannot load leaves the index as it was.
+    and mtime have not changed. A video that has to be indexed again keeps serving its old rows
+    until its new ones are complete, so an interrupted run leaves every video searchable. Rows of
+    removed videos, and rows left half written by an interrupted first indexing, are deleted.
+    `make_grounder` is only called if there is work, and before anything is deleted, so a detector
+    that cannot load leaves the index as it was.
     """
     manifest_path = index_dir / "manifest.json"
     settings = {
@@ -240,25 +250,32 @@ def ingest_folder(
             f"{index_dir} holds the index of {owner}, not {folder}; "
             "pass another --index-dir or delete this one"
         )
-    recorded: dict[str, Any] = (
-        dict(manifest.get("videos", {})) if manifest.get("settings") == settings else {}
-    )
+    recorded: dict[str, Any] = dict(manifest.get("videos", {}))
+    same_settings = manifest.get("settings") == settings
+    complete: dict[str, Any] = {**dict(manifest.get("stale", {})), **recorded}
     current = scan_videos(videos_dir, log=log)
     done = {
         cam: recorded[cam]
         for cam, path in current.items()
-        if cam in recorded and recorded[cam].get("file") == _file_signature(path)
+        if same_settings and cam in recorded and recorded[cam].get("file") == _file_signature(path)
     }
+    stale = {cam: complete[cam] for cam in current if cam in complete and cam not in done}
     pending = [cam for cam in current if cam not in done]
     grounder = make_grounder() if pending else None
 
     report = IngestReport(reused=sorted(done))
     for cam in index.camera_ids():
-        if cam not in done:
+        if cam in done or cam in stale:
+            continue
+        index.delete_camera(cam)
+        if cam not in current and not cam.startswith(_STAGING_PREFIX):
+            report.removed.append(cam)
+    _save_manifest(manifest_path, folder, settings, done, stale)
+
+    def _drop_old_rows(cam: str) -> None:
+        if stale.pop(cam, None) is not None:
             index.delete_camera(cam)
-            if cam not in current:
-                report.removed.append(cam)
-    _save_manifest(manifest_path, folder, settings, done)
+            _save_manifest(manifest_path, folder, settings, done, stale)
 
     if grounder is None:
         return report
@@ -267,33 +284,46 @@ def ingest_folder(
         log(f"[{number}/{len(pending)}] indexing {cam} ...")
         signature = _file_signature(path)
         if signature is None:
+            _drop_old_rows(cam)
             report.failed[cam] = "file was removed"
             log("      skipped: file was removed")
             continue
+        replacing = cam in stale
+        target = _STAGING_PREFIX + cam if replacing else cam
+        # Old rows of a file that has changed describe frames that no longer exist.
+        file_changed = replacing and stale[cam].get("file") != signature
         started = time.monotonic()
         try:
             frames = _ingest_video(
-                cam, path, index, grounder=grounder, encoder=encoder, prompts=prompts
+                target, path, index, grounder=grounder, encoder=encoder, prompts=prompts
             )
         except Exception as exc:
             if not _is_video_error(exc):
                 raise
-            index.delete_camera(cam)
+            index.delete_camera(target)
+            if file_changed:
+                _drop_old_rows(cam)
             reason = str(exc) if isinstance(exc, AppError) else f"{type(exc).__name__}: {exc}"
             report.failed[cam] = reason
             log(f"      skipped: {reason}")
             continue
         if frames == 0:
+            if file_changed:
+                _drop_old_rows(cam)
             report.failed[cam] = "no decodable frames"
             log("      skipped: no decodable frames")
             continue
         if not path.exists():
-            index.delete_camera(cam)
+            index.delete_camera(target)
+            _drop_old_rows(cam)
             report.failed[cam] = "file was removed while it was being indexed"
             log("      skipped: file was removed while it was being indexed")
             continue
+        if replacing:
+            index.replace_camera(target, cam)
+            stale.pop(cam)
         done[cam] = {"file": signature, "frames": frames}
-        _save_manifest(manifest_path, folder, settings, done)
+        _save_manifest(manifest_path, folder, settings, done, stale)
         report.ingested.append(cam)
         log(f"      {frames} frames in {time.monotonic() - started:.1f} s")
     return report

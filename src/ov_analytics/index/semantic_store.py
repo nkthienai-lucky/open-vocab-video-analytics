@@ -976,6 +976,47 @@ class SemanticVideoIndex:
                 self._gallery.delete_by_uids(uids)
         return len(uids)
 
+    def replace_camera(self, source_cam_id: str, target_cam_id: str) -> None:
+        """Atomically make the rows of `source_cam_id` the only rows of `target_cam_id`.
+
+        Deletes everything indexed under `target_cam_id` and renames everything under
+        `source_cam_id` to it, in one transaction: a reader or a crash sees either the old rows
+        or the new ones. With nothing under `source_cam_id` this just deletes the target.
+        """
+        if source_cam_id == target_cam_id:
+            raise ValueError("source_cam_id and target_cam_id must differ")
+        with self._lock:
+            with self._db.transaction():
+                owned = "SELECT track_uid FROM tracks WHERE cam_id = ?"
+                for table in ("mask_events", "observations"):
+                    self._db.execute(
+                        f"DELETE FROM {table} WHERE track_uid IN ({owned})", (target_cam_id,)
+                    )
+                self._db.execute("DELETE FROM tracks WHERE cam_id = ?", (target_cam_id,))
+                rows = self._db.fetchall(
+                    "SELECT track_uid, track_id FROM tracks WHERE cam_id = ?", (source_cam_id,)
+                )
+                for old_uid, track_id in rows:
+                    old = str(old_uid)
+                    new = _track_uid(target_cam_id, int(track_id), _track_scope(old)[1])
+                    self._db.execute(
+                        """
+                        UPDATE observations SET track_uid = ?, uid = ? || substr(uid, ?)
+                        WHERE track_uid = ?
+                        """,
+                        (new, new, len(old) + 1, old),
+                    )
+                    self._db.execute(
+                        "UPDATE mask_events SET track_uid = ? WHERE track_uid = ?", (new, old)
+                    )
+                    self._db.execute(
+                        "UPDATE tracks SET track_uid = ?, cam_id = ? WHERE track_uid = ?",
+                        (new, target_cam_id, old),
+                    )
+            self._sync_counts_locked()
+            self._gallery.clear()
+            self._rehydrate_gallery_locked()
+
     def get_thumbnail(self, uid: str) -> bytes | None:
         """JPEG stored with observation `uid`, or None. Never substitutes another observation."""
         with self._lock:
