@@ -93,7 +93,10 @@ def main() -> None:
     if args.out is not None:
         report = {
             "split": before["split"],
-            "ci": "95% paired percentile bootstrap, 10000 resamples of video clusters, seed 0",
+            "ci": (
+                "95% paired percentile bootstrap, 10000 resamples of clusters "
+                "(tracking: videos; retrieval: target-video sets), seed 0"
+            ),
             "before": {
                 "artifact": args.before.name,
                 "variant": args.before_variant,

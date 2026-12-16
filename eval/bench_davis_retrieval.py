@@ -306,7 +306,10 @@ def main() -> None:
                 f"target video and IoU >= {IOU_THRESHOLD} between the box of the returned "
                 "observation and the tight box of a target object's GT mask in that frame"
             ),
-            "ci": "95% percentile bootstrap, 10000 resamples of target-video clusters, seed 0",
+            "ci": (
+                "95% percentile bootstrap, 10000 resamples of query groups sharing a "
+                "target-video set, seed 0"
+            ),
             "queries": query_file["authorship"],
         },
         "index": index_stats,
