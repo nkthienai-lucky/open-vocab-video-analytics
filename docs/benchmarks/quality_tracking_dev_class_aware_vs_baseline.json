@@ -1,0 +1,206 @@
+{
+  "split": "dev",
+  "ci": "95% paired percentile bootstrap, 10000 resamples of video clusters, seed 0",
+  "before": {
+    "artifact": "quality_tracking_dev_baseline.json",
+    "variant": "default",
+    "provenance": {
+      "harness": {
+        "sha": "b17c4842bfc7d6be5d8f47deee28c70d7538bbcc",
+        "dirty": false
+      },
+      "ov_analytics": {
+        "sha": "b17c4842bfc7d6be5d8f47deee28c70d7538bbcc",
+        "dirty": false
+      },
+      "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+      "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+    }
+  },
+  "after": {
+    "artifact": "quality_tracking_dev_class_aware.json",
+    "variant": "default",
+    "provenance": {
+      "harness": {
+        "sha": "fcc14b981dc86bb9a0c0946633ad9bd4f01b9cb0",
+        "dirty": false
+      },
+      "ov_analytics": {
+        "sha": "fcc14b981dc86bb9a0c0946633ad9bd4f01b9cb0",
+        "dirty": false
+      },
+      "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+      "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+    }
+  },
+  "deltas": {
+    "L=0": {
+      "recall": {
+        "before": 0.402,
+        "after": 0.402,
+        "delta": 0.0,
+        "delta_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "precision": {
+        "before": 0.5309,
+        "after": 0.5325,
+        "delta": 0.0016,
+        "delta_ci95": [
+          0.0,
+          0.0071
+        ]
+      },
+      "f1": {
+        "before": 0.4575,
+        "after": 0.4581,
+        "delta": 0.0006,
+        "delta_ci95": [
+          0.0,
+          0.0023
+        ]
+      },
+      "fp_per_frame": {
+        "before": 0.7948,
+        "after": 0.7895,
+        "delta": -0.0052,
+        "delta_ci95": [
+          -0.0159,
+          0.0
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "before": 0.4679,
+        "after": 0.4679,
+        "delta": 0.0,
+        "delta_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "mota": {
+        "before": 0.0463,
+        "after": 0.0487,
+        "delta": 0.0023,
+        "delta_ci95": [
+          0.0,
+          0.0084
+        ]
+      }
+    },
+    "L=3": {
+      "recall": {
+        "before": 0.3107,
+        "after": 0.3107,
+        "delta": 0.0,
+        "delta_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "precision": {
+        "before": 0.4529,
+        "after": 0.4545,
+        "delta": 0.0016,
+        "delta_ci95": [
+          0.0,
+          0.0063
+        ]
+      },
+      "f1": {
+        "before": 0.3686,
+        "after": 0.3691,
+        "delta": 0.0005,
+        "delta_ci95": [
+          0.0,
+          0.0021
+        ]
+      },
+      "fp_per_frame": {
+        "before": 0.8398,
+        "after": 0.8346,
+        "delta": -0.0052,
+        "delta_ci95": [
+          -0.0159,
+          0.0
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "before": 0.4679,
+        "after": 0.4679,
+        "delta": 0.0,
+        "delta_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "mota": {
+        "before": -0.065,
+        "after": -0.0627,
+        "delta": 0.0023,
+        "delta_ci95": [
+          0.0,
+          0.0084
+        ]
+      }
+    },
+    "L=6": {
+      "recall": {
+        "before": 0.2522,
+        "after": 0.2522,
+        "delta": 0.0,
+        "delta_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "precision": {
+        "before": 0.4013,
+        "after": 0.4031,
+        "delta": 0.0018,
+        "delta_ci95": [
+          0.0,
+          0.0077
+        ]
+      },
+      "f1": {
+        "before": 0.3098,
+        "after": 0.3103,
+        "delta": 0.0005,
+        "delta_ci95": [
+          0.0,
+          0.0023
+        ]
+      },
+      "fp_per_frame": {
+        "before": 0.8419,
+        "after": 0.8356,
+        "delta": -0.0063,
+        "delta_ci95": [
+          -0.019,
+          0.0
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "before": 2.3397,
+        "after": 2.3397,
+        "delta": 0.0,
+        "delta_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "mota": {
+        "before": -0.1263,
+        "after": -0.1235,
+        "delta": 0.0028,
+        "delta_ci95": [
+          0.0,
+          0.0101
+        ]
+      }
+    }
+  }
+}
