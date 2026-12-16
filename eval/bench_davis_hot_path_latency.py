@@ -62,8 +62,13 @@ def _run_once(
     for name in names:
         sequence = common.load_sequence(name)
         frames = [sequence.read_frame(i) for i in range(len(sequence.frame_paths))]
+        pipeline_overrides = dict(overrides)
+        tracker_overrides = pipeline_overrides.pop("tracker", {})
         config = common.build_pipeline_config(
-            name, lag=0, pipeline_overrides=overrides, tracker_overrides={}
+            name,
+            lag=0,
+            pipeline_overrides=pipeline_overrides,
+            tracker_overrides=tracker_overrides,
         )
         with common.scratch_dir() as tmp:
             index = SemanticVideoIndex(Path(tmp) / "index.sqlite3", max_entries=None)
@@ -107,7 +112,10 @@ def main() -> None:
         type=_parse_config,
         action="append",
         required=True,
-        help="name=<PipelineConfig overrides as JSON>; repeat for several configurations",
+        help=(
+            "name=<PipelineConfig overrides as JSON>, with tracker preset overrides under "
+            "'tracker'; repeat for several configurations"
+        ),
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=3)
