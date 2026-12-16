@@ -1,0 +1,82 @@
+{
+  "benchmark": "HotPathPipeline per-frame latency, OWLv2 + SigLIP 2 vision on TRT FP16",
+  "provenance": {
+    "harness": {
+      "sha": "1b59503b72dab785dadcc80a161a9331b74d26c8",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "1b59503b72dab785dadcc80a161a9331b74d26c8",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "sequences": [
+      "bike-packing",
+      "bmx-trees",
+      "breakdance",
+      "camel",
+      "goat",
+      "gold-fish",
+      "horsejump-high",
+      "india",
+      "judo",
+      "kite-surf",
+      "lab-coat",
+      "mbike-trick",
+      "motocross-jump",
+      "scooter-black",
+      "shooting"
+    ],
+    "frames": "all frames of the 15 dev sequences of split.json, preloaded",
+    "grounding": "synchronous",
+    "embedding": "synchronous",
+    "repeats": 3,
+    "summary": "median over repeats",
+    "configs": {
+      "baseline": {}
+    }
+  },
+  "summary": {
+    "baseline": {
+      "grounding_calls_per_frame": 0.2607,
+      "p50_ms": 5.18,
+      "p95_ms": 33.6,
+      "mean_ms": 11.76,
+      "fps": 85.0
+    }
+  },
+  "runs": {
+    "baseline": [
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.18,
+        "p95_ms": 33.6,
+        "mean_ms": 11.75,
+        "fps": 85.07
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.18,
+        "p95_ms": 33.51,
+        "mean_ms": 11.76,
+        "fps": 85.0
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.2,
+        "p95_ms": 34.1,
+        "mean_ms": 12.08,
+        "fps": 82.8
+      }
+    ]
+  }
+}
