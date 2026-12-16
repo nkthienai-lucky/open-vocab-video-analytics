@@ -19,10 +19,10 @@ import cv2
 from cv_edge_sdk.observability import PrometheusMetricsBuilder
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder
@@ -642,6 +642,17 @@ def create_app(state: ServiceState) -> FastAPI:
             content=mb.render(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
+
+    @app.get(
+        "/api/v1/observations/thumbnail",
+        response_class=Response,
+        responses={200: {"content": {"image/jpeg": {}}}, 404: {}},
+    )
+    async def observation_thumbnail(uid: str) -> Response:
+        jpeg = await run_in_threadpool(state.index.get_thumbnail, uid)
+        if jpeg is None:
+            raise HTTPException(status_code=404, detail="No thumbnail stored for this observation")
+        return Response(content=jpeg, media_type="image/jpeg")
 
     @app.post("/api/v1/query", response_model=QueryResponse)
     async def query_index(payload: NaturalLanguageQuery) -> QueryResponse:

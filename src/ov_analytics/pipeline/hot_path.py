@@ -84,6 +84,18 @@ class HotPathSummary:
 
 _Box = tuple[float, float, float, float]
 
+_THUMBNAIL_MAX_SIDE_PX = 320
+
+
+def _encode_thumbnail(crop_bgr: np.ndarray) -> bytes | None:
+    h, w = crop_bgr.shape[:2]
+    scale = _THUMBNAIL_MAX_SIDE_PX / float(max(h, w))
+    if scale < 1.0:
+        size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+        crop_bgr = cv2.resize(crop_bgr, size, interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", crop_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return buf.tobytes() if ok else None
+
 
 def _match_tracks_to_source_boxes(
     tracks: Sequence[TrackOutput],
@@ -460,6 +472,11 @@ class HotPathPipeline:
         full[1, 2] /= float(sy)
         return full
 
+    def _thumbnails_for(self, crops: Sequence[np.ndarray]) -> list[bytes | None]:
+        if not self.config.store_thumbnails:
+            return [None] * len(crops)
+        return [_encode_thumbnail(crop) for crop in crops]
+
     def _upsert_observations(self, items: Sequence[ObservationBatchItem]) -> int:
         # Bound at write time: lazily loaded encoders only know their revision after encoding.
         identity = encoder_identity(self._encoder) if items else None
@@ -495,12 +512,14 @@ class HotPathPipeline:
                 bbox_xyxy=box,
                 conf=trk.conf,
                 embedding=emb,
+                thumbnail_jpeg=thumb,
             )
-            for trk, box, lbl, emb in zip(
+            for trk, box, lbl, emb, thumb in zip(
                 selected_tracks,
                 job.obs_boxes or [t.xyxy for t in selected_tracks],
                 job.class_labels,
                 embeddings,
+                self._thumbnails_for(job.selected_crops),
                 strict=True,
             )
         ]
@@ -989,9 +1008,14 @@ class HotPathPipeline:
                             bbox_xyxy=box,
                             conf=trk.conf,
                             embedding=emb,
+                            thumbnail_jpeg=thumb,
                         )
-                        for trk, box, emb in zip(
-                            selected_tracks, obs_boxes, embeddings, strict=True
+                        for trk, box, emb, thumb in zip(
+                            selected_tracks,
+                            obs_boxes,
+                            embeddings,
+                            self._thumbnails_for(selected_crops),
+                            strict=True,
                         )
                     ]
                     indexed_count = self._upsert_observations(batch_items)

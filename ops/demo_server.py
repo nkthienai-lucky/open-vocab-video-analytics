@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Annotated, Any
@@ -20,7 +19,7 @@ from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
 from fastapi import Body, HTTPException
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse
 
 from ov_analytics.adapters import (
     BaseEmbeddingEncoder,
@@ -368,7 +367,7 @@ class SwitchableLoopingSource:
 
 
 class AnnotatedDemoHotPathPipeline(HotPathPipeline):
-    """HotPathPipeline subclass drawing tracked boxes + HUD onto LiveFrameHub & caching crops."""
+    """HotPathPipeline subclass drawing tracked boxes + HUD onto LiveFrameHub."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._demo_live_hub: LiveFrameHub = kwargs.pop("live_hub")
@@ -376,7 +375,6 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
         kwargs["publish_jpeg"] = False
         super().__init__(*args, **kwargs)
         self._demo_lock = threading.RLock()
-        self._crops: OrderedDict[tuple[int, int], bytes] = OrderedDict()
         self._latest_frame: np.ndarray | None = None
         self._latest_boxes: list[tuple[int, str, tuple[float, float, float, float], float]] = []
 
@@ -430,15 +428,6 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
             )
             active_boxes.append((trk.track_id, label, trk.xyxy, trk.conf))
 
-            if res.ran_grounder and trk.time_since_update == 0 and (x2 - x1) > 4 and (y2 - y1) > 4:
-                crop = frame.frame_bgr[y1:y2, x1:x2]
-                ok_c, buf_c = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-                if ok_c:
-                    with self._demo_lock:
-                        self._crops[(trk.track_id, frame.ts_ms)] = buf_c.tobytes()
-                        while len(self._crops) > 12000:
-                            self._crops.popitem(last=False)
-
         with self._demo_lock:
             self._latest_frame = frame.frame_bgr.copy()
             self._latest_boxes = active_boxes
@@ -477,16 +466,6 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
             jpeg_bytes=jpeg_bytes,
         )
         return res
-
-    def get_crop_jpeg(self, track_id: int, ts_ms: int) -> bytes | None:
-        with self._demo_lock:
-            exact = self._crops.get((track_id, ts_ms))
-            if exact is not None:
-                return exact
-            for (tid, _ts), jpg in reversed(self._crops.items()):
-                if tid == track_id:
-                    return jpg
-            return None
 
     def latest_frame_and_box(
         self,
@@ -823,7 +802,7 @@ _DASHBOARD_HTML = """<!doctype html>
         card.className = 'mcard';
 
         const img = document.createElement('img');
-        img.src = '/api/demo/crop/' + encodeURIComponent(tid) + '/' + encodeURIComponent(ts);
+        img.src = '/api/v1/observations/thumbnail?uid=' + encodeURIComponent(m.uid);
         img.alt = String(m.class_label ?? '');
         card.appendChild(img);
 
@@ -1004,6 +983,7 @@ def main() -> None:
             keyframe_interval=5,
             max_crops_per_keyframe=6,
             async_grounding=not args.no_async_grounding,
+            store_thumbnails=True,
         )
         probe = NvmlGpuProbe(device_index=0)
         gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
@@ -1143,13 +1123,6 @@ def main() -> None:
                 "mask_mb": gov.resident_mb_for("mask"),
                 "vlm_mb": gov.resident_mb_for("vlm"),
             }
-
-        @app.get("/api/demo/crop/{track_id}/{ts_ms}")
-        def demo_crop(track_id: int, ts_ms: int) -> Response:
-            jpg = pipeline.get_crop_jpeg(track_id, ts_ms)
-            if jpg is None:
-                raise HTTPException(status_code=404, detail="Crop thumbnail not cached")
-            return Response(content=jpg, media_type="image/jpeg")
 
         @app.post("/api/demo/segment")
         def demo_segment() -> dict[str, Any]:

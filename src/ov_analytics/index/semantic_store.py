@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS observations (
     class_label TEXT,
     embedding BLOB,
     encoder_model TEXT,
-    encoder_revision TEXT
+    encoder_revision TEXT,
+    thumbnail BLOB
 );
 CREATE TABLE IF NOT EXISTS index_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT
@@ -159,6 +160,8 @@ class ObservationBatchItem:
     bbox_xyxy: tuple[float, float, float, float]
     conf: float
     embedding: np.ndarray
+    # JPEG of the pixels `embedding` was computed from, if the caller wants to show the hit later.
+    thumbnail_jpeg: bytes | None = None
 
 
 class SemanticVideoIndex:
@@ -296,6 +299,8 @@ class SemanticVideoIndex:
                 self._db.execute("ALTER TABLE observations ADD COLUMN encoder_model TEXT")
             if "encoder_revision" not in columns:
                 self._db.execute("ALTER TABLE observations ADD COLUMN encoder_revision TEXT")
+            if "thumbnail" not in columns:
+                self._db.execute("ALTER TABLE observations ADD COLUMN thumbnail BLOB")
             if self._db.fetchone("SELECT 1 FROM index_runs LIMIT 1") is None:
                 has_rows = self._db.fetchone(
                     """
@@ -675,8 +680,8 @@ class SemanticVideoIndex:
                         """
                         INSERT OR REPLACE INTO observations (
                             uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf,
-                            class_label, embedding, encoder_model, encoder_revision
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            class_label, embedding, encoder_model, encoder_revision, thumbnail
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             obs_uid,
@@ -691,6 +696,7 @@ class SemanticVideoIndex:
                             item.class_label,
                             _embedding_to_blob(emb_arr),
                             *(self._encoder_key or (None, None)),
+                            item.thumbnail_jpeg,
                         ),
                     )
                 evicted_uids, trk_deleted = self._enforce_observation_retention_sql_locked(
@@ -933,6 +939,47 @@ class SemanticVideoIndex:
                 break
         return deduped
 
+    def get_thumbnail(self, uid: str) -> bytes | None:
+        """JPEG stored with observation `uid`, or None. Never substitutes another observation."""
+        with self._lock:
+            row = self._db.fetchone("SELECT thumbnail FROM observations WHERE uid = ?", (uid,))
+        if row is None or row[0] is None:
+            return None
+        return bytes(row[0])
+
+    def _with_observation_details_locked(self, matches: list[QueryMatch]) -> list[QueryMatch]:
+        """Attach frame, box and track span to the final matches (at most `top_k` rows)."""
+        if not matches:
+            return matches
+        placeholders = ",".join("?" for _ in matches)
+        rows = self._db.fetchall(
+            f"""
+            SELECT o.uid, o.frame_idx, o.x1, o.y1, o.x2, o.y2, t.first_ts_ms, t.last_ts_ms
+            FROM observations AS o
+            JOIN tracks AS t ON t.track_uid = o.track_uid
+            WHERE o.uid IN ({placeholders})
+            """,
+            [m.uid for m in matches],
+        )
+        by_uid = {str(r[0]): r for r in rows}
+        out: list[QueryMatch] = []
+        for match in matches:
+            row = by_uid.get(match.uid)
+            if row is None:
+                out.append(match)
+                continue
+            out.append(
+                match.model_copy(
+                    update={
+                        "frame_idx": int(row[1]),
+                        "bbox_xyxy": (float(row[2]), float(row[3]), float(row[4]), float(row[5])),
+                        "track_t_start_ms": int(row[6]),
+                        "track_t_end_ms": int(row[7]),
+                    }
+                )
+            )
+        return out
+
     def query(
         self,
         q: NaturalLanguageQuery,
@@ -976,7 +1023,7 @@ class SemanticVideoIndex:
                 lexical_logit_boost=self._lexical_logit_boost,
             )
             if not q.deduplicate_tracks:
-                return matches[: q.top_k]
+                return self._with_observation_details_locked(matches[: q.top_k])
             deduped = self._deduplicate_by_track(matches, q.top_k)
             # If one track dominated the bounded over-fetch, expand once to full gallery.
             if not aggregate and len(deduped) < q.top_k and len(hits) == fetch_k < gallery_len:
@@ -999,7 +1046,7 @@ class SemanticVideoIndex:
                     lexical_logit_boost=self._lexical_logit_boost,
                 )
                 deduped = self._deduplicate_by_track(full_matches, q.top_k)
-            return deduped
+            return self._with_observation_details_locked(deduped)
 
     def close(self) -> None:
         with self._lock:

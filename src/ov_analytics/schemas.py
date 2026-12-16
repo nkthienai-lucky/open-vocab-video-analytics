@@ -314,6 +314,12 @@ class QueryMatch(_StrictModel):
     t_end_ms: int = Field(ge=0)
     raw_cosine: float
     calibrated_score: float = Field(ge=0.0, le=1.0)
+    # `t_start_ms`/`t_end_ms` above are the timestamp of the scored observation. These locate it
+    # in its frame and give the first and last indexed sighting of its track.
+    frame_idx: int | None = None
+    bbox_xyxy: tuple[float, float, float, float] | None = None
+    track_t_start_ms: int | None = None
+    track_t_end_ms: int | None = None
 
     @field_validator("track_id", "run_id", "t_start_ms", "t_end_ms", mode="before")
     @classmethod
@@ -430,6 +436,9 @@ class PipelineConfig(_StrictModel):
     class_aware_tracks: StrictBool = False
     # Move late async detections by the optical flow inside each box, not only by camera motion.
     async_object_motion: StrictBool = False
+    # Persist a small JPEG of every embedded crop with its observation, for result thumbnails.
+    # Off by default: it puts pixels from the video into the index database.
+    store_thumbnails: StrictBool = False
 
     @field_validator("cam_id")
     @classmethod
