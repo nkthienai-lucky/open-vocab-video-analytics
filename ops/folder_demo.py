@@ -213,8 +213,15 @@ def ingest_folder(
     }
     folder = str(videos_dir.expanduser().resolve())
     manifest = _load_manifest(manifest_path)
-    owner = manifest.get("videos_dir", folder)
-    if owner != folder:
+    owner = manifest.get("videos_dir")
+    if owner is None:
+        # The manifest is written before the first row, so rows without one are not ours.
+        if index.camera_ids():
+            raise IndexFolderMismatchError(
+                f"{index_dir} already contains an index that this demo did not create; "
+                "pass an empty --index-dir"
+            )
+    elif owner != folder:
         raise IndexFolderMismatchError(
             f"{index_dir} holds the index of {owner}, not {folder}; "
             "pass another --index-dir or delete this one"

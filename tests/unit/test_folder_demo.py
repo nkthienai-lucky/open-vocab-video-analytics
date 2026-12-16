@@ -431,3 +431,44 @@ def test_loopback_server_only_answers_to_loopback_host_names(
     with TestClient(app) as client:
         response = client.get("/api/demo/library", headers={"host": host_header})
     assert response.status_code == status
+
+
+@pytest.mark.parametrize(
+    "manifest", [None, "{}", '{"videos": {}}'], ids=["no-manifest", "empty", "no-owner"]
+)
+def test_an_index_this_demo_did_not_create_is_refused(
+    videos: Path, tmp_path: Path, manifest: str | None
+) -> None:
+    index_dir = tmp_path / "someone-elses"
+    index = folder_demo.open_index(index_dir, embedding_dim=8)
+    emb = np.eye(8, dtype=np.float32)[0]
+    index.upsert_observations_batch(
+        [
+            ObservationBatchItem(1, f"cam-{n % 4}", "car", n, n * 40, (0, 0, 9, 9), 0.9, emb)
+            for n in range(100)
+        ]
+    )
+    index.close()
+    if manifest is not None:
+        (index_dir / "manifest.json").write_text(manifest)
+
+    with pytest.raises(folder_demo.IndexFolderMismatchError, match="did not create"):
+        _ingest(videos, index_dir)
+    assert _snapshot(index_dir) == (["cam-0", "cam-1", "cam-2", "cam-3"], 100)
+
+
+def test_a_run_interrupted_during_its_very_first_video_can_be_resumed(
+    videos: Path, tmp_path: Path
+) -> None:
+    _ingest(videos, tmp_path / "clean")
+    expected = _snapshot(tmp_path / "clean")
+
+    index_dir = tmp_path / "idx"
+    with pytest.raises(KeyboardInterrupt):
+        _ingest(videos, index_dir, grounder=_Grounder(fail_after=3))
+    cams, _ = _snapshot(index_dir)
+    assert cams == ["a.mp4"], "rows must exist, or this does not exercise the ownership check"
+
+    report, _ = _ingest(videos, index_dir)
+    assert report.ingested == ["a.mp4", "trip/b.MP4"]
+    assert _snapshot(index_dir) == expected
