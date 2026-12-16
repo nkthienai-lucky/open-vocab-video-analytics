@@ -136,3 +136,65 @@ def test_bench_refuses_to_overwrite_an_existing_artifact(
         bench.main()
     assert "will not be overwritten" in capsys.readouterr().err
     assert existing.read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.parametrize("vocab", ["full", "oracle-matched"])
+def test_full_and_oracle_matched_modes_differ_only_in_prompted_categories(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, vocab: str
+) -> None:
+    import cv2
+
+    from eval import bench_m2_grounding_siglip2 as bench
+    from ov_analytics.eval_metrics import LvisAnnotation, LvisCategory, LvisImageInfo
+
+    cats = {i: LvisCategory(id=i, name=f"thing_{i}", frequency="f") for i in range(1, 61)}
+    images = [LvisImageInfo(id=7, pos_category_ids=frozenset({3}), neg_category_ids=frozenset({5}))]
+    annotations = [LvisAnnotation(image_id=7, category_id=3, bbox_xywh=(10.0, 10.0, 20.0, 20.0))]
+    img_path = tmp_path / "7.png"
+    cv2.imwrite(str(img_path), np.full((64, 64, 3), 9, dtype=np.uint8))
+
+    calls: list[list[str]] = []
+
+    class _FakeAdapter:
+        model_id = "fake"
+        last_peak_vram_mb = None
+
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def score_vocabulary(
+            self, _frame: np.ndarray, prompts: Sequence[str]
+        ) -> tuple[np.ndarray, np.ndarray]:
+            calls.append(list(prompts))
+            scores = np.array([[0.9 if p == "thing 3" else 0.0 for p in prompts]])
+            return np.array([[10.0, 10.0, 30.0, 30.0]]), scores
+
+        def unload(self) -> None:
+            pass
+
+    monkeypatch.setattr(bench, "Owlv2Adapter", _FakeAdapter)
+    out = bench._bench_owlv2_full_vocab(
+        cats=cats,
+        images=images,
+        image_paths={7: img_path},
+        annotations=annotations,
+        governor=types.SimpleNamespace(evict_tier=lambda _t: None),  # type: ignore[arg-type]
+        probe=types.SimpleNamespace(used_vram_mb=lambda: 0),  # type: ignore[arg-type]
+        score_threshold=0.001,
+        nms_iou=0.5,
+        max_dets=300,
+        chunk_size=64,
+        vocab=vocab,
+        seed=42,
+    )
+
+    per_image = calls[-1]
+    if vocab == "full":
+        assert len(per_image) == 60
+    else:
+        assert len(per_image) == 20
+        assert per_image[:2] == ["thing 3", "thing 5"]  # positives, then negatives
+    assert out["vocabulary"] == vocab
+    assert out["mean_prompted_categories_per_image"] == len(per_image)
+    # The category id mapping survives the per-image prompt subset.
+    assert out["ap"] == pytest.approx(1.0)

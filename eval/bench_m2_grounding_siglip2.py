@@ -1,14 +1,17 @@
 """Real RTX 5060 benchmark for Grounding-DINO-Tiny, OWLv2, and SigLIP 2 + VectorGallery.
 
-Two grounding protocols, selected with `--vocab`:
+Three grounding protocols, selected with `--vocab`:
 
 * `oracle` (default): each image is prompted with its ground-truth positive categories plus
   negatives/distractors (~20 prompts). This is the protocol behind the committed
   `m2_grounding_siglip2_benchmark.json`. Its AP is NOT comparable to standard LVIS AP.
 * `full`: OWLv2 only, every image is prompted with all LVIS v1 categories, low score threshold,
   per-class NMS and top-300 detections per image.
+* `oracle-matched`: the control for `full`. Same model call, threshold, NMS and detection cap,
+  but each image is prompted with the `oracle` candidate categories. `full` minus
+  `oracle-matched` is the cost of the vocabulary; `full` minus `oracle` is not.
 
-Both use the same seeded image subset and the repo's NumPy federated AP (not lvis-api).
+All use the same seeded image subset and the repo's NumPy federated AP (not lvis-api).
 Existing output files are never overwritten; pass a new `--out`.
 """
 
@@ -46,6 +49,7 @@ from ov_analytics.schemas import VramBudgetConfig
 DEFAULT_OUT_PATHS = {
     "oracle": Path("docs/benchmarks/m2_grounding_siglip2_benchmark.json"),
     "full": Path("docs/benchmarks/m2_lvis_owlv2_full_vocab.json"),
+    "oracle-matched": Path("docs/benchmarks/m2_lvis_owlv2_oracle_matched.json"),
 }
 LVIS_VAL_URL = "https://dl.fbaipublicfiles.com/LVIS/lvis_v1_val.json.zip"
 DEFAULT_COCO_VAL_DIR = Path(
@@ -198,6 +202,21 @@ def _load_stratified_lvis_minival(
     return cats, selected_infos, selected_paths, selected_anns
 
 
+def _oracle_candidate_ids(
+    img_info: LvisImageInfo, cats: dict[int, LvisCategory], rng: random.Random
+) -> list[int]:
+    """Ground-truth positives first, then negatives, padded with random distractors to 20."""
+    # Prioritize positive categories first so cap[:30] never drops GT classes.
+    pos_ids = sorted(img_info.pos_category_ids & cats.keys())
+    neg_ids = sorted((img_info.neg_category_ids & cats.keys()) - set(pos_ids))
+    cand_ids = pos_ids + neg_ids
+    if len(cand_ids) < 20:
+        used_set = set(cand_ids)
+        extras = [cid for cid in sorted(cats.keys()) if cid not in used_set]
+        cand_ids.extend(rng.sample(extras, min(20 - len(cand_ids), len(extras))))
+    return cand_ids[: max(30, len(pos_ids))]
+
+
 def _bench_grounder(
     name: str,
     adapter: GroundingDinoAdapter | Owlv2Adapter,
@@ -212,7 +231,6 @@ def _bench_grounder(
     seed: int = 42,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
-    all_cat_ids = sorted(cats.keys())
     preds: list[LvisPrediction] = []
     latencies_ms: list[float] = []
     prompt_counts: list[int] = []
@@ -228,15 +246,7 @@ def _bench_grounder(
         if frame_bgr is None:
             continue
 
-        # Prioritize positive categories first so cap[:30] never drops GT classes.
-        pos_ids = sorted(img_info.pos_category_ids & cats.keys())
-        neg_ids = sorted((img_info.neg_category_ids & cats.keys()) - set(pos_ids))
-        cand_ids = pos_ids + neg_ids
-        if len(cand_ids) < 20:
-            used_set = set(cand_ids)
-            extras = [cid for cid in all_cat_ids if cid not in used_set]
-            cand_ids.extend(rng.sample(extras, min(20 - len(cand_ids), len(extras))))
-        cand_ids = cand_ids[: max(30, len(pos_ids))]
+        cand_ids = _oracle_candidate_ids(img_info, cats, rng)
 
         prompt_to_cid: dict[str, int] = {}
         prompts: list[str] = []
@@ -311,10 +321,14 @@ def _bench_owlv2_full_vocab(
     nms_iou: float,
     max_dets: int,
     chunk_size: int,
+    vocab: str = "full",
+    seed: int = 42,
 ) -> dict[str, Any]:
-    cat_ids = sorted(cats)
-    prompts = [cats[cid].name.replace("_", " ").strip() for cid in cat_ids]
-    num_chunks = -(-len(prompts) // chunk_size)
+    all_cat_ids = sorted(cats)
+    all_prompts = [cats[cid].name.replace("_", " ").strip() for cid in all_cat_ids]
+    prompt_of = dict(zip(all_cat_ids, all_prompts, strict=True))
+    rng = random.Random(seed)
+    num_chunks = -(-len(all_prompts) // chunk_size)
     if num_chunks > 64:
         raise ValueError(
             f"{num_chunks} prompt chunks do not fit the adapter's 64-entry text-embedding cache; "
@@ -324,13 +338,14 @@ def _bench_owlv2_full_vocab(
     adapter = Owlv2Adapter(governor=governor, max_prompts_per_call=chunk_size)
     # First call loads weights and encodes all category prompts; later images hit the cache.
     t_warm = time.perf_counter()
-    adapter.score_vocabulary(np.zeros((64, 64, 3), dtype=np.uint8), prompts)
+    adapter.score_vocabulary(np.zeros((64, 64, 3), dtype=np.uint8), all_prompts)
     load_and_text_encode_ms = (time.perf_counter() - t_warm) * 1000.0
 
     preds: list[LvisPrediction] = []
     infer_ms: list[float] = []
     post_ms: list[float] = []
     dets_per_image: list[int] = []
+    prompted_per_image: list[int] = []
     peak_nvml_mb = probe.used_vram_mb()
     peak_torch_mb = 0.0
 
@@ -338,6 +353,13 @@ def _bench_owlv2_full_vocab(
         frame_bgr = cv2.imread(str(image_paths[img_info.id]))
         if frame_bgr is None:
             raise RuntimeError(f"Failed to read {image_paths[img_info.id]}")
+
+        if vocab == "full":
+            cat_ids, prompts = all_cat_ids, all_prompts
+        else:
+            cat_ids = _oracle_candidate_ids(img_info, cats, rng)
+            prompts = [prompt_of[cid] for cid in cat_ids]
+        prompted_per_image.append(len(prompts))
 
         t0 = time.perf_counter()
         boxes, scores = adapter.score_vocabulary(frame_bgr, prompts)
@@ -365,7 +387,7 @@ def _bench_owlv2_full_vocab(
                 )
             )
         if done % 10 == 0 or done == len(images):
-            print(f"[full-vocab] {done}/{len(images)} images", flush=True)
+            print(f"[{vocab}] {done}/{len(images)} images", flush=True)
 
     eval_res = compute_lvis_ap(
         categories=list(cats.values()),
@@ -380,10 +402,10 @@ def _bench_owlv2_full_vocab(
     return {
         "model_id": adapter.model_id,
         "precision": "bf16",
-        "vocabulary": "full",
-        "num_prompted_categories": len(prompts),
+        "vocabulary": vocab,
+        "num_categories": len(all_prompts),
+        "mean_prompted_categories_per_image": round(float(np.mean(prompted_per_image)), 2),
         "prompt_chunk_size": chunk_size,
-        "prompt_chunks_per_image": num_chunks,
         "score_threshold": score_threshold,
         "per_class_nms_iou": nms_iou,
         "max_dets_per_image": max_dets,
@@ -414,17 +436,16 @@ def _git_revision() -> dict[str, Any]:
     }
 
 
-def _bench_siglip2_retrieval(
-    *,
+def _select_retrieval_crops(
     cats: dict[int, LvisCategory],
     image_paths: dict[int, Path],
     annotations: list[LvisAnnotation],
-    governor: VramBudgetGovernor,
-    probe: NvmlGpuProbe,
     max_crops: int = 250,
-) -> dict[str, Any]:
+) -> tuple[list[np.ndarray], list[str], list[int]]:
+    """First `max_crops` eligible GT-box crops with their labels and source image ids."""
     crops: list[np.ndarray] = []
     crop_labels: list[str] = []
+    crop_image_ids: list[int] = []
     img_cache: dict[int, np.ndarray] = {}
 
     for ann in annotations:
@@ -450,6 +471,21 @@ def _bench_siglip2_retrieval(
             continue
         crops.append(img[y1:y2, x1:x2])
         crop_labels.append(cats[ann.category_id].name.replace("_", " ").strip())
+        crop_image_ids.append(ann.image_id)
+
+    return crops, crop_labels, crop_image_ids
+
+
+def _bench_siglip2_retrieval(
+    *,
+    cats: dict[int, LvisCategory],
+    image_paths: dict[int, Path],
+    annotations: list[LvisAnnotation],
+    governor: VramBudgetGovernor,
+    probe: NvmlGpuProbe,
+    max_crops: int = 250,
+) -> dict[str, Any]:
+    crops, crop_labels, _ = _select_retrieval_crops(cats, image_paths, annotations, max_crops)
 
     encoder = Siglip2Encoder(governor=governor, batch_size=32)
     # Warm up model load + CUDA kernels before timing crop/text encoding.
@@ -526,7 +562,7 @@ def main() -> None:
     parser.add_argument("--lvis-dir", type=Path, default=Path("data/raw/lvis"))
     parser.add_argument("--num-images", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--vocab", choices=("oracle", "full"), default="oracle")
+    parser.add_argument("--vocab", choices=("oracle", "full", "oracle-matched"), default="oracle")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--score-threshold", type=float, default=0.001, help="full mode only")
     parser.add_argument("--nms-iou", type=float, default=0.5, help="full mode only")
@@ -549,7 +585,7 @@ def main() -> None:
     probe = NvmlGpuProbe(device_index=0)
     governor = VramBudgetGovernor(VramBudgetConfig(), probe=probe)
 
-    if args.vocab == "full":
+    if args.vocab != "oracle":
         full_report = {
             "git": _git_revision(),
             "hardware": {
@@ -577,6 +613,8 @@ def main() -> None:
                 nms_iou=args.nms_iou,
                 max_dets=args.max_dets,
                 chunk_size=args.chunk_size,
+                vocab=args.vocab,
+                seed=args.seed,
             ),
         }
         out_path.parent.mkdir(parents=True, exist_ok=True)
