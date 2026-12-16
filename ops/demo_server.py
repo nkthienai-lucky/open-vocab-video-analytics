@@ -6,6 +6,7 @@ import argparse
 import base64
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -952,7 +953,37 @@ def main() -> None:
     parser.add_argument("--no-trt-siglip2", action="store_true")
     parser.add_argument("--no-async-grounding", action="store_true")
     parser.add_argument("--vn-traffic-src", type=Path, default=DEFAULT_VN_TRAFFIC_SRC)
+    parser.add_argument(
+        "--videos",
+        type=Path,
+        help="search your own videos instead of running the live scenario demo",
+    )
+    parser.add_argument(
+        "--prompts",
+        help="with --videos: comma-separated labels the detector looks for while indexing",
+    )
+    parser.add_argument(
+        "--index-dir",
+        type=Path,
+        help="with --videos: where to keep the index (default: data/demo-index/<folder>-<hash>)",
+    )
     args = parser.parse_args()
+
+    if args.videos is not None:
+        if str(PROJECT_ROOT) not in sys.path:
+            sys.path.insert(0, str(PROJECT_ROOT))
+        from ops import folder_demo
+
+        prompts = tuple(p.strip() for p in (args.prompts or "").split(",") if p.strip())
+        raise SystemExit(
+            folder_demo.run(
+                args.videos,
+                host=args.host,
+                port=args.port,
+                prompts=prompts or folder_demo.DEFAULT_PROMPTS,
+                index_dir=args.index_dir,
+            )
+        )
 
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="ov_demo_")
     index: SemanticVideoIndex | None = None

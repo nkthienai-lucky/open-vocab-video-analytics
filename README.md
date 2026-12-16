@@ -7,6 +7,27 @@
 
 ---
 
+## Quick Start: search your own videos
+
+You need Linux (or WSL2), an NVIDIA GPU with a driver that supports CUDA 12.8, `git` and [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone https://github.com/nkthienai-lucky/open-vocab-video-analytics
+cd open-vocab-video-analytics
+uv run --extra gpu python ops/demo_server.py --videos /path/to/your/videos
+```
+
+When it prints `open http://127.0.0.1:8088`, open that page and type an English query. Each result shows the crop that was matched, the file, the time range in which the object was indexed and the time of the best match.
+
+- **First run downloads:** Python 3.12 if missing, the packages in the `gpu` extra (PyTorch cu128 and others, several GB), and two Apache-2.0 models from Hugging Face into `~/.cache/huggingface`: [`google/owlv2-base-patch16-ensemble`](https://huggingface.co/google/owlv2-base-patch16-ensemble) (~620 MB) and [`google/siglip2-base-patch16-224`](https://huggingface.co/google/siglip2-base-patch16-224) (~1.5 GB). No TensorRT engines or datasets are needed.
+- **The index is persistent.** It lives in `data/demo-index/<folder>-<hash>/` inside this repo (gitignored), never in your folder, and includes small JPEG crops of the indexed objects. Running the same command again only indexes new or changed files; delete that directory to start over.
+- **What is searchable:** the detector looks for `person, car, bus, truck, motorcycle, bicycle, dog, cat, horse, cow, bird, boat, airplane, train, animal` and search ranks the objects it found. For other objects pass `--prompts "forklift, helmet, person"` (changing the prompts re-indexes the folder).
+- **Limits:** search always returns the nearest objects, even when nothing in the videos matches. Time ranges span the first to the last indexed sighting of a track; a track is sampled, and one object can be split into several tracks. Indexing runs before the page opens, so start with a few short clips.
+
+`--port` changes the port. Without `--videos` the same script starts the older live scenario demo (section 3).
+
+---
+
 ## 1. Tổng quan Kiến trúc (3-Tier Fast-Slow Cascade + VRAM Budget Governor)
 
 `open-vocab-video-analytics` giải quyết bài toán truy vấn video bằng ngôn ngữ tự nhiên (natural-language retrieval), phát hiện/theo dõi mặt nạ vật thể từ vựng mở (open-vocab grounding & referring mask tracking) và xác minh sự kiện ngữ nghĩa bằng Small VLM trên phần cứng edge **1 GPU RTX 5060 (`8151 MiB` VRAM, Blackwell `sm_120`)**, với kiến trúc **3-Tier Fast-Slow Cascade** điều phối bởi **`VramBudgetGovernor`**:
@@ -127,6 +148,7 @@ Phần cải thiện đến từ bù chuyển động vật thể cho detection 
   ```
 
 - **Thay đổi API ở `/api/v1/query` (`run_id`, định dạng `uid`):** mỗi phần tử `matches[]` có thêm trường `run_id` (int, `>= 0`). Một track được định danh bằng bộ ba `(run_id, cam_id, track_id)`; `track_id` một mình có thể lặp lại sau khi restart. `uid` nên được coi là chuỗi opaque: run `0` giữ dạng cũ `cam:track:frame`, các run sau có dạng `cam:track~run:frame`. Một *run* là phiên ghi của **một instance `SemanticVideoIndex`**: hai instance không trộn track với nhau, nhưng nhiều pipeline dùng chung một instance thì chung run và `track_id` cùng camera vẫn có thể trùng. Embedding chỉ được trả về cho đúng encoder đã tạo ra nó (model id + revision).
+- **Moment trong kết quả query:** `matches[]` có thêm `frame_idx`, `bbox_xyxy` (của observation được chấm điểm) và `track_t_start_ms` / `track_t_end_ms` (lần index đầu và cuối của track); `t_start_ms` / `t_end_ms` giữ nguyên nghĩa là timestamp của observation đó. Với `PipelineConfig.store_thumbnails=True` (mặc định tắt), `GET /api/v1/observations/thumbnail?uid=...` trả JPEG của đúng crop đã được embed, hoặc `404`; không thay bằng crop khác của track.
 
 ---
 

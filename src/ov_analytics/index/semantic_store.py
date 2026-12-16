@@ -939,6 +939,34 @@ class SemanticVideoIndex:
                 break
         return deduped
 
+    def camera_ids(self) -> list[str]:
+        """Sorted ids of the cameras (or files) that have at least one indexed track."""
+        with self._lock:
+            rows = self._db.fetchall("SELECT DISTINCT cam_id FROM tracks ORDER BY cam_id")
+        return [str(r[0]) for r in rows]
+
+    def delete_camera(self, cam_id: str) -> int:
+        """Delete every track, observation and mask event of `cam_id`, across all runs.
+
+        Returns the number of observations deleted.
+        """
+        with self._lock:
+            with self._db.transaction():
+                owned = "SELECT track_uid FROM tracks WHERE cam_id = ?"
+                rows = self._db.fetchall(
+                    f"SELECT uid FROM observations WHERE track_uid IN ({owned})", (cam_id,)
+                )
+                uids = [str(r[0]) for r in rows]
+                self._db.execute(f"DELETE FROM mask_events WHERE track_uid IN ({owned})", (cam_id,))
+                self._db.execute(
+                    f"DELETE FROM observations WHERE track_uid IN ({owned})", (cam_id,)
+                )
+                self._db.execute("DELETE FROM tracks WHERE cam_id = ?", (cam_id,))
+            self._sync_counts_locked()
+            if uids:
+                self._gallery.delete_by_uids(uids)
+        return len(uids)
+
     def get_thumbnail(self, uid: str) -> bytes | None:
         """JPEG stored with observation `uid`, or None. Never substitutes another observation."""
         with self._lock:
