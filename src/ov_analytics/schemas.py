@@ -428,6 +428,8 @@ class PipelineConfig(_StrictModel):
     # Disable cross-class matching in the tracker. With it on, the spawn guard and duplicate
     # suppression treat overlapping boxes of any two labels as one object (rider and horse).
     class_aware_tracks: StrictBool = False
+    # Move late async detections by the optical flow inside each box, not only by camera motion.
+    async_object_motion: StrictBool = False
 
     @field_validator("cam_id")
     @classmethod

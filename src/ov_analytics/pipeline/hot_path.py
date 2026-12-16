@@ -30,6 +30,7 @@ from ov_analytics.index.semantic_store import (
 )
 from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker, EmbedIndexJob
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
+from ov_analytics.pipeline.object_motion import compensate_object_motion
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
 from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
@@ -704,6 +705,10 @@ class HotPathPipeline:
                         source_frame_idx=async_res.frame_idx,
                         frame_wh=(w, h),
                     )
+                    if self.config.async_object_motion and async_res.frame_bgr is not None:
+                        warped_dets = compensate_object_motion(
+                            async_res.frame_bgr, frame.frame_bgr, async_res.detections, warped_dets
+                        )
                     raw_dets = [
                         RawDetection(
                             xyxy=det_box,
