@@ -93,6 +93,8 @@ class StreamStatusResponse(_StrictApiModel):
     embeddings_indexed: int = 0
     last_frame_idx: int | None = None
     last_ts_ms: int | None = None
+    last_frame_age_sec: float | None = None
+    uptime_sec: float = 0.0
     buffered_frames: int = 0
     consecutive_errors: int = 0
     grounder_consecutive_failures: int = 0
@@ -182,6 +184,10 @@ class ServiceState:
     # /readyz reports `grounder_failing` once this many grounding attempts in a row have failed,
     # and `stream_frames_failing` once this many frames were dropped with no keyframe completing.
     grounder_failure_threshold: int = 3
+    # /readyz reports `stream_stalled:<cam>` when a running stream has not completed a frame for
+    # `stream_stall_after_sec`, or has no first frame `stream_startup_grace_sec` after start.
+    stream_stall_after_sec: float = 10.0
+    stream_startup_grace_sec: float = 60.0
     _event_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _event_futures: dict[str, Future[VlmVerificationOutput]] = field(
         default_factory=dict, init=False, repr=False
@@ -200,6 +206,15 @@ class ServiceState:
                 "grounder_failure_threshold must be int >= 1, got "
                 f"{self.grounder_failure_threshold!r}"
             )
+        for name in ("stream_stall_after_sec", "stream_startup_grace_sec"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0.0
+            ):
+                raise ValueError(f"{name} must be finite > 0.0, got {value!r}")
         if self.text_encoder.dim != self.index.dim:
             raise ov_error(
                 "CV_QUERY_002",
@@ -230,6 +245,15 @@ class ServiceState:
                 "CV_QUERY_002",
                 "stream_pool.index must match ServiceState.index",
             )
+
+
+def _is_stalled(state: ServiceState, stream_status: dict[str, Any]) -> bool:
+    if not stream_status.get("running", False):
+        return False
+    age = stream_status.get("last_frame_age_sec")
+    if age is not None:
+        return float(age) > state.stream_stall_after_sec
+    return float(stream_status.get("uptime_sec", 0.0)) > state.stream_startup_grace_sec
 
 
 def _error_status_code(code_str: str) -> int:
@@ -407,6 +431,8 @@ def create_app(state: ServiceState) -> FastAPI:
                 reasons.append("grounder_failing")
             elif int(st.get("failures_since_keyframe", 0)) >= state.grounder_failure_threshold:
                 reasons.append("stream_frames_failing")
+            if _is_stalled(state, st):
+                reasons.append(f"stream_stalled:{state.stream_manager.pipeline.config.cam_id}")
 
         if state.stream_pool is not None:
             pst = state.stream_pool.status()
@@ -431,6 +457,8 @@ def create_app(state: ServiceState) -> FastAPI:
                     state.grounder_failure_threshold
                 ):
                     reasons.append(f"stream_frames_failing:{cid}")
+                if _is_stalled(state, sub_st):
+                    reasons.append(f"stream_stalled:{cid}")
 
         vlm_running: bool | None = None
         vlm_queue_pending = 0

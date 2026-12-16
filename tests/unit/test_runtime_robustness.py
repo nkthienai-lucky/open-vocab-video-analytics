@@ -527,3 +527,88 @@ def test_server_exits_on_signal_while_mjpeg_client_is_connected(
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10.0)
+
+
+# --- A stream that is "running" but produces nothing must not be ready ---
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@contextmanager
+def _readiness_client(
+    tmp_path: Path, source: _ParkedSource, clock: _Clock, *, pooled: bool
+) -> Iterator[TestClient]:
+    from ov_analytics.pipeline.multi_stream import MultiStreamEdgePool
+
+    with _index(tmp_path) as index:
+        hub = LiveFrameHub()
+        manager = RtspStreamManager(
+            source, _pipeline(index, _SwitchableGrounder(None), hub=hub), clock=clock
+        )
+        pool = None
+        if pooled:
+            pool = MultiStreamEdgePool(index=index)
+            pool.add_stream("cam-rob", manager)
+        state = ServiceState(
+            cam_id="service",
+            index=index,
+            text_encoder=SyntheticEmbeddingEncoder(dim=768),
+            live_hub=hub,
+            stream_manager=None if pooled else manager,
+            stream_pool=pool,
+            manage_lifecycle=False,
+            stream_stall_after_sec=5.0,
+            stream_startup_grace_sec=45.0,
+        )
+        with _running(source, manager), TestClient(create_app(state)) as client:
+            assert source.parked.wait(timeout=10.0)
+            yield client
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["single", "pool"])
+def test_readyz_reports_stream_that_stopped_producing_frames(tmp_path: Path, pooled: bool) -> None:
+    clock = _Clock()
+    with _readiness_client(tmp_path, _ParkedSource(num_frames=3), clock, pooled=pooled) as client:
+        clock.now += 4.9
+        assert client.get("/readyz").status_code == 200
+        clock.now += 0.2
+        resp = client.get("/readyz")
+        assert resp.status_code == 503, resp.json()
+        assert resp.json()["reasons"] == ["stream_stalled:cam-rob"]
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["single", "pool"])
+def test_readyz_gives_a_stream_startup_grace_before_its_first_frame(
+    tmp_path: Path, pooled: bool
+) -> None:
+    clock = _Clock()
+    with _readiness_client(tmp_path, _ParkedSource(num_frames=0), clock, pooled=pooled) as client:
+        clock.now += 44.0
+        assert client.get("/readyz").status_code == 200
+        clock.now += 2.0
+        resp = client.get("/readyz")
+        assert resp.status_code == 503, resp.json()
+        assert resp.json()["reasons"] == ["stream_stalled:cam-rob"]
+
+
+@pytest.mark.parametrize(
+    "field", ["stream_stall_after_sec", "stream_startup_grace_sec"], ids=["stall", "grace"]
+)
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf"), True])
+def test_service_state_rejects_invalid_freshness_limits(
+    tmp_path: Path, field: str, value: float
+) -> None:
+    with _index(tmp_path) as index, pytest.raises(ValueError, match=field):
+        ServiceState(
+            cam_id="cam-rob",
+            index=index,
+            text_encoder=SyntheticEmbeddingEncoder(dim=768),
+            live_hub=LiveFrameHub(),
+            **{field: value},  # type: ignore[arg-type]
+        )

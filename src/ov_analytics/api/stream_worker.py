@@ -6,7 +6,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
@@ -91,6 +91,7 @@ class RtspStreamManager:
         reconnect_max_backoff_sec: float = 30.0,
         logger: StructuredLogger | None = None,
         async_capture: bool = False,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if isinstance(max_buffered_frames, bool) or max_buffered_frames < 1:
             raise ValueError(f"max_buffered_frames must be >= 1, got {max_buffered_frames!r}")
@@ -153,6 +154,7 @@ class RtspStreamManager:
         self._reconnect_initial_backoff_sec = float(reconnect_initial_backoff_sec)
         self._reconnect_max_backoff_sec = float(reconnect_max_backoff_sec)
         self._async_capture = bool(async_capture)
+        self._clock = clock
         self._logger = (
             logger
             if logger is not None
@@ -173,6 +175,7 @@ class RtspStreamManager:
         self._embeddings_indexed = 0
         self._last_frame_idx: int | None = None
         self._last_ts_ms: int | None = None
+        self._last_frame_at: float | None = None
         self._consecutive_errors = 0
         # Dropped frames in a row in this source session; bounded by the retry budget.
         self._frame_failure_streak = 0
@@ -242,7 +245,8 @@ class RtspStreamManager:
             self._stop_event.clear()
             self._running = True
             self._stopped_monotonic = None
-            self._started_monotonic = time.monotonic()
+            self._started_monotonic = self._clock()
+            self._last_frame_at = None
             self._thread = threading.Thread(
                 target=self._run_loop,
                 name=f"ov-rtsp-{self._pipeline.config.cam_id}",
@@ -415,18 +419,15 @@ class RtspStreamManager:
             with self._lock:
                 self._reconnecting = False
                 self._running = False
-                self._stopped_monotonic = time.monotonic()
+                self._stopped_monotonic = self._clock()
 
     def status(self) -> dict[str, Any]:
         """Return scrubbed real-time telemetry for GET /api/v1/stream/status."""
         with self._lock:
+            now = self._clock()
             elapsed = 0.0
             if self._started_monotonic is not None:
-                end_ts = (
-                    self._stopped_monotonic
-                    if self._stopped_monotonic is not None
-                    else time.monotonic()
-                )
+                end_ts = self._stopped_monotonic if self._stopped_monotonic is not None else now
                 elapsed = max(0.0, end_ts - self._started_monotonic)
             wall_fps = (
                 round(self._frames_processed / elapsed, 2)
@@ -463,6 +464,12 @@ class RtspStreamManager:
                 "embeddings_indexed": self._embeddings_indexed,
                 "last_frame_idx": self._last_frame_idx,
                 "last_ts_ms": self._last_ts_ms,
+                "last_frame_age_sec": (
+                    round(max(0.0, now - self._last_frame_at), 3)
+                    if self._last_frame_at is not None
+                    else None
+                ),
+                "uptime_sec": round(elapsed, 3),
                 "buffered_frames": len(self._buffer),
                 "consecutive_errors": self._consecutive_errors,
                 "failures_since_keyframe": self._failures_since_keyframe,
@@ -546,6 +553,7 @@ class RtspStreamManager:
             self._embeddings_indexed += res.indexed_count
             self._last_frame_idx = res.frame_idx
             self._last_ts_ms = res.ts_ms
+            self._last_frame_at = self._clock()
             self._buffer.append(frame.frame_bgr.copy())
         return "ok"
 
