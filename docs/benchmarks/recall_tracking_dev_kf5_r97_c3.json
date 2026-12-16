@@ -1,0 +1,859 @@
+{
+  "benchmark": "davis2017-trainval tracking, fixed detection lag",
+  "split": "dev",
+  "provenance": {
+    "harness": {
+      "sha": "585144c67b5f6d9a44338553793eb9aa251cbea8",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "585144c67b5f6d9a44338553793eb9aa251cbea8",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "vocabulary": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab, sync embedding",
+    "lag": "L=0 sync grounding; L>0 async path, detections delivered L frames late",
+    "overrides": {
+      "pipeline": {
+        "objectness_recovery": {
+          "enabled": true,
+          "spawn_relative_objectness": 0.97
+        }
+      },
+      "tracker": {
+        "min_consecutive_frames": 3
+      },
+      "grounder": {}
+    },
+    "device": "cuda:0",
+    "matching": "class-agnostic CLEAR MOT matching of emitted track boxes to tight boxes of DAVIS object masks at IoU >= 0.5; DAVIS annotates foreground objects only, so tracks on unannotated objects count as false positives",
+    "ci": "95% percentile bootstrap, 10000 resamples of sequences, seed 0"
+  },
+  "lags": {
+    "0": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 2846,
+      "false_positives": 1487,
+      "id_switches": 10,
+      "recall": {
+        "value": 0.3992,
+        "ci95": [
+          0.3164,
+          0.4884
+        ]
+      },
+      "precision": {
+        "value": 0.6568,
+        "ci95": [
+          0.5377,
+          0.7718
+        ]
+      },
+      "f1": {
+        "value": 0.4966,
+        "ci95": [
+          0.4053,
+          0.5836
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.4423,
+        "ci95": [
+          0.2663,
+          0.6464
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 1.4027,
+        "ci95": [
+          0.3891,
+          2.6017
+        ]
+      },
+      "mota": {
+        "value": 0.1892,
+        "ci95": [
+          0.0484,
+          0.3183
+        ]
+      },
+      "per_sequence": {
+        "bike-packing": {
+          "frames": 69,
+          "gt": 138,
+          "tp": 67,
+          "fp": 3,
+          "id_switches": 0
+        },
+        "blackswan": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 40,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "bmx-bumps": {
+          "frames": 90,
+          "gt": 133,
+          "tp": 61,
+          "fp": 11,
+          "id_switches": 1
+        },
+        "bmx-trees": {
+          "frames": 80,
+          "gt": 160,
+          "tp": 77,
+          "fp": 3,
+          "id_switches": 0
+        },
+        "breakdance": {
+          "frames": 84,
+          "gt": 84,
+          "tp": 0,
+          "fp": 74,
+          "id_switches": 0
+        },
+        "breakdance-flare": {
+          "frames": 71,
+          "gt": 71,
+          "tp": 50,
+          "fp": 11,
+          "id_switches": 0
+        },
+        "camel": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 80,
+          "fp": 50,
+          "id_switches": 0
+        },
+        "car-roundabout": {
+          "frames": 75,
+          "gt": 75,
+          "tp": 58,
+          "fp": 96,
+          "id_switches": 0
+        },
+        "car-shadow": {
+          "frames": 40,
+          "gt": 40,
+          "tp": 25,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "car-turn": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 37,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "classic-car": {
+          "frames": 63,
+          "gt": 189,
+          "tp": 59,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "cows": {
+          "frames": 104,
+          "gt": 104,
+          "tp": 104,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dance-jump": {
+          "frames": 60,
+          "gt": 60,
+          "tp": 0,
+          "fp": 100,
+          "id_switches": 0
+        },
+        "dance-twirl": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 39,
+          "fp": 96,
+          "id_switches": 0
+        },
+        "dancing": {
+          "frames": 62,
+          "gt": 186,
+          "tp": 0,
+          "fp": 37,
+          "id_switches": 0
+        },
+        "dog": {
+          "frames": 60,
+          "gt": 60,
+          "tp": 56,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dog-agility": {
+          "frames": 25,
+          "gt": 25,
+          "tp": 20,
+          "fp": 5,
+          "id_switches": 0
+        },
+        "dog-gooses": {
+          "frames": 86,
+          "gt": 427,
+          "tp": 171,
+          "fp": 71,
+          "id_switches": 4
+        },
+        "dogs-jump": {
+          "frames": 66,
+          "gt": 198,
+          "tp": 93,
+          "fp": 19,
+          "id_switches": 0
+        },
+        "dogs-scale": {
+          "frames": 83,
+          "gt": 306,
+          "tp": 121,
+          "fp": 26,
+          "id_switches": 1
+        },
+        "drift-chicane": {
+          "frames": 52,
+          "gt": 52,
+          "tp": 11,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "drift-straight": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 34,
+          "fp": 20,
+          "id_switches": 0
+        },
+        "drift-turn": {
+          "frames": 64,
+          "gt": 64,
+          "tp": 60,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "goat": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 90,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "gold-fish": {
+          "frames": 78,
+          "gt": 390,
+          "tp": 321,
+          "fp": 103,
+          "id_switches": 1
+        },
+        "hockey": {
+          "frames": 75,
+          "gt": 216,
+          "tp": 66,
+          "fp": 66,
+          "id_switches": 0
+        },
+        "horsejump-high": {
+          "frames": 50,
+          "gt": 100,
+          "tp": 50,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "horsejump-low": {
+          "frames": 60,
+          "gt": 120,
+          "tp": 60,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "india": {
+          "frames": 81,
+          "gt": 200,
+          "tp": 0,
+          "fp": 210,
+          "id_switches": 0
+        },
+        "judo": {
+          "frames": 34,
+          "gt": 68,
+          "tp": 0,
+          "fp": 17,
+          "id_switches": 0
+        },
+        "kite-surf": {
+          "frames": 50,
+          "gt": 138,
+          "tp": 46,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "kite-walk": {
+          "frames": 80,
+          "gt": 240,
+          "tp": 70,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "lab-coat": {
+          "frames": 47,
+          "gt": 235,
+          "tp": 29,
+          "fp": 7,
+          "id_switches": 0
+        },
+        "libby": {
+          "frames": 49,
+          "gt": 49,
+          "tp": 49,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "loading": {
+          "frames": 50,
+          "gt": 150,
+          "tp": 25,
+          "fp": 10,
+          "id_switches": 0
+        },
+        "mbike-trick": {
+          "frames": 79,
+          "gt": 158,
+          "tp": 79,
+          "fp": 5,
+          "id_switches": 0
+        },
+        "miami-surf": {
+          "frames": 70,
+          "gt": 247,
+          "tp": 58,
+          "fp": 20,
+          "id_switches": 0
+        },
+        "motocross-bumps": {
+          "frames": 60,
+          "gt": 120,
+          "tp": 53,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "motocross-jump": {
+          "frames": 40,
+          "gt": 80,
+          "tp": 29,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "motorbike": {
+          "frames": 43,
+          "gt": 129,
+          "tp": 40,
+          "fp": 3,
+          "id_switches": 0
+        },
+        "paragliding": {
+          "frames": 70,
+          "gt": 140,
+          "tp": 57,
+          "fp": 1,
+          "id_switches": 0
+        },
+        "paragliding-launch": {
+          "frames": 80,
+          "gt": 240,
+          "tp": 58,
+          "fp": 12,
+          "id_switches": 0
+        },
+        "parkour": {
+          "frames": 100,
+          "gt": 100,
+          "tp": 71,
+          "fp": 9,
+          "id_switches": 0
+        },
+        "pigs": {
+          "frames": 79,
+          "gt": 237,
+          "tp": 188,
+          "fp": 0,
+          "id_switches": 2
+        },
+        "scooter-black": {
+          "frames": 43,
+          "gt": 86,
+          "tp": 36,
+          "fp": 201,
+          "id_switches": 0
+        },
+        "scooter-board": {
+          "frames": 91,
+          "gt": 147,
+          "tp": 5,
+          "fp": 57,
+          "id_switches": 0
+        },
+        "scooter-gray": {
+          "frames": 75,
+          "gt": 150,
+          "tp": 73,
+          "fp": 52,
+          "id_switches": 0
+        },
+        "shooting": {
+          "frames": 40,
+          "gt": 120,
+          "tp": 30,
+          "fp": 15,
+          "id_switches": 1
+        },
+        "soapbox": {
+          "frames": 99,
+          "gt": 297,
+          "tp": 0,
+          "fp": 77,
+          "id_switches": 0
+        },
+        "surf": {
+          "frames": 55,
+          "gt": 150,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        }
+      }
+    },
+    "3": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 1987,
+      "false_positives": 1924,
+      "id_switches": 8,
+      "recall": {
+        "value": 0.2787,
+        "ci95": [
+          0.1976,
+          0.3701
+        ]
+      },
+      "precision": {
+        "value": 0.5081,
+        "ci95": [
+          0.3807,
+          0.6265
+        ]
+      },
+      "f1": {
+        "value": 0.36,
+        "ci95": [
+          0.2622,
+          0.4599
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.5723,
+        "ci95": [
+          0.4073,
+          0.7555
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 1.1222,
+        "ci95": [
+          0.2678,
+          2.193
+        ]
+      },
+      "mota": {
+        "value": 0.0077,
+        "ci95": [
+          -0.1313,
+          0.1385
+        ]
+      },
+      "per_sequence": {
+        "bike-packing": {
+          "frames": 69,
+          "gt": 138,
+          "tp": 62,
+          "fp": 7,
+          "id_switches": 0
+        },
+        "blackswan": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 37,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "bmx-bumps": {
+          "frames": 90,
+          "gt": 133,
+          "tp": 12,
+          "fp": 57,
+          "id_switches": 1
+        },
+        "bmx-trees": {
+          "frames": 80,
+          "gt": 160,
+          "tp": 6,
+          "fp": 74,
+          "id_switches": 0
+        },
+        "breakdance": {
+          "frames": 84,
+          "gt": 84,
+          "tp": 0,
+          "fp": 71,
+          "id_switches": 0
+        },
+        "breakdance-flare": {
+          "frames": 71,
+          "gt": 71,
+          "tp": 33,
+          "fp": 25,
+          "id_switches": 0
+        },
+        "camel": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 80,
+          "fp": 47,
+          "id_switches": 0
+        },
+        "car-roundabout": {
+          "frames": 75,
+          "gt": 75,
+          "tp": 55,
+          "fp": 74,
+          "id_switches": 0
+        },
+        "car-shadow": {
+          "frames": 40,
+          "gt": 40,
+          "tp": 22,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "car-turn": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 32,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "classic-car": {
+          "frames": 63,
+          "gt": 189,
+          "tp": 49,
+          "fp": 6,
+          "id_switches": 0
+        },
+        "cows": {
+          "frames": 104,
+          "gt": 104,
+          "tp": 104,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dance-jump": {
+          "frames": 60,
+          "gt": 60,
+          "tp": 0,
+          "fp": 94,
+          "id_switches": 0
+        },
+        "dance-twirl": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 1,
+          "fp": 130,
+          "id_switches": 0
+        },
+        "dancing": {
+          "frames": 62,
+          "gt": 186,
+          "tp": 0,
+          "fp": 34,
+          "id_switches": 0
+        },
+        "dog": {
+          "frames": 60,
+          "gt": 60,
+          "tp": 53,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dog-agility": {
+          "frames": 25,
+          "gt": 25,
+          "tp": 19,
+          "fp": 6,
+          "id_switches": 0
+        },
+        "dog-gooses": {
+          "frames": 86,
+          "gt": 427,
+          "tp": 97,
+          "fp": 132,
+          "id_switches": 0
+        },
+        "dogs-jump": {
+          "frames": 66,
+          "gt": 198,
+          "tp": 61,
+          "fp": 48,
+          "id_switches": 0
+        },
+        "dogs-scale": {
+          "frames": 83,
+          "gt": 306,
+          "tp": 110,
+          "fp": 29,
+          "id_switches": 3
+        },
+        "drift-chicane": {
+          "frames": 52,
+          "gt": 52,
+          "tp": 8,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "drift-straight": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 0,
+          "fp": 27,
+          "id_switches": 0
+        },
+        "drift-turn": {
+          "frames": 64,
+          "gt": 64,
+          "tp": 25,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "goat": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 90,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "gold-fish": {
+          "frames": 78,
+          "gt": 390,
+          "tp": 300,
+          "fp": 100,
+          "id_switches": 1
+        },
+        "hockey": {
+          "frames": 75,
+          "gt": 216,
+          "tp": 63,
+          "fp": 63,
+          "id_switches": 0
+        },
+        "horsejump-high": {
+          "frames": 50,
+          "gt": 100,
+          "tp": 43,
+          "fp": 7,
+          "id_switches": 0
+        },
+        "horsejump-low": {
+          "frames": 60,
+          "gt": 120,
+          "tp": 44,
+          "fp": 16,
+          "id_switches": 0
+        },
+        "india": {
+          "frames": 81,
+          "gt": 200,
+          "tp": 0,
+          "fp": 202,
+          "id_switches": 0
+        },
+        "judo": {
+          "frames": 34,
+          "gt": 68,
+          "tp": 0,
+          "fp": 14,
+          "id_switches": 0
+        },
+        "kite-surf": {
+          "frames": 50,
+          "gt": 138,
+          "tp": 33,
+          "fp": 9,
+          "id_switches": 0
+        },
+        "kite-walk": {
+          "frames": 80,
+          "gt": 240,
+          "tp": 67,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "lab-coat": {
+          "frames": 47,
+          "gt": 235,
+          "tp": 22,
+          "fp": 8,
+          "id_switches": 0
+        },
+        "libby": {
+          "frames": 49,
+          "gt": 49,
+          "tp": 13,
+          "fp": 36,
+          "id_switches": 0
+        },
+        "loading": {
+          "frames": 50,
+          "gt": 150,
+          "tp": 23,
+          "fp": 9,
+          "id_switches": 0
+        },
+        "mbike-trick": {
+          "frames": 79,
+          "gt": 158,
+          "tp": 79,
+          "fp": 3,
+          "id_switches": 0
+        },
+        "miami-surf": {
+          "frames": 70,
+          "gt": 247,
+          "tp": 12,
+          "fp": 69,
+          "id_switches": 0
+        },
+        "motocross-bumps": {
+          "frames": 60,
+          "gt": 120,
+          "tp": 26,
+          "fp": 23,
+          "id_switches": 0
+        },
+        "motocross-jump": {
+          "frames": 40,
+          "gt": 80,
+          "tp": 8,
+          "fp": 16,
+          "id_switches": 0
+        },
+        "motorbike": {
+          "frames": 43,
+          "gt": 129,
+          "tp": 12,
+          "fp": 31,
+          "id_switches": 0
+        },
+        "paragliding": {
+          "frames": 70,
+          "gt": 140,
+          "tp": 5,
+          "fp": 20,
+          "id_switches": 0
+        },
+        "paragliding-launch": {
+          "frames": 80,
+          "gt": 240,
+          "tp": 48,
+          "fp": 19,
+          "id_switches": 0
+        },
+        "parkour": {
+          "frames": 100,
+          "gt": 100,
+          "tp": 22,
+          "fp": 50,
+          "id_switches": 0
+        },
+        "pigs": {
+          "frames": 79,
+          "gt": 237,
+          "tp": 187,
+          "fp": 1,
+          "id_switches": 2
+        },
+        "scooter-black": {
+          "frames": 43,
+          "gt": 86,
+          "tp": 6,
+          "fp": 142,
+          "id_switches": 0
+        },
+        "scooter-board": {
+          "frames": 91,
+          "gt": 147,
+          "tp": 0,
+          "fp": 40,
+          "id_switches": 0
+        },
+        "scooter-gray": {
+          "frames": 75,
+          "gt": 150,
+          "tp": 7,
+          "fp": 98,
+          "id_switches": 0
+        },
+        "shooting": {
+          "frames": 40,
+          "gt": 120,
+          "tp": 11,
+          "fp": 21,
+          "id_switches": 1
+        },
+        "soapbox": {
+          "frames": 99,
+          "gt": 297,
+          "tp": 0,
+          "fp": 66,
+          "id_switches": 0
+        },
+        "surf": {
+          "frames": 55,
+          "gt": 150,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        }
+      }
+    }
+  },
+  "wall_seconds": 1033.0
+}
