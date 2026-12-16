@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import cv2
 from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
@@ -159,6 +160,17 @@ def _save_manifest(
     os.replace(tmp, path)
 
 
+def _is_video_error(exc: Exception) -> bool:
+    """True for failures caused by one file's content.
+
+    Everything else (model loading or inference, VRAM, CUDA, the database) would hit the next
+    video too and aborts the run.
+    """
+    if isinstance(exc, AppError):
+        return exc.code_str.startswith("CV_INGEST_") or exc.code_str == "CV_GROUND_003"
+    return isinstance(exc, (ValueError, ArithmeticError, cv2.error))
+
+
 def _ingest_video(
     cam_id: str,
     path: Path,
@@ -261,12 +273,13 @@ def ingest_folder(
             frames = _ingest_video(
                 cam, path, index, grounder=grounder, encoder=encoder, prompts=prompts
             )
-        except AppError as exc:
-            if not exc.code_str.startswith("CV_INGEST_"):
+        except Exception as exc:
+            if not _is_video_error(exc):
                 raise
             index.delete_camera(cam)
-            report.failed[cam] = exc.message
-            log(f"      skipped: {exc.message}")
+            reason = str(exc) if isinstance(exc, AppError) else f"{type(exc).__name__}: {exc}"
+            report.failed[cam] = reason
+            log(f"      skipped: {reason}")
             continue
         if frames == 0:
             report.failed[cam] = "no decodable frames"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import cv2
@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from ops import folder_demo
 from ov_analytics.api import ServiceState
+from ov_analytics.errors import ov_error
 from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.schemas import OpenVocabDetection
 
@@ -472,3 +473,63 @@ def test_a_run_interrupted_during_its_very_first_video_can_be_resumed(
     report, _ = _ingest(videos, index_dir)
     assert report.ingested == ["a.mp4", "trip/b.MP4"]
     assert _snapshot(index_dir) == expected
+
+
+class _FailingOnceGrounder(_Grounder):
+    """Raises on the fourth call, which is inside the first video and after rows were written."""
+
+    def __init__(self, error: Callable[[], BaseException]) -> None:
+        super().__init__()
+        self._error = error
+
+    def ground(
+        self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+    ) -> list[OpenVocabDetection]:
+        detections = super().ground(frame_bgr, prompts, score_threshold=score_threshold)
+        if self.calls == 4:
+            raise self._error()
+        return detections
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda: ValueError("frame has an impossible shape"),
+        lambda: ZeroDivisionError("zero-width frame"),
+        lambda: cv2.error("resize failed"),
+        lambda: ov_error("CV_GROUND_003", "frame[0] must be 3-channel BGR"),
+    ],
+    ids=["ValueError", "ZeroDivisionError", "cv2.error", "invalid-frame"],
+)
+def test_one_bad_video_does_not_stop_the_others(
+    videos: Path, tmp_path: Path, error: Callable[[], BaseException]
+) -> None:
+    report, _ = _ingest(videos, tmp_path / "idx", grounder=_FailingOnceGrounder(error))
+    assert list(report.failed) == ["a.mp4"]
+    assert str(error()) in report.failed["a.mp4"]
+    assert report.ingested == ["trip/b.MP4"]
+    assert _snapshot(tmp_path / "idx")[0] == ["trip/b.MP4"], "no partial rows of the bad video"
+
+    again, _ = _ingest(videos, tmp_path / "idx")
+    assert again.ingested == ["a.mp4"], "a failed video is retried on the next run"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda: ov_error("CV_VRAM_002", "CUDA out of memory"),
+        lambda: ov_error("CV_VRAM_001", "VRAM ceiling exceeded"),
+        lambda: ov_error("CV_GROUND_001", "failed to load OWLv2"),
+        lambda: ov_error("CV_GROUND_002", "inference failed"),
+        lambda: RuntimeError("CUDA error: device-side assert triggered"),
+        lambda: MemoryError(),
+    ],
+    ids=["CV_VRAM_002", "CV_VRAM_001", "CV_GROUND_001", "CV_GROUND_002", "cuda", "MemoryError"],
+)
+def test_model_and_vram_errors_still_abort_the_run(
+    videos: Path, tmp_path: Path, error: Callable[[], BaseException]
+) -> None:
+    grounder = _FailingOnceGrounder(error)
+    with pytest.raises(type(error())):
+        _ingest(videos, tmp_path / "idx", grounder=grounder)
+    assert grounder.calls == 4, "nothing may be indexed after the failure"
