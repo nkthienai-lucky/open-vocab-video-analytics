@@ -166,6 +166,7 @@ def test_async_crops_come_from_the_grounded_frame(
     try:
         first = hp.process_frame(_render(0, labels), list(labels))
         assert first.ran_grounder
+        assert first.detection_frame_idx == 0
         assert hp.drain_async()
         assert len(encoder.crops) == len(labels)
         encoder.crops.clear()
@@ -174,6 +175,7 @@ def test_async_crops_come_from_the_grounded_frame(
         for i in range(source_idx, arrival_idx):
             res = hp.process_frame(_render(i, labels), list(labels))
             assert not res.ran_grounder
+            assert res.detection_frame_idx is None
             if i == source_idx:
                 ag = hp._async_grounder
                 assert ag is not None
@@ -186,6 +188,7 @@ def test_async_crops_come_from_the_grounded_frame(
 
         arrived = hp.process_frame(_render(arrival_idx, labels), list(labels))
         assert arrived.ran_grounder
+        assert arrived.detection_frame_idx == source_idx
         assert hp.drain_async()
 
         assert len(encoder.crops) == len(labels)

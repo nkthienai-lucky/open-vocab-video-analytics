@@ -61,6 +61,9 @@ class HotPathFrameResult:
     gate_reason: str
     tracks: tuple[TrackOutput, ...]
     indexed_count: int
+    # Frame whose grounder detections were applied on this frame. Equal to `frame_idx` for
+    # synchronous grounding, older for an async result, None when no detections were applied.
+    detection_frame_idx: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -958,6 +961,7 @@ class HotPathPipeline:
             gate_reason=gate_decision.reason,
             tracks=tuple(tracks),
             indexed_count=indexed_count,
+            detection_frame_idx=obs_frame_idx if ran_grounder else None,
         )
 
     def _warp_detections_since(

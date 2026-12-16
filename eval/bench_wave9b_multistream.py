@@ -1,4 +1,10 @@
-"""Wave 9B Multi-Stream Dynamic B=1..4 TRT FP16, SQLite NOT EXISTS & SmolVLM2 NF4 NVMe Benchmark."""
+"""Wave 9B Multi-Stream Dynamic B=1..4 TRT FP16, SQLite NOT EXISTS & SmolVLM2 NF4 NVMe Benchmark.
+
+The default mode is unpaced: frames are fed as fast as the hot path accepts them, so its FPS says
+nothing about how many frames saw a fresh detection. `--paced-fps 30` instead feeds each camera in
+real time with drop-oldest capture and reports fresh-detection Hz, detection age and box recall
+against DAVIS ground-truth masks. Existing output files are never overwritten.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +15,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import cv2
 import numpy as np
@@ -22,11 +29,25 @@ from ov_analytics.adapters.owlv2 import (
     build_owlv2_trt_engine,
     export_owlv2_vision_onnx,
 )
+from ov_analytics.adapters.protocols import BaseEmbeddingEncoder, BaseOpenVocabGrounder
 from ov_analytics.adapters.siglip2 import Siglip2Encoder
 from ov_analytics.adapters.smolvlm2 import SmolVLM2Adapter
 from ov_analytics.api import RtspStreamManager
+from ov_analytics.eval_metrics.stream_quality import (
+    Box,
+    FrameRecord,
+    aggregate_summaries,
+    detection_ages_ms,
+    gt_boxes_from_davis_mask,
+    summarize_stream,
+)
 from ov_analytics.index.semantic_store import SemanticVideoIndex
-from ov_analytics.pipeline import BatchedGrounderProxy, HotPathPipeline, MultiStreamEdgePool
+from ov_analytics.pipeline import (
+    BatchedGrounderProxy,
+    HotPathFrameResult,
+    HotPathPipeline,
+    MultiStreamEdgePool,
+)
 from ov_analytics.runtime import (
     NvmlGpuProbe,
     Siglip2EdgeVisionEncoder,
@@ -84,6 +105,326 @@ def _load_scene_frames(scene: str, max_unique: int = 30) -> list[np.ndarray]:
     if not valid:
         raise FileNotFoundError(f"No DAVIS frames found in {scene_dir}")
     return valid
+
+
+_PROMPTS = ("a car", "a cow", "a bus", "a horse", "a person")
+_DAVIS_ROOT = Path("data/raw/davis2017/DAVIS")
+
+
+@dataclass(frozen=True)
+class _SceneClip:
+    """All frames of one DAVIS sequence with the ground-truth object boxes of each frame."""
+
+    frames: list[np.ndarray]
+    gt_boxes: list[list[Box]]
+
+    def index_for(self, stream_frame_idx: int) -> int:
+        # Ping-pong playback: looping back to frame 0 would inject a discontinuity.
+        n = len(self.frames)
+        if n == 1:
+            return 0
+        k = stream_frame_idx % (2 * n - 2)
+        return k if k < n else 2 * n - 2 - k
+
+
+def _load_scene_clip(scene: str, *, davis_root: Path = _DAVIS_ROOT) -> _SceneClip:
+    frames: list[np.ndarray] = []
+    gt_boxes: list[list[Box]] = []
+    for jpg in sorted((davis_root / "JPEGImages" / "480p" / scene).glob("*.jpg")):
+        mask_path = davis_root / "Annotations" / "480p" / scene / f"{jpg.stem}.png"
+        frame = cv2.imread(str(jpg))
+        mask = cv2.imread(str(mask_path), cv2.IMREAD_COLOR)
+        if frame is None or mask is None:
+            raise FileNotFoundError(f"Missing DAVIS frame or annotation: {jpg} / {mask_path}")
+        frames.append(frame)
+        gt_boxes.append(gt_boxes_from_davis_mask(mask))
+    if not frames:
+        raise FileNotFoundError(f"No DAVIS frames found for scene '{scene}' under {davis_root}")
+    return _SceneClip(frames=frames, gt_boxes=gt_boxes)
+
+
+class _PacedDavisSource(_DavisClipSource):
+    """DAVIS source that releases frame i at `open_time + i / fps`, like a live camera."""
+
+    def __init__(self, cam_id: str, clip: _SceneClip, total_frames: int, fps: float) -> None:
+        super().__init__(cam_id, clip.frames, total_frames)
+        self._clip = clip
+        self.fps = float(fps)
+        self.t0 = 0.0
+        self.frames_emitted = 0
+
+    def open(self) -> None:
+        super().open()
+        self.frames_emitted = 0
+        self.t0 = time.perf_counter()
+
+    def read(self) -> VideoFrame | None:
+        i = self._idx
+        if i >= self._total_frames:
+            return None
+        delay = self.t0 + i / self.fps - time.perf_counter()
+        if delay > 0:
+            time.sleep(delay)
+        self._idx += 1
+        self.frames_emitted += 1
+        img = self._frames[self._clip.index_for(i)]
+        return VideoFrame(
+            frame_idx=i, ts_ms=int(i * 1000 / self.fps), frame_bgr=img, cam_id=self.cam_id
+        )
+
+
+class _RecordingPipeline(HotPathPipeline):
+    """HotPathPipeline that records what it emitted for every processed frame."""
+
+    def __init__(self, *args: Any, source: _PacedDavisSource, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._paced_source = source
+        self.records: list[FrameRecord] = []
+
+    def process_frame(
+        self,
+        frame: VideoFrame,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> HotPathFrameResult:
+        res = super().process_frame(frame, prompts, score_threshold=score_threshold)
+        self.records.append(
+            FrameRecord(
+                frame_idx=res.frame_idx,
+                done_sec=time.perf_counter() - self._paced_source.t0,
+                detection_frame_idx=res.detection_frame_idx,
+                boxes=tuple(trk.xyxy for trk in res.tracks),
+            )
+        )
+        return res
+
+
+def _run_paced_pool(
+    *,
+    clips: Mapping[str, _SceneClip],
+    fps: float,
+    frames_per_stream: int,
+    async_grounding: bool,
+    grounder: BaseOpenVocabGrounder,
+    encoder: BaseEmbeddingEncoder,
+    index: SemanticVideoIndex,
+    embedding_dim: int = 768,
+    tracker_backend: Literal["auto", "rust", "python"] = "rust",
+    governor: VramBudgetGovernor | None = None,
+    iou_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Run one camera per clip at `fps` with drop-oldest capture and summarise output quality."""
+    batcher = BatchedGrounderProxy(grounder, max_batch_size=4, max_batch_wait_ms=8.0)
+    pool = MultiStreamEdgePool(index=index, batcher=batcher, governor=governor)
+    sources: dict[str, _PacedDavisSource] = {}
+    pipes: dict[str, _RecordingPipeline] = {}
+    try:
+        for scene, clip in clips.items():
+            cfg = PipelineConfig.for_open_vocab(
+                cam_id=scene,
+                keyframe_interval=5,
+                embedding_dim=embedding_dim,
+                motion_gate=MotionGateConfig(enabled=False),
+                async_grounding=async_grounding,
+                async_embedding=async_grounding,
+                cmc_max_width=480,
+                max_async_lag_frames=24,
+            )
+            sources[scene] = _PacedDavisSource(scene, clip, frames_per_stream, fps)
+            pipes[scene] = _RecordingPipeline(
+                cfg,
+                source=sources[scene],
+                grounder=batcher,
+                encoder=encoder,
+                index=index,
+                governor=governor,
+                tracker_backend=tracker_backend,
+                publish_jpeg=False,
+            )
+            pool.add_stream(
+                scene,
+                RtspStreamManager(
+                    sources[scene], pipes[scene], prompts=_PROMPTS, async_capture=True
+                ),
+            )
+
+        pool.start_all()
+        deadline = time.monotonic() + frames_per_stream / fps + 180.0
+        while pool.status()["running_streams"] > 0:
+            if time.monotonic() > deadline:
+                raise TimeoutError("Paced streams did not finish within the deadline")
+            time.sleep(0.05)
+        final = pool.status()
+    finally:
+        pool.stop_all()
+        for pipe in pipes.values():
+            pipe.close()
+
+    per_stream: dict[str, Any] = {}
+    ages: list[float] = []
+    for scene, clip in clips.items():
+        err = final["streams"][scene]["last_error"]
+        emitted = sources[scene].frames_emitted
+        if err is not None or emitted != frames_per_stream:
+            raise RuntimeError(
+                f"Stream '{scene}' emitted {emitted}/{frames_per_stream} frames, error={err}"
+            )
+        records = pipes[scene].records
+        ages.extend(detection_ages_ms(records, fps))
+        per_stream[scene] = summarize_stream(
+            records,
+            gt_for_frame=lambda i, c=clip: c.gt_boxes[c.index_for(i)],
+            fps=fps,
+            frames_offered=emitted,
+            iou_threshold=iou_threshold,
+        )
+    return {
+        "async_grounding": async_grounding,
+        "batcher": final["batcher"],
+        "aggregate": aggregate_summaries(list(per_stream.values()), ages),
+        "per_stream": per_stream,
+    }
+
+
+def _bench_paced_config(
+    *,
+    name: str,
+    owlv2_engine: Path,
+    siglip2_engine: Path,
+    clips: Mapping[str, _SceneClip],
+    fps: float,
+    frames_per_stream: int,
+    async_grounding: bool,
+    iou_threshold: float,
+    probe: NvmlGpuProbe,
+) -> dict[str, Any]:
+    owl_runner: TrtMultiTensorRunner | None = None
+    grounder: Owlv2Adapter | None = None
+    vision_encoder: Siglip2EdgeVisionEncoder | None = None
+    text_encoder: Siglip2Encoder | None = None
+    with tempfile.TemporaryDirectory(prefix=f"ov_w9b_paced_{name}_") as tmp:
+        index = SemanticVideoIndex(
+            Path(tmp) / f"{name}.sqlite3",
+            max_entries=10_000,
+            retention_max_observations=2000,
+            wal_checkpoint_interval=250,
+        )
+        try:
+            gov = VramBudgetGovernor(probe=probe)
+            text_encoder = Siglip2Encoder(device="cpu", batch_size=8, estimated_vram_mb=0)
+            text_encoder.load()
+            index.set_calibration(text_encoder.logit_scale, text_encoder.logit_bias)
+            owl_runner = TrtMultiTensorRunner(
+                owlv2_engine, backend_name="trt_fp16", verify_sha256=True, strict_meta=True
+            )
+            grounder = Owlv2Adapter(estimated_vram_mb=800, governor=gov, vision_runner=owl_runner)
+            vision_encoder = Siglip2EdgeVisionEncoder(
+                siglip2_engine,
+                backend="trt_fp16",
+                require_cuda=True,
+                batch_size=8,
+                verify_sha256=True,
+                strict_meta=True,
+                estimated_vram_mb=1200,
+                text_encoder=text_encoder,
+                governor=gov,
+            )
+            grounder.load()
+            vision_encoder.load()
+            # Warm up kernels and the text-embedding cache outside the timed window.
+            warm = [clip.frames[0] for clip in clips.values()]
+            grounder.ground_batch(warm, _PROMPTS)
+            grounder.ground(warm[0], _PROMPTS)
+            vision_encoder.encode_crops(warm)
+
+            result = _run_paced_pool(
+                clips=clips,
+                fps=fps,
+                frames_per_stream=frames_per_stream,
+                async_grounding=async_grounding,
+                grounder=grounder,
+                encoder=vision_encoder,
+                index=index,
+                governor=gov,
+                iou_threshold=iou_threshold,
+            )
+            result["nvml_vram_mb_after_run"] = int(probe.used_vram_mb())
+            result["owlv2_engine"] = str(owlv2_engine)
+            return result
+        finally:
+            if grounder is not None:
+                grounder.unload()
+            if owl_runner is not None:
+                owl_runner.close()
+            if vision_encoder is not None:
+                vision_encoder.unload()
+            if text_encoder is not None:
+                text_encoder.unload()
+            index.close()
+            gc.collect()
+
+
+def _git_revision() -> dict[str, Any]:
+    def _git(*argv: str) -> str:
+        return subprocess.run(
+            ["git", *argv], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    return {
+        "sha": _git("rev-parse", "HEAD"),
+        "dirty": bool(_git("status", "--porcelain", "--untracked-files=no")),
+    }
+
+
+def _run_paced_benchmark(args: argparse.Namespace, scenes: Sequence[str], out: Path) -> None:
+    clips = {s: _load_scene_clip(s) for s in scenes}
+    probe = NvmlGpuProbe(device_index=0)
+    runs = {
+        name: _bench_paced_config(
+            name=name,
+            owlv2_engine=engine,
+            siglip2_engine=args.siglip2_engine,
+            clips=clips,
+            fps=args.paced_fps,
+            frames_per_stream=args.paced_frames_per_stream,
+            async_grounding=is_async,
+            iou_threshold=args.iou_threshold,
+            probe=probe,
+        )
+        for name, engine, is_async in (
+            ("sync_b1", args.b1_engine, False),
+            ("async_b1", args.b1_engine, True),
+            ("async_dynamic_b4", args.b4_engine, True),
+        )
+    }
+    report = {
+        "git": _git_revision(),
+        "hardware": {"gpu_total_vram_mb": probe.total_vram_mb()},
+        "protocol": {
+            "fps_per_camera": args.paced_fps,
+            "frames_per_camera": args.paced_frames_per_stream,
+            "scenes": list(scenes),
+            "playback": "DAVIS-2017 480p, all frames of each sequence, ping-pong",
+            "capture": "real-time, 1-slot drop-oldest",
+            "keyframe_interval": 5,
+            "prompts": list(_PROMPTS),
+            "box_recall": (
+                f"class-agnostic, one-to-one, IoU >= {args.iou_threshold} against boxes of "
+                "DAVIS ground-truth object masks; box_recall scores processed frames, "
+                "box_recall_realtime scores all offered frames with the newest output ready "
+                "before the next frame was due"
+            ),
+            "detection_age": (
+                "per processed frame: output-ready time minus scheduled capture time of the "
+                "frame the newest applied detections were computed on"
+            ),
+        },
+        "runs": runs,
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
 
 
 def _iou_xyxy(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -491,12 +832,33 @@ def main() -> None:
         "--siglip2-engine", type=Path, default=Path("data/models/siglip2_vision_fp16.engine")
     )
     parser.add_argument("--vlm-nf4-dir", type=Path, default=Path("data/models/smolvlm2_nf4"))
+    parser.add_argument("--out", type=Path, default=None)
     parser.add_argument(
-        "--out", type=Path, default=Path("docs/benchmarks/wave9b_multistream_and_vlm.json")
+        "--paced-fps",
+        type=float,
+        default=None,
+        help="Run only the real-time quality benchmark at this per-camera frame rate",
     )
+    parser.add_argument("--paced-frames-per-stream", type=int, default=600)
+    parser.add_argument("--iou-threshold", type=float, default=0.5)
     args = parser.parse_args()
 
+    if args.paced_fps is not None and not args.paced_fps > 0:
+        parser.error("--paced-fps must be > 0")
+    default_out = (
+        "docs/benchmarks/wave9b_multistream_paced.json"
+        if args.paced_fps is not None
+        else "docs/benchmarks/wave9b_multistream_and_vlm.json"
+    )
+    out_path: Path = args.out if args.out is not None else Path(default_out)
+    if out_path.exists():
+        parser.error(f"{out_path} already exists and will not be overwritten; pass a new --out")
+
     scenes = ["car-shadow", "cows", "bus", "horsejump-high"]
+    if args.paced_fps is not None:
+        _run_paced_benchmark(args, scenes, out_path)
+        return
+
     scene_frames = {s: _load_scene_frames(s, max_unique=30) for s in scenes}
     probe = NvmlGpuProbe(device_index=0)
     baseline_nvml_mb = probe.used_vram_mb()
@@ -581,8 +943,8 @@ def main() -> None:
         },
         "smolvlm2_nf4_nvme": smolvlm2_bench,
     }
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
 
 
