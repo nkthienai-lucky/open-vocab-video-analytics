@@ -468,7 +468,8 @@ class SemanticVideoIndex:
         slack = min(50, self._retention_max_observations // 10)
         to_delete = min(total_obs, excess + slack)
         rows = self._db.fetchall(
-            "SELECT uid FROM observations ORDER BY ts_ms ASC, rowid ASC LIMIT ?",
+            # Insertion order, not ts_ms: a video source restarts ts_ms at 0 when it reopens.
+            "SELECT uid FROM observations ORDER BY rowid ASC LIMIT ?",
             (to_delete,),
         )
         old_uids = [str(r[0]) for r in rows]
@@ -491,23 +492,69 @@ class SemanticVideoIndex:
         )
         return old_uids, max(0, int(trk_cur.rowcount or 0))
 
+    def _expired_observation_uids_locked(self, cutoff_ts_ms: int) -> list[str]:
+        rows = self._db.fetchall(
+            """
+            SELECT o.uid
+            FROM observations AS o
+            JOIN tracks AS t ON t.track_uid = o.track_uid
+            LEFT JOIN (
+                SELECT t2.cam_id AS cam_id, MIN(o2.rowid) AS first_kept
+                FROM observations AS o2
+                JOIN tracks AS t2 ON t2.track_uid = o2.track_uid
+                WHERE o2.ts_ms >= ?
+                GROUP BY t2.cam_id
+            ) AS k ON k.cam_id = t.cam_id
+            WHERE o.ts_ms < ? AND (k.first_kept IS NULL OR o.rowid < k.first_kept)
+            """,
+            (cutoff_ts_ms, cutoff_ts_ms),
+        )
+        return [str(r[0]) for r in rows]
+
+    def _expired_mask_event_ids_locked(self, cutoff_ts_ms: int) -> list[str]:
+        rows = self._db.fetchall(
+            "SELECT event_id, track_uid, ts_ms FROM mask_events ORDER BY rowid ASC"
+        )
+        cams_with_kept_row: set[str] = set()
+        expired: list[str] = []
+        for event_id, track_uid, ts_ms in rows:
+            cam_id = str(track_uid).rpartition(":")[0]
+            if int(ts_ms) >= cutoff_ts_ms:
+                cams_with_kept_row.add(cam_id)
+            elif cam_id not in cams_with_kept_row:
+                expired.append(str(event_id))
+        return expired
+
+    def _delete_in_chunks_locked(self, table: str, key: str, values: Sequence[str]) -> int:
+        deleted = 0
+        for start in range(0, len(values), 500):
+            chunk = list(values[start : start + 500])
+            placeholders = ",".join("?" for _ in chunk)
+            cur = self._db.execute(f"DELETE FROM {table} WHERE {key} IN ({placeholders})", chunk)
+            deleted += max(0, int(cur.rowcount or 0))
+        return deleted
+
     def prune_older_than(
         self,
         cutoff_ts_ms: int,
         *,
         checkpoint_wal: bool = False,
     ) -> dict[str, int]:
-        """Evict gallery entries and purge SQLite records strictly older than cutoff_ts_ms."""
+        """Evict gallery entries and purge SQLite records strictly older than cutoff_ts_ms.
+
+        `ts_ms` on observations and mask events is stream time, which restarts at 0 when a source
+        reopens. A row is therefore only treated as older than the cutoff if, in addition to
+        `ts_ms < cutoff_ts_ms`, it was inserted before the first retained row (`ts_ms >= cutoff`)
+        of the same camera. VLM verifications carry their own `created_ts_ms` clock.
+        """
         if isinstance(cutoff_ts_ms, bool) or not isinstance(cutoff_ts_ms, int) or cutoff_ts_ms < 0:
             raise ValueError(f"cutoff_ts_ms must be non-negative int, got {cutoff_ts_ms!r}")
         with self._lock:
             with self._db.transaction():
-                obs_cur = self._db.execute(
-                    "DELETE FROM observations WHERE ts_ms < ?", (cutoff_ts_ms,)
-                )
-                mask_cur = self._db.execute(
-                    "DELETE FROM mask_events WHERE ts_ms < ?", (cutoff_ts_ms,)
-                )
+                obs_uids = self._expired_observation_uids_locked(cutoff_ts_ms)
+                mask_ids = self._expired_mask_event_ids_locked(cutoff_ts_ms)
+                obs_del = self._delete_in_chunks_locked("observations", "uid", obs_uids)
+                mask_del = self._delete_in_chunks_locked("mask_events", "event_id", mask_ids)
                 vlm_cur = self._db.execute(
                     "DELETE FROM vlm_verifications WHERE created_ts_ms < ?",
                     (cutoff_ts_ms,),
@@ -522,15 +569,13 @@ class SemanticVideoIndex:
                     """,
                     (cutoff_ts_ms,),
                 )
-                obs_del = max(0, int(obs_cur.rowcount or 0))
-                mask_del = max(0, int(mask_cur.rowcount or 0))
                 vlm_del = max(0, int(vlm_cur.rowcount or 0))
                 trk_del = max(0, int(trk_cur.rowcount or 0))
             self._obs_count = max(0, self._obs_count - obs_del)
             self._mask_event_count = max(0, self._mask_event_count - mask_del)
             self._vlm_count = max(0, self._vlm_count - vlm_del)
             self._track_count = max(0, self._track_count - trk_del)
-            gallery_evicted = int(self._gallery.evict_older_than(cutoff_ts_ms))
+            gallery_evicted = int(self._gallery.delete_by_uids(obs_uids)) if obs_uids else 0
             if checkpoint_wal:
                 self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return {
