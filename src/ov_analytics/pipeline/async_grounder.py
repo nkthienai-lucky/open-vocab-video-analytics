@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -69,8 +69,11 @@ class AsyncKeyframeGrounder:
         *,
         governor: VramBudgetGovernor | None = None,
         tier_name: Literal["hot", "mask", "vlm"] = "hot",
+        on_outcome: Callable[[bool], None] | None = None,
     ) -> None:
         self._grounder = grounder
+        # Called once per finished job, including jobs whose result is discarded as stale.
+        self._on_outcome = on_outcome
         self._governor = governor
         self._tier_name: Literal["hot", "mask", "vlm"] = tier_name
 
@@ -181,6 +184,8 @@ class AsyncKeyframeGrounder:
                     with self._cond:
                         self._completed += 1
                         self._total_infer_ms += infer_ms
+                        if self._on_outcome is not None:
+                            self._on_outcome(True)
                         if not stop_evt.is_set() and job.epoch == self._epoch:
                             self._last_error = None
                             self._latest_result = AsyncGroundResult(
@@ -196,6 +201,8 @@ class AsyncKeyframeGrounder:
                     with self._cond:
                         self._failed += 1
                         self._total_infer_ms += infer_ms
+                        if self._on_outcome is not None:
+                            self._on_outcome(False)
                         if not stop_evt.is_set() and job.epoch == self._epoch:
                             self._last_error = exc
                 # Do not pin a full-resolution frame while idling for the next job.

@@ -568,6 +568,8 @@ def test_wave5_pr16_review_regressions(tmp_path: Path) -> None:
             async_capture=True,
             auto_reconnect=True,
             max_reconnect_attempts=1,
+            # One good frame makes a session healthy, so the read error after it resets backoff.
+            max_consecutive_retryable_errors=0,
             reconnect_initial_backoff_sec=0.01,
             reconnect_max_backoff_sec=0.02,
         )

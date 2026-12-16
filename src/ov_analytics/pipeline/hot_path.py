@@ -238,6 +238,11 @@ class HotPathPipeline:
         self._last_async_embed_stats: dict[str, Any] | None = None
         self._embed_epoch = 0
         self._closed = False
+        # Own lock: health is read by /readyz while `_lock` is held for a whole grounding call.
+        self._grounder_health_lock = threading.Lock()
+        self._grounder_consecutive_failures = 0
+        self._indexing_consecutive_failures = 0
+        self._keyframe_consecutive_failures = 0
         tracker_config = config.tracker
         if config.class_aware_tracks:
             tracker_config = tracker_config.model_copy(update={"cross_class_matching": False})
@@ -247,6 +252,45 @@ class HotPathPipeline:
             registry=OV_ERROR_REGISTRY,
         )
         self._labels = DynamicLabelRegistry()
+
+    @property
+    def grounder_consecutive_failures(self) -> int:
+        """Grounding attempts (sync or async) that failed since the last one that succeeded."""
+        with self._grounder_health_lock:
+            return self._grounder_consecutive_failures
+
+    def _record_grounding_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._grounder_consecutive_failures = (
+                0 if succeeded else self._grounder_consecutive_failures + 1
+            )
+
+    @property
+    def indexing_consecutive_failures(self) -> int:
+        """Async embed/index jobs that failed since the last one that indexed crops."""
+        with self._grounder_health_lock:
+            return self._indexing_consecutive_failures
+
+    def _record_indexing_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._indexing_consecutive_failures = (
+                0 if succeeded else self._indexing_consecutive_failures + 1
+            )
+
+    @property
+    def keyframe_consecutive_failures(self) -> int:
+        """Frames that raised while applying a grounding step, since the last one that didn't.
+
+        Frames without a grounding step neither add to this nor reset it.
+        """
+        with self._grounder_health_lock:
+            return self._keyframe_consecutive_failures
+
+    def _record_keyframe_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._keyframe_consecutive_failures = (
+                0 if succeeded else self._keyframe_consecutive_failures + 1
+            )
 
     def close(self) -> None:
         """Stop background async grounder & embed workers (if enabled) idempotently."""
@@ -604,6 +648,24 @@ class HotPathPipeline:
         score_threshold: float = 0.25,
     ) -> HotPathFrameResult:
         """Process one VideoFrame sequentially through MotionGate, Grounder, Tracker, and Index."""
+        keyframe_started: list[bool] = []
+        try:
+            result = self._process_frame(frame, prompts, score_threshold, keyframe_started)
+        except Exception:
+            if keyframe_started:
+                self._record_keyframe_outcome(False)
+            raise
+        if result.ran_grounder:
+            self._record_keyframe_outcome(True)
+        return result
+
+    def _process_frame(
+        self,
+        frame: VideoFrame,
+        prompts: Sequence[str],
+        score_threshold: float,
+        keyframe_started: list[bool],
+    ) -> HotPathFrameResult:
         valid_prompts = self._validate_prompts(prompts)
         h, w = frame.frame_bgr.shape[:2]
 
@@ -668,7 +730,9 @@ class HotPathPipeline:
             if self.config.async_grounding and self._ground_step > 0:
                 if self._async_grounder is None:
                     self._async_grounder = AsyncKeyframeGrounder(
-                        self._grounder, governor=self._governor
+                        self._grounder,
+                        governor=self._governor,
+                        on_outcome=self._record_grounding_outcome,
                     )
                     self._async_grounder.start()
                 prompts_tuple = tuple(valid_prompts)
@@ -699,6 +763,7 @@ class HotPathPipeline:
                         async_res = None
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
                     ran_grounder = True
+                    keyframe_started.append(True)
                     self._ground_step += 1
                     warped_dets = self._project_detections_since(
                         async_res.detections,
@@ -766,15 +831,21 @@ class HotPathPipeline:
                 )
             else:
                 ran_grounder = True
+                keyframe_started.append(True)
                 self._frames_since_ground = 0
                 self._ground_step += 1
                 self._last_async_prompts = tuple(valid_prompts)
-                with self._tier_ctx(self._grounder):
-                    detections = self._grounder.ground(
-                        frame.frame_bgr,
-                        valid_prompts,
-                        score_threshold=ground_threshold,
-                    )
+                try:
+                    with self._tier_ctx(self._grounder):
+                        detections = self._grounder.ground(
+                            frame.frame_bgr,
+                            valid_prompts,
+                            score_threshold=ground_threshold,
+                        )
+                except Exception:
+                    self._record_grounding_outcome(False)
+                    raise
+                self._record_grounding_outcome(True)
                 raw_dets = [
                     RawDetection(
                         xyxy=det.xyxy,
@@ -853,6 +924,7 @@ class HotPathPipeline:
                             self._encoder,
                             self._on_async_embed_complete,
                             governor=self._governor,
+                            on_outcome=self._record_indexing_outcome,
                         )
                         self._async_embedder.start()
                     class_labels = tuple(
