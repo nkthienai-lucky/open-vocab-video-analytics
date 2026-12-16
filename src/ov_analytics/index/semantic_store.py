@@ -59,7 +59,12 @@ CREATE TABLE IF NOT EXISTS observations (
     y1 REAL NOT NULL,
     x2 REAL NOT NULL,
     y2 REAL NOT NULL,
-    conf REAL NOT NULL
+    conf REAL NOT NULL,
+    class_label TEXT,
+    embedding BLOB
+);
+CREATE TABLE IF NOT EXISTS index_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT
 );
 CREATE TABLE IF NOT EXISTS mask_events (
     event_id TEXT PRIMARY KEY,
@@ -86,6 +91,26 @@ CREATE INDEX IF NOT EXISTS idx_tracks_cam_ts ON tracks (cam_id, last_ts_ms);
 CREATE INDEX IF NOT EXISTS idx_mask_ts ON mask_events (ts_ms);
 CREATE INDEX IF NOT EXISTS idx_vlm_ts ON vlm_verifications (created_ts_ms);
 """
+
+
+# L2-normalized embeddings are persisted as little-endian float16 (2 bytes per dimension).
+_EMBEDDING_BLOB_DTYPE = np.dtype("<f2")
+
+
+def _track_uid(cam_id: str, track_id: int, run_id: int) -> str:
+    """Storage key of a track. Run 0 keeps the original `cam:track` form."""
+    suffix = "" if run_id == 0 else f"~{run_id}"
+    return f"{cam_id}:{track_id}{suffix}"
+
+
+def _gallery_global_id(track_uid: str) -> str:
+    """Gallery `global_id` is the track component of the storage key: `7` or `7~2`."""
+    return track_uid.rpartition(":")[2]
+
+
+def _embedding_to_blob(embedding: np.ndarray) -> bytes:
+    vec = np.asarray(embedding, dtype=np.float64)
+    return (vec / np.linalg.norm(vec)).astype(_EMBEDDING_BLOB_DTYPE).tobytes()
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +187,8 @@ class SemanticVideoIndex:
         self._lexical_boost = float(lexical_boost)
         self._wal_checkpoint_interval = int(wal_checkpoint_interval)
         self._batch_write_ops = 0
+        # Allocated on first write, so read-only sessions do not consume a run.
+        self._run_id: int | None = None
         self._lock = threading.RLock()
         self._gallery = VectorGallery(
             dim=self._dim,
@@ -173,8 +200,77 @@ class SemanticVideoIndex:
         self._db = SQLiteWalConnection(db_path, registry=OV_ERROR_REGISTRY)
         with self._lock:
             # sqlite3.executescript() implicitly issues COMMIT first, so call outside transaction().
-            self._db.executescript(_DDL_SCRIPT)
-            self._sync_counts_locked()
+            try:
+                self._db.executescript(_DDL_SCRIPT)
+                self._migrate_locked()
+                self._rehydrate_gallery_locked(max_entries)
+                self._sync_counts_locked()
+            except BaseException:
+                self._db.close()
+                raise
+
+    def _migrate_locked(self) -> None:
+        with self._db.transaction():
+            columns = {str(r[1]) for r in self._db.fetchall("PRAGMA table_info(observations)")}
+            if "class_label" not in columns:
+                self._db.execute("ALTER TABLE observations ADD COLUMN class_label TEXT")
+            if "embedding" not in columns:
+                self._db.execute("ALTER TABLE observations ADD COLUMN embedding BLOB")
+            if self._db.fetchone("SELECT 1 FROM index_runs LIMIT 1") is None:
+                has_rows = self._db.fetchone(
+                    """
+                    SELECT 1 WHERE EXISTS (SELECT 1 FROM tracks)
+                        OR EXISTS (SELECT 1 FROM observations)
+                        OR EXISTS (SELECT 1 FROM mask_events)
+                    """
+                )
+                if has_rows is not None:
+                    # Rows written before run scoping existed own run 0.
+                    self._db.execute("INSERT INTO index_runs DEFAULT VALUES")
+
+    def _rehydrate_gallery_locked(self, max_entries: int | None) -> None:
+        rows = self._db.fetchall(
+            """
+            SELECT o.uid, o.track_uid, t.cam_id, COALESCE(o.class_label, t.class_label),
+                   o.ts_ms, o.embedding
+            FROM observations AS o
+            JOIN tracks AS t ON t.track_uid = o.track_uid
+            WHERE o.embedding IS NOT NULL
+            ORDER BY o.rowid DESC
+            LIMIT ?
+            """,
+            (-1 if max_entries is None else int(max_entries),),
+        )
+        expected_bytes = self._dim * _EMBEDDING_BLOB_DTYPE.itemsize
+        for uid, track_uid, cam_id, class_label, ts_ms, blob in reversed(rows):
+            if len(blob) != expected_bytes:
+                stored_dim = len(blob) // _EMBEDDING_BLOB_DTYPE.itemsize
+                raise ov_error(
+                    "CV_QUERY_002",
+                    (
+                        f"Persisted embedding for '{uid}' has dim={stored_dim}, "
+                        f"index was opened with dim={self._dim}"
+                    ),
+                    details={"expected_dim": self._dim, "stored_dim": stored_dim},
+                )
+            self._gallery.upsert(
+                uid=str(uid),
+                global_id=_gallery_global_id(str(track_uid)),
+                camera_id=str(cam_id),
+                class_label=str(class_label),
+                t_start_ms=int(ts_ms),
+                t_end_ms=int(ts_ms),
+                emb=np.frombuffer(blob, dtype=_EMBEDDING_BLOB_DTYPE).astype(np.float32),
+                part_vis=(1.0, 1.0),
+            )
+
+    def _current_run_id_locked(self) -> int:
+        if self._run_id is None:
+            with self._db.transaction():
+                cur = self._db.execute("INSERT INTO index_runs DEFAULT VALUES")
+                run_id = int(cur.lastrowid or 1) - 1
+            self._run_id = run_id
+        return self._run_id
 
     def _sync_counts_locked(self) -> None:
         self._track_count = int((self._db.fetchone("SELECT COUNT(*) FROM tracks") or (0,))[0])
@@ -254,8 +350,17 @@ class SemanticVideoIndex:
         event_id: str,
         cam_id: str,
         record: TrackMaskRecord,
+        run_id: int | None = None,
     ) -> str:
-        """Persist a TrackMaskRecord (MaskRLE + J/F metadata) into SQLite WAL."""
+        """Persist a TrackMaskRecord (MaskRLE + J/F metadata) into SQLite WAL.
+
+        `record.track_id` belongs to this session's run by default. Pass `QueryMatch.run_id`
+        as `run_id` to attach a mask to a track written by an earlier run.
+        """
+        if run_id is not None and (
+            isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 0
+        ):
+            raise ValueError(f"run_id must be a non-negative int, got {run_id!r}")
         if not isinstance(event_id, str):
             raise TypeError(f"event_id must be str, got {type(event_id).__name__}")
         if not isinstance(cam_id, str):
@@ -266,11 +371,12 @@ class SemanticVideoIndex:
             raise ValueError("event_id must not be blank")
         if not clean_cam:
             raise ValueError("cam_id must not be blank")
-        track_uid = f"{clean_cam}:{record.track_id}"
         rle_json = json.dumps(record.mask_rle.model_dump())
         size_h, size_w = record.mask_rle.size_hw
 
         with self._lock:
+            owner_run = self._current_run_id_locked() if run_id is None else run_id
+            track_uid = _track_uid(clean_cam, int(record.track_id), owner_run)
             with self._db.transaction():
                 exists = self._db.fetchone(
                     "SELECT 1 FROM mask_events WHERE event_id = ?", (clean_event,)
@@ -353,22 +459,22 @@ class SemanticVideoIndex:
         if not items:
             return []
 
-        validated: list[tuple[str, str, ObservationBatchItem, np.ndarray]] = []
-        for item in items:
-            emb_arr = self._validate_embedding_shape(item.embedding)
-            track_uid = f"{item.cam_id}:{item.track_id}"
-            obs_uid = f"{item.cam_id}:{item.track_id}:{item.frame_idx}"
-            validated.append((track_uid, obs_uid, item, emb_arr))
+        emb_arrs = [self._validate_embedding_shape(item.embedding) for item in items]
 
-        obs_uids = [obs_uid for _track_uid, obs_uid, _item, _emb_arr in validated]
         with self._lock:
+            run_id = self._current_run_id_locked()
+            validated: list[tuple[str, str, ObservationBatchItem, np.ndarray]] = []
+            for item, emb_arr in zip(items, emb_arrs, strict=True):
+                track_uid = _track_uid(item.cam_id, item.track_id, run_id)
+                validated.append((track_uid, f"{track_uid}:{item.frame_idx}", item, emb_arr))
+            obs_uids = [obs_uid for _track_uid_, obs_uid, _item, _emb_arr in validated]
             obs_delta = 0
             trk_delta = 0
             evicted_uids: list[str] = []
             trk_deleted = 0
             with self._db.transaction():
                 seen_new_tracks: set[str] = set()
-                for track_uid, obs_uid, item, _emb_arr in validated:
+                for track_uid, obs_uid, item, emb_arr in validated:
                     exists = self._db.fetchone(
                         "SELECT 1 FROM observations WHERE uid = ?",
                         (obs_uid,),
@@ -409,8 +515,9 @@ class SemanticVideoIndex:
                     self._db.execute(
                         """
                         INSERT OR REPLACE INTO observations (
-                            uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf,
+                            class_label, embedding
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             obs_uid,
@@ -422,6 +529,8 @@ class SemanticVideoIndex:
                             float(x2),
                             float(y2),
                             float(item.conf),
+                            item.class_label,
+                            _embedding_to_blob(emb_arr),
                         ),
                     )
                 evicted_uids, trk_deleted = self._enforce_observation_retention_sql_locked(
@@ -440,12 +549,12 @@ class SemanticVideoIndex:
             evicted_set = set(evicted_uids)
             if evicted_uids:
                 self._gallery.delete_by_uids(evicted_uids)
-            for _track_uid, obs_uid, item, emb_arr in validated:
+            for track_uid, obs_uid, item, emb_arr in validated:
                 if obs_uid in evicted_set:
                     continue
                 self._gallery.upsert(
                     uid=obs_uid,
-                    global_id=str(item.track_id),
+                    global_id=_gallery_global_id(track_uid),
                     camera_id=item.cam_id,
                     class_label=item.class_label,
                     t_start_ms=int(item.ts_ms),
@@ -610,10 +719,12 @@ class SemanticVideoIndex:
                     cal = min(1.0, cal + lexical_boost)
             if cal < min_calibrated_score:
                 continue
+            track_part, _, run_part = str(hit.global_id).partition("~")
             matches.append(
                 QueryMatch(
                     uid=hit.uid,
-                    track_id=int(hit.global_id),
+                    track_id=int(track_part),
+                    run_id=int(run_part or 0),
                     cam_id=hit.camera_id,
                     class_label=hit.class_label,
                     t_start_ms=hit.t_start_ms,
@@ -628,9 +739,9 @@ class SemanticVideoIndex:
     @staticmethod
     def _deduplicate_by_track(matches: list[QueryMatch], top_k: int) -> list[QueryMatch]:
         deduped: list[QueryMatch] = []
-        seen_tracks: set[tuple[str, int]] = set()
+        seen_tracks: set[tuple[int, str, int]] = set()
         for match in matches:
-            key = (match.cam_id, match.track_id)
+            key = (match.run_id, match.cam_id, match.track_id)
             if key in seen_tracks:
                 continue
             seen_tracks.add(key)
