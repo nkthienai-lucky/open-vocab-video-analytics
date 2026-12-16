@@ -185,7 +185,7 @@ class ServiceState:
     manage_lifecycle: bool = True
     # /readyz reports `grounder_failing` once this many grounding attempts in a row have failed,
     # `stream_frames_failing` once this many keyframes in a row have raised, and
-    # `indexing_failing` once this many async embed/index jobs in a row have failed.
+    # `indexing_failing` once this many embed/index attempts in a row have failed.
     grounder_failure_threshold: int = 3
     # /readyz reports `stream_stalled:<cam>` when a running stream has not completed a frame for
     # `stream_stall_after_sec`, or has no first frame `stream_startup_grace_sec` after start. A

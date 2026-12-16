@@ -1088,7 +1088,7 @@ def test_readyz_reports_a_stage_that_fails_on_every_keyframe(tmp_path: Path) -> 
             assert encoder.crop_calls >= 3
             resp = client.get("/readyz")
             assert resp.status_code == 503, resp.json()
-            assert resp.json()["reasons"] == ["stream_frames_failing"]
+            assert set(resp.json()["reasons"]) == {"indexing_failing", "stream_frames_failing"}
 
 
 def test_readyz_ignores_isolated_frame_drops_between_keyframes(tmp_path: Path) -> None:
@@ -1157,3 +1157,85 @@ def test_readyz_allows_a_slow_frame_in_flight_up_to_its_own_limit(
                 loaded.set()
             assert source.parked.wait(timeout=10.0)
             assert client.get("/readyz").status_code == 200
+
+
+class _EveryOtherKeyframeGrounder(_OneBoxGrounder):
+    """Sees the box on even calls and nothing on odd ones, so every other keyframe is crop-less."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        self.calls += 1
+        if self.calls % 2 == 0:
+            return []
+        return super().ground(frame_bgr, prompts, score_threshold=score_threshold)
+
+
+def test_readyz_stays_unready_while_sync_writes_fail_between_empty_keyframes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    encoder = _SwitchableEncoder()
+    encoder.failing = False
+    grounder = _EveryOtherKeyframeGrounder()
+    source = _EndlessSource()
+    with _index(tmp_path) as index:
+        real_upsert = index.upsert_observations_batch
+        writes = {"failing": True, "attempted": 0}
+
+        def _upsert(items: Sequence[ObservationBatchItem]) -> list[str]:
+            if items:
+                writes["attempted"] += 1
+                if writes["failing"]:
+                    raise sqlite3.OperationalError("database or disk is full")
+            return real_upsert(items)
+
+        monkeypatch.setattr(index, "upsert_observations_batch", _upsert)
+        hub = LiveFrameHub()
+        pipe = HotPathPipeline(
+            PipelineConfig(
+                cam_id="cam-rob",
+                keyframe_interval=1,
+                enable_cmc=False,
+                enable_reid_recovery=False,
+                adaptive_keyframe_stride=False,
+                motion_gate=MotionGateConfig(enabled=False),
+            ),
+            grounder=grounder,
+            encoder=encoder,
+            index=index,
+            live_hub=hub,
+            tracker_backend="python",
+            publish_jpeg=False,
+        )
+        manager = RtspStreamManager(source, pipe, retry_backoff_sec=0.01)
+        state = ServiceState(
+            cam_id="cam-rob",
+            index=index,
+            text_encoder=encoder,
+            live_hub=hub,
+            stream_manager=manager,
+            manage_lifecycle=False,
+        )
+        with _running(source, manager), TestClient(create_app(state)) as client:
+            _wait_until(lambda: writes["attempted"] >= 6)
+            assert grounder.calls > writes["attempted"], "crop-less keyframes must be interleaved"
+            assert index.observation_count() == 0
+            samples = []
+            for _ in range(40):
+                resp = client.get("/readyz")
+                samples.append((resp.status_code, resp.json()["reasons"]))
+                time.sleep(0.02)
+            assert manager.status()["running"] is True
+            missed = [s for s in samples if s[0] != 503 or "indexing_failing" not in s[1]]
+            assert not missed, f"{len(missed)}/40 samples did not report it, e.g. {missed[0]}"
+
+            writes["failing"] = False
+            _wait_until(lambda: client.get("/readyz").status_code == 200)
+            assert index.observation_count() > 0

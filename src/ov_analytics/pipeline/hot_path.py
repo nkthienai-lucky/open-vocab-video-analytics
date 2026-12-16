@@ -279,7 +279,7 @@ class HotPathPipeline:
 
     @property
     def indexing_consecutive_failures(self) -> int:
-        """Async embed/index jobs that failed since the last one that indexed crops."""
+        """Embed/index attempts (sync or async) that failed since the last one that wrote crops."""
         with self._grounder_health_lock:
             return self._indexing_consecutive_failures
 
@@ -989,40 +989,48 @@ class HotPathPipeline:
                             ]:
                                 self._last_indexed_frame.pop(k, None)
                 elif selected_crops:
-                    with self._tier_ctx(self._encoder):
-                        embeddings = self._encoder.encode_crops(selected_crops)
-                    if self._reid is not None:
-                        with self._reid_lock:
-                            selected_tracks = self._reid.resolve_and_update(
-                                selected_tracks,
-                                embeddings,
-                                frame_idx=frame.frame_idx,
-                                frame_wh=(w, h),
-                                live_raw_ids=live_offset_ids,
-                                unencoded_active_tracks=unencoded_active,
+                    # Only keyframes with crops report: an empty one says nothing about
+                    # whether encoding and writing work.
+                    try:
+                        with self._tier_ctx(self._encoder):
+                            embeddings = self._encoder.encode_crops(selected_crops)
+                        if self._reid is not None:
+                            with self._reid_lock:
+                                selected_tracks = self._reid.resolve_and_update(
+                                    selected_tracks,
+                                    embeddings,
+                                    frame_idx=frame.frame_idx,
+                                    frame_wh=(w, h),
+                                    live_raw_ids=live_offset_ids,
+                                    unencoded_active_tracks=unencoded_active,
+                                )
+                                tracks = self._reid.remap_tracks(tracks)
+                        batch_items = [
+                            ObservationBatchItem(
+                                track_id=trk.track_id,
+                                cam_id=self.config.cam_id,
+                                class_label=self._labels.label_for(trk.class_id),
+                                frame_idx=obs_frame_idx,
+                                ts_ms=obs_ts_ms,
+                                bbox_xyxy=box,
+                                conf=trk.conf,
+                                embedding=emb,
+                                thumbnail_jpeg=thumb,
                             )
-                            tracks = self._reid.remap_tracks(tracks)
-                    batch_items = [
-                        ObservationBatchItem(
-                            track_id=trk.track_id,
-                            cam_id=self.config.cam_id,
-                            class_label=self._labels.label_for(trk.class_id),
-                            frame_idx=obs_frame_idx,
-                            ts_ms=obs_ts_ms,
-                            bbox_xyxy=box,
-                            conf=trk.conf,
-                            embedding=emb,
-                            thumbnail_jpeg=thumb,
-                        )
-                        for trk, box, emb, thumb in zip(
-                            selected_tracks,
-                            obs_boxes,
-                            embeddings,
-                            self._thumbnails_for(selected_crops),
-                            strict=True,
-                        )
-                    ]
-                    indexed_count = self._upsert_observations(batch_items)
+                            for trk, box, emb, thumb in zip(
+                                selected_tracks,
+                                obs_boxes,
+                                embeddings,
+                                self._thumbnails_for(selected_crops),
+                                strict=True,
+                            )
+                        ]
+                        indexed_count = self._upsert_observations(batch_items)
+                    except Exception:
+                        self._record_indexing_outcome(False)
+                        raise
+                    if batch_items:
+                        self._record_indexing_outcome(True)
                     with self._reid_lock:
                         for trk in selected_tracks:
                             self._last_indexed_frame[int(trk.track_id)] = frame.frame_idx
