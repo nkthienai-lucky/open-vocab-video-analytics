@@ -180,9 +180,6 @@ class RtspStreamManager:
         # Dropped frames in a row in this source session; bounded by the retry budget.
         self._frame_failure_streak = 0
         self._good_frame_streak = 0
-        # Dropped frames since the last frame that completed a grounding step. Non-keyframes
-        # skip most of the pipeline, so their success says nothing about the keyframe path.
-        self._failures_since_keyframe = 0
         self._error_counts: dict[str, int] = {}
         self._last_error: str | None = None
         self._started_monotonic: float | None = None
@@ -484,7 +481,9 @@ class RtspStreamManager:
                 "uptime_sec": round(elapsed, 3),
                 "buffered_frames": len(self._buffer),
                 "consecutive_errors": self._consecutive_errors,
-                "failures_since_keyframe": self._failures_since_keyframe,
+                "keyframe_consecutive_failures": int(
+                    getattr(self._pipeline, "keyframe_consecutive_failures", 0)
+                ),
                 "grounder_consecutive_failures": int(
                     getattr(self._pipeline, "grounder_consecutive_failures", 0)
                 ),
@@ -536,7 +535,6 @@ class RtspStreamManager:
                 self._consecutive_errors += 1
                 self._frame_failure_streak += 1
                 self._good_frame_streak = 0
-                self._failures_since_keyframe += 1
                 exhausted = self._frame_failure_streak > self._max_consecutive_retryable_errors
             log = self._logger.error if fatal or exhausted else self._logger.warning
             log(
@@ -564,7 +562,6 @@ class RtspStreamManager:
             self._frames_processed += 1
             if res.ran_grounder:
                 self._keyframe_ground_calls += 1
-                self._failures_since_keyframe = 0
             if res.gate_reason == "static_skip":
                 self._motion_skips += 1
             self._embeddings_indexed += res.indexed_count

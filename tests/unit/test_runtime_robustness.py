@@ -410,49 +410,6 @@ def test_exhausted_frame_failure_budget_reconnects_and_recovers(
             assert source.open_calls == 2
 
 
-def test_readyz_reports_frames_that_keep_failing_after_grounding(tmp_path: Path) -> None:
-    source = _ParkedSource(num_frames=20)
-    with _index(tmp_path) as index:
-        hub = LiveFrameHub()
-        pipe = _pipeline(index, _SwitchableGrounder(None), hub=hub)
-        real = pipe.process_frame
-        calls = 0
-
-        def _encoder_dead_on_keyframes(*args: Any, **kwargs: Any) -> Any:
-            nonlocal calls
-            calls += 1
-            if calls % 2 == 1:
-                raise ov_error("CV_REID_001", "crop encode failed")
-            res = real(*args, **kwargs)
-            return type(res)(
-                frame_idx=res.frame_idx,
-                ts_ms=res.ts_ms,
-                ran_grounder=False,
-                gate_reason=res.gate_reason,
-                tracks=res.tracks,
-                indexed_count=0,
-            )
-
-        pipe.process_frame = _encoder_dead_on_keyframes  # type: ignore[method-assign]
-        manager = RtspStreamManager(source, pipe, retry_backoff_sec=0.01)
-        state = ServiceState(
-            cam_id="cam-rob",
-            index=index,
-            text_encoder=SyntheticEmbeddingEncoder(dim=768),
-            live_hub=hub,
-            stream_manager=manager,
-            manage_lifecycle=False,
-        )
-        with _running(source, manager), TestClient(create_app(state)) as client:
-            assert source.parked.wait(timeout=20.0)
-            st = manager.status()
-            assert st["running"] is True
-            assert st["consecutive_errors"] == 0
-            resp = client.get("/readyz")
-            assert resp.status_code == 503, resp.json()
-            assert resp.json()["reasons"] == ["stream_frames_failing"]
-
-
 # --- Shutdown must not wait for an MJPEG viewer to go away ---
 
 _MJPEG_SERVER_SCRIPT = """
@@ -1097,3 +1054,50 @@ def test_reconnect_backoff_resets_only_after_a_healthy_session(
         with _running(source, manager):
             _wait_until(lambda: len(attempts) >= 4, timeout_sec=30.0)
         assert attempts[:4] == expected_attempts
+
+
+@contextmanager
+def _parked_readyz(
+    index: SemanticVideoIndex,
+    pipe: HotPathPipeline,
+    num_frames: int,
+) -> Iterator[tuple[RtspStreamManager, TestClient]]:
+    source = _ParkedSource(num_frames=num_frames)
+    manager = RtspStreamManager(source, pipe, retry_backoff_sec=0.01)
+    state = ServiceState(
+        cam_id="cam-rob",
+        index=index,
+        text_encoder=SyntheticEmbeddingEncoder(dim=768),
+        live_hub=pipe.live_hub,
+        stream_manager=manager,
+        manage_lifecycle=False,
+    )
+    with _running(source, manager), TestClient(create_app(state)) as client:
+        assert source.parked.wait(timeout=20.0)
+        yield manager, client
+
+
+def test_readyz_reports_a_stage_that_fails_on_every_keyframe(tmp_path: Path) -> None:
+    encoder = _SwitchableEncoder()
+    with _index(tmp_path) as index:
+        pipe = _detecting_pipeline(index, encoder, async_embedding=False)
+        with _parked_readyz(index, pipe, num_frames=20) as (manager, client):
+            st = manager.status()
+            assert st["running"] is True
+            assert st["consecutive_errors"] == 0  # non-keyframes succeed in between
+            assert encoder.crop_calls >= 3
+            resp = client.get("/readyz")
+            assert resp.status_code == 503, resp.json()
+            assert resp.json()["reasons"] == ["stream_frames_failing"]
+
+
+def test_readyz_ignores_isolated_frame_drops_between_keyframes(tmp_path: Path) -> None:
+    with _index(tmp_path) as index:
+        pipe = _pipeline(index, _SwitchableGrounder(None), keyframe_interval=100)
+        _fail_on_calls(pipe, lambda: RuntimeError("isolated decode blip"), {3, 6, 9})
+        with _parked_readyz(index, pipe, num_frames=12) as (manager, client):
+            st = manager.status()
+            assert st["frames_processed"] == 9
+            assert st["error_counts"] == {"RuntimeError": 3}
+            resp = client.get("/readyz")
+            assert resp.status_code == 200, resp.json()

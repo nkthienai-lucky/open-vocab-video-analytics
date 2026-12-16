@@ -241,6 +241,7 @@ class HotPathPipeline:
         self._grounder_health_lock = threading.Lock()
         self._grounder_consecutive_failures = 0
         self._indexing_consecutive_failures = 0
+        self._keyframe_consecutive_failures = 0
         self._tracker = UnifiedTracker(
             config.tracker,
             backend=self._tracker_backend,
@@ -270,6 +271,21 @@ class HotPathPipeline:
         with self._grounder_health_lock:
             self._indexing_consecutive_failures = (
                 0 if succeeded else self._indexing_consecutive_failures + 1
+            )
+
+    @property
+    def keyframe_consecutive_failures(self) -> int:
+        """Frames that raised while applying a grounding step, since the last one that didn't.
+
+        Frames without a grounding step neither add to this nor reset it.
+        """
+        with self._grounder_health_lock:
+            return self._keyframe_consecutive_failures
+
+    def _record_keyframe_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._keyframe_consecutive_failures = (
+                0 if succeeded else self._keyframe_consecutive_failures + 1
             )
 
     def close(self) -> None:
@@ -628,6 +644,24 @@ class HotPathPipeline:
         score_threshold: float = 0.25,
     ) -> HotPathFrameResult:
         """Process one VideoFrame sequentially through MotionGate, Grounder, Tracker, and Index."""
+        keyframe_started: list[bool] = []
+        try:
+            result = self._process_frame(frame, prompts, score_threshold, keyframe_started)
+        except Exception:
+            if keyframe_started:
+                self._record_keyframe_outcome(False)
+            raise
+        if result.ran_grounder:
+            self._record_keyframe_outcome(True)
+        return result
+
+    def _process_frame(
+        self,
+        frame: VideoFrame,
+        prompts: Sequence[str],
+        score_threshold: float,
+        keyframe_started: list[bool],
+    ) -> HotPathFrameResult:
         valid_prompts = self._validate_prompts(prompts)
         h, w = frame.frame_bgr.shape[:2]
 
@@ -725,6 +759,7 @@ class HotPathPipeline:
                         async_res = None
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
                     ran_grounder = True
+                    keyframe_started.append(True)
                     self._ground_step += 1
                     warped_dets = self._project_detections_since(
                         async_res.detections,
@@ -788,6 +823,7 @@ class HotPathPipeline:
                 )
             else:
                 ran_grounder = True
+                keyframe_started.append(True)
                 self._frames_since_ground = 0
                 self._ground_step += 1
                 self._last_async_prompts = tuple(valid_prompts)

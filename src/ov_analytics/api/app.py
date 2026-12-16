@@ -98,7 +98,7 @@ class StreamStatusResponse(_StrictApiModel):
     buffered_frames: int = 0
     consecutive_errors: int = 0
     grounder_consecutive_failures: int = 0
-    failures_since_keyframe: int = 0
+    keyframe_consecutive_failures: int = 0
     indexing_consecutive_failures: int = 0
     reconnect_count: int = 0
     reconnecting: bool = False
@@ -183,7 +183,7 @@ class ServiceState:
     probe: GpuMemoryProbe | None = None
     manage_lifecycle: bool = True
     # /readyz reports `grounder_failing` once this many grounding attempts in a row have failed,
-    # `stream_frames_failing` once this many frames were dropped with no keyframe completing, and
+    # `stream_frames_failing` once this many keyframes in a row have raised, and
     # `indexing_failing` once this many async embed/index jobs in a row have failed.
     grounder_failure_threshold: int = 3
     # /readyz reports `stream_stalled:<cam>` when a running stream has not completed a frame for
@@ -431,7 +431,9 @@ def create_app(state: ServiceState) -> FastAPI:
                 reasons.append("stream_consecutive_errors")
             if int(st.get("grounder_consecutive_failures", 0)) >= state.grounder_failure_threshold:
                 reasons.append("grounder_failing")
-            elif int(st.get("failures_since_keyframe", 0)) >= state.grounder_failure_threshold:
+            elif int(st.get("keyframe_consecutive_failures", 0)) >= (
+                state.grounder_failure_threshold
+            ):
                 reasons.append("stream_frames_failing")
             if int(st.get("indexing_consecutive_failures", 0)) >= state.grounder_failure_threshold:
                 reasons.append("indexing_failing")
@@ -457,7 +459,7 @@ def create_app(state: ServiceState) -> FastAPI:
                 grounder_failures = int(sub_st.get("grounder_consecutive_failures", 0))
                 if grounder_failures >= state.grounder_failure_threshold:
                     reasons.append(f"grounder_failing:{cid}")
-                elif int(sub_st.get("failures_since_keyframe", 0)) >= (
+                elif int(sub_st.get("keyframe_consecutive_failures", 0)) >= (
                     state.grounder_failure_threshold
                 ):
                     reasons.append(f"stream_frames_failing:{cid}")
