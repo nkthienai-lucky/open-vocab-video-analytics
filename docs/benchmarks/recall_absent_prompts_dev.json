@@ -1,0 +1,219 @@
+{
+  "benchmark": "davis2017 false tracks under prompts for absent classes",
+  "split": "dev half of split.json (15 videos)",
+  "provenance": {
+    "harness": {
+      "sha": "e25fdbec1ec412fbfb17aed214a110925595c3a2",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "e25fdbec1ec412fbfb17aed214a110925595c3a2",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "vocabulary": [
+      "an elephant",
+      "a giraffe",
+      "a zebra",
+      "a penguin",
+      "a piano",
+      "a violin",
+      "a refrigerator",
+      "a microwave oven",
+      "a pizza",
+      "a submarine"
+    ],
+    "lag": 0,
+    "configs": {
+      "before": {
+        "pipeline": {
+          "objectness_recovery": {
+            "enabled": false
+          },
+          "keyframe_interval": 5
+        },
+        "tracker": {
+          "min_consecutive_frames": 2
+        }
+      },
+      "default": {
+        "pipeline": {},
+        "tracker": {}
+      }
+    },
+    "note": "Re-ID off and a constant encoder; absence of the classes is by construction of the prompt list and was not checked frame by frame."
+  },
+  "results": {
+    "before": {
+      "frames": 955,
+      "false_boxes": 60,
+      "false_boxes_per_frame": 0.0628,
+      "false_tracks": 1,
+      "videos_with_a_false_track": 1,
+      "per_sequence": {
+        "bike-packing": {
+          "frames": 69,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "bmx-trees": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "breakdance": {
+          "frames": 84,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "camel": {
+          "frames": 90,
+          "boxes": 60,
+          "tracks": 1
+        },
+        "goat": {
+          "frames": 90,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "gold-fish": {
+          "frames": 78,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "horsejump-high": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "india": {
+          "frames": 81,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "judo": {
+          "frames": 34,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "kite-surf": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "lab-coat": {
+          "frames": 47,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "mbike-trick": {
+          "frames": 79,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "motocross-jump": {
+          "frames": 40,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "scooter-black": {
+          "frames": 43,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "shooting": {
+          "frames": 40,
+          "boxes": 0,
+          "tracks": 0
+        }
+      }
+    },
+    "default": {
+      "frames": 955,
+      "false_boxes": 186,
+      "false_boxes_per_frame": 0.1948,
+      "false_tracks": 4,
+      "videos_with_a_false_track": 3,
+      "per_sequence": {
+        "bike-packing": {
+          "frames": 69,
+          "boxes": 51,
+          "tracks": 1
+        },
+        "bmx-trees": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "breakdance": {
+          "frames": 84,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "camel": {
+          "frames": 90,
+          "boxes": 114,
+          "tracks": 2
+        },
+        "goat": {
+          "frames": 90,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "gold-fish": {
+          "frames": 78,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "horsejump-high": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "india": {
+          "frames": 81,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "judo": {
+          "frames": 34,
+          "boxes": 21,
+          "tracks": 1
+        },
+        "kite-surf": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "lab-coat": {
+          "frames": 47,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "mbike-trick": {
+          "frames": 79,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "motocross-jump": {
+          "frames": 40,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "scooter-black": {
+          "frames": 43,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "shooting": {
+          "frames": 40,
+          "boxes": 0,
+          "tracks": 0
+        }
+      }
+    }
+  }
+}
