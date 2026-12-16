@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -17,16 +15,12 @@ from cv_edge_sdk.inference.multi_tensor import (
     create_multi_tensor_runner as _sdk_create_multi_tensor_runner,
 )
 from cv_edge_sdk.observability.errors import ErrorRegistry
-from cv_edge_sdk.observability.logging import StructuredLogger
 from cv_edge_sdk.runtime.nvml_probe import GpuMemoryProbe, NvmlGpuProbe, StaticGpuProbe
 from cv_edge_sdk.runtime.vram_governor import (
     GovernorState,
     TierLease,
     TierName,
     VramBudgetConfig,
-)
-from cv_edge_sdk.runtime.vram_governor import (
-    VramBudgetGovernor as _SdkVramBudgetGovernor,
 )
 
 from ov_analytics.errors import OV_ERROR_REGISTRY
@@ -36,32 +30,12 @@ from ov_analytics.runtime.precision_gate import (
     assert_precision_gate_passed,
     evaluate_embedding_parity,
 )
+from ov_analytics.runtime.vram_governor import VramBudgetGovernor
 
 MultiBackendName = Literal["onnx_cpu", "onnx_cuda", "trt_fp16", "trt_int8"]
 BaseMultiTensorRunner = MultiTensorRunner
 NullGpuProbe = StaticGpuProbe
 VramLease = TierLease
-
-
-class VramBudgetGovernor(_SdkVramBudgetGovernor):
-    """VramBudgetGovernor pre-bound to OV_ERROR_REGISTRY."""
-
-    def __init__(
-        self,
-        config: VramBudgetConfig | None = None,
-        *,
-        probe: GpuMemoryProbe | None = None,
-        logger: StructuredLogger | None = None,
-        clock: Callable[[], float] = time.monotonic,
-        registry: ErrorRegistry = OV_ERROR_REGISTRY,
-    ) -> None:
-        super().__init__(
-            config,
-            probe=probe,
-            logger=logger,
-            clock=clock,
-            registry=registry,
-        )
 
 
 def create_multi_tensor_runner(

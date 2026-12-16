@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
 from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
 from fastapi.testclient import TestClient
 
@@ -27,7 +28,8 @@ from ov_analytics.api import RtspStreamManager, ServiceState, create_app
 from ov_analytics.errors import ov_error
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.pipeline import HotPathPipeline
-from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
+from ov_analytics.runtime import TierName, VramBudgetGovernor
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig, VramBudgetConfig
 
 
 def _frame(idx: int, cam_id: str = "cam-rob") -> VideoFrame:
@@ -612,3 +614,118 @@ def test_service_state_rejects_invalid_freshness_limits(
             live_hub=LiveFrameHub(),
             **{field: value},  # type: ignore[arg-type]
         )
+
+
+# --- Components that are resident together must be charged together ---
+
+
+def _use(gov: VramBudgetGovernor, tier: TierName, mb: int | None) -> None:
+    with gov.acquire_tier(tier, mb):
+        pass
+
+
+def test_governor_charges_every_resident_component_of_a_tier() -> None:
+    gov = VramBudgetGovernor()
+    _use(gov, "hot", 800)  # OWLv2
+    _use(gov, "hot", 1200)  # SigLIP 2
+    assert gov.resident_mb_for("hot") == 2000
+    assert gov.total_managed_mb == 2000
+
+
+def test_governor_charges_a_component_once_across_repeated_and_nested_leases() -> None:
+    gov = VramBudgetGovernor()
+    for _ in range(3):
+        # HotPathPipeline takes a lease around the adapter, and the adapter takes its own.
+        with gov.acquire_tier("hot", 800) as outer, gov.acquire_tier("hot", 800) as inner:
+            assert outer.reserved_mb == inner.reserved_mb == 800
+        _use(gov, "hot", 1200)
+    assert gov.resident_mb_for("hot") == 2000
+
+
+def test_governor_forgets_components_when_their_tier_is_evicted() -> None:
+    gov = VramBudgetGovernor()
+    _use(gov, "hot", 800)
+    _use(gov, "hot", 1200)
+    assert gov.evict_tier("hot")
+    _use(gov, "hot", 1200)
+    assert gov.resident_mb_for("hot") == 1200
+
+
+def test_governor_lease_without_estimate_reserves_the_tier_budget() -> None:
+    gov = VramBudgetGovernor(VramBudgetConfig(hot_tier_mb=2200))
+    _use(gov, "hot", None)
+    assert gov.resident_mb_for("hot") == 2200
+    _use(gov, "hot", 800)
+    _use(gov, "hot", 1200)
+    assert gov.resident_mb_for("hot") == 2200
+    _use(gov, "hot", 500)
+    assert gov.resident_mb_for("hot") == 2500
+
+
+def test_governor_rejects_a_second_component_that_does_not_fit() -> None:
+    gov = VramBudgetGovernor(VramBudgetConfig(hard_ceiling_mb=1800))
+    _use(gov, "hot", 800)
+    with pytest.raises(AppError) as exc_info:
+        _use(gov, "hot", 1200)
+    assert exc_info.value.code_str == "CV_VRAM_001"
+    assert gov.resident_mb_for("hot") == 800
+    assert gov.active_leases_for("hot") == 0
+    # The rejected component is not charged to later requests.
+    _use(gov, "hot", 900)
+    assert gov.resident_mb_for("hot") == 1700
+
+
+def test_governor_counts_a_component_whose_admission_is_still_in_flight() -> None:
+    in_handler = threading.Event()
+    finish_handler = threading.Event()
+
+    def _slow_shed() -> None:
+        in_handler.set()
+        assert finish_handler.wait(timeout=10.0)
+
+    gov = VramBudgetGovernor(VramBudgetConfig(hard_ceiling_mb=3500))
+    gov.register_shed_handler("vlm", _slow_shed)
+    _use(gov, "vlm", 3000)
+
+    # SigLIP's admission pauses inside the VLM shed handler. OWLv2 alone would fit next to the
+    # still-resident VLM (3400), but OWLv2 plus the in-flight SigLIP would not (4600).
+    siglip = threading.Thread(target=_use, args=(gov, "hot", 1200), daemon=True)
+    siglip.start()
+    try:
+        assert in_handler.wait(timeout=10.0)
+        with pytest.raises(AppError) as exc_info:
+            _use(gov, "hot", 400)
+        assert exc_info.value.code_str == "CV_VRAM_001"
+    finally:
+        finish_handler.set()
+        siglip.join(timeout=10.0)
+    assert not siglip.is_alive()
+    _use(gov, "hot", 400)
+    assert gov.resident_mb_for("hot") == 1600
+
+
+def test_governor_admits_the_demo_workload_by_alternating_mask_and_vlm() -> None:
+    """Estimates from ops/demo_server.py on the default 6656 MiB ceiling."""
+    gov = VramBudgetGovernor()
+    shed: list[str] = []
+    for tier in ("hot", "mask", "vlm"):
+        gov.register_shed_handler(tier, lambda tier=tier: shed.append(tier))
+
+    _use(gov, "hot", 800)  # OWLv2
+    _use(gov, "hot", 1200)  # SigLIP 2 vision
+    _use(gov, "mask", 1800)  # SAM 2
+    assert shed == []
+    assert gov.total_managed_mb == 3800
+
+    _use(gov, "vlm", 3500)  # SmolVLM2: 7300 MiB with SAM 2 cached, so SAM 2 goes
+    assert shed == ["mask"]
+    assert gov.total_managed_mb == 5500
+
+    _use(gov, "mask", 1800)
+    assert shed == ["mask", "vlm"]
+    assert gov.total_managed_mb == 3800
+
+    for mb in (800, 1200):  # the live stream is never shed or refused
+        _use(gov, "hot", mb)
+    assert shed == ["mask", "vlm"]
+    assert gov.resident_mb_for("hot") == 2000
