@@ -369,3 +369,102 @@ def test_reopening_with_a_different_embedding_dim_is_rejected(tmp_path: Path) ->
 
     with pytest.raises(AppError, match="CV_QUERY_002"):
         SemanticVideoIndex(db_path, embedding_dim=16, gallery_backend="python")
+
+
+# --- Time-based pruning across process restarts (each run has its own stream clock) ------------
+
+_MIN = 60_000
+_HOUR = 60 * _MIN
+
+
+def _write_run(db_path: Path, timestamps_ms: list[int], *, masks: bool = False) -> list[str]:
+    """One index session (= one run) writing an observation, optionally a mask, per timestamp."""
+    idx = SemanticVideoIndex(db_path, embedding_dim=8, gallery_backend="python")
+    rle = encode_mask_rle(np.ones((4, 4), dtype=np.uint8))
+    try:
+        uids = [_add(idx, track_id=1, frame_idx=i, ts_ms=ts) for i, ts in enumerate(timestamps_ms)]
+        if masks:
+            for uid, ts in zip(uids, timestamps_ms, strict=True):
+                idx.record_mask_event(
+                    event_id=f"mask:{uid}",
+                    cam_id="cam0",
+                    record=TrackMaskRecord(
+                        track_id=1, frame_idx=0, ts_ms=ts, class_label="car", mask_rle=rle
+                    ),
+                )
+        return uids
+    finally:
+        idx.close()
+
+
+def _mask_ids(path: Path) -> set[str]:
+    with sqlite3.connect(path) as conn:
+        return {str(r[0]) for r in conn.execute("SELECT event_id FROM mask_events")}
+
+
+def test_prune_older_than_still_expires_rows_of_a_run_after_a_restart(tmp_path: Path) -> None:
+    db_path = tmp_path / "prune_runs.sqlite3"
+    run0 = _write_run(db_path, [h * _HOUR for h in range(10)], masks=True)
+    run1 = _write_run(db_path, [m * _MIN for m in range(120)], masks=True)
+    expected = set(run0[1:]) | set(run1[60:])
+
+    idx = SemanticVideoIndex(db_path, embedding_dim=8, gallery_backend="python")
+    try:
+        stats = idx.prune_older_than(_HOUR)
+        assert stats["observations"] == 61
+        assert _db_uids(db_path) == expected
+        assert stats["mask_events"] == 61
+        assert _mask_ids(db_path) == {f"mask:{uid}" for uid in expected}
+        assert stats["gallery"] == 61
+        assert len(idx) == idx.observation_count() == len(expected)
+        again = idx.prune_older_than(_HOUR)
+        assert again["observations"] == again["mask_events"] == 0
+    finally:
+        idx.close()
+
+
+def test_prune_older_than_keeps_a_newest_run_that_is_shorter_than_the_cutoff(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "prune_young.sqlite3"
+    run0 = _write_run(db_path, [h * _HOUR for h in range(10)], masks=True)
+    run1 = _write_run(db_path, [m * _MIN for m in range(30)], masks=True)
+    expected = set(run0[1:]) | set(run1)
+
+    idx = SemanticVideoIndex(db_path, embedding_dim=8, gallery_backend="python")
+    try:
+        assert idx.prune_older_than(_HOUR)["observations"] == 1
+        assert _db_uids(db_path) == expected
+        assert _mask_ids(db_path) == {f"mask:{uid}" for uid in expected}
+        assert idx.prune_older_than(_HOUR)["observations"] == 0
+    finally:
+        idx.close()
+
+
+def test_prune_older_than_drops_a_short_run_that_has_been_superseded(tmp_path: Path) -> None:
+    db_path = tmp_path / "prune_superseded.sqlite3"
+    _write_run(db_path, [m * _MIN for m in range(30)])
+    run1 = _write_run(db_path, [m * _MIN for m in range(120)])
+
+    idx = SemanticVideoIndex(db_path, embedding_dim=8, gallery_backend="python")
+    try:
+        assert idx.prune_older_than(_HOUR)["observations"] == 90
+        assert _db_uids(db_path) == set(run1[60:])
+    finally:
+        idx.close()
+
+
+def test_prune_older_than_known_limit_reconnect_within_one_run(tmp_path: Path) -> None:
+    """Pins the documented limit: a reconnect inside a run does not start a new clock scope."""
+    db_path = tmp_path / "prune_reconnect.sqlite3"
+    idx = SemanticVideoIndex(db_path, embedding_dim=8, gallery_backend="python")
+    try:
+        before = [_add(idx, track_id=1, frame_idx=h, ts_ms=h * _HOUR) for h in range(10)]
+        after = [_add(idx, track_id=2, frame_idx=m, ts_ms=m * _MIN) for m in range(120)]
+
+        assert idx.prune_older_than(_HOUR)["observations"] == 1
+        # The 60 post-reconnect rows below the cutoff are retained: they sit behind kept rows
+        # of the same (camera, run). Fixing this needs a persisted per-reconnect segment id.
+        assert _db_uids(db_path) == set(before[1:]) | set(after)
+    finally:
+        idx.close()

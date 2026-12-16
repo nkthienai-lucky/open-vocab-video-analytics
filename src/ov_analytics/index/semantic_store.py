@@ -103,6 +103,12 @@ def _track_uid(cam_id: str, track_id: int, run_id: int) -> str:
     return f"{cam_id}:{track_id}{suffix}"
 
 
+def _track_scope(track_uid: str) -> tuple[str, int]:
+    """Inverse of `_track_uid` for the parts that define a stream clock: `(cam_id, run_id)`."""
+    cam_id, _, tail = track_uid.rpartition(":")
+    return cam_id, int(tail.partition("~")[2] or 0)
+
+
 def _gallery_global_id(track_uid: str) -> str:
     """Gallery `global_id` is the track component of the storage key: `7` or `7~2`."""
     return track_uid.rpartition(":")[2]
@@ -601,38 +607,53 @@ class SemanticVideoIndex:
         )
         return old_uids, max(0, int(trk_cur.rowcount or 0))
 
-    def _expired_observation_uids_locked(self, cutoff_ts_ms: int) -> list[str]:
-        rows = self._db.fetchall(
-            """
-            SELECT o.uid
-            FROM observations AS o
-            JOIN tracks AS t ON t.track_uid = o.track_uid
-            LEFT JOIN (
-                SELECT t2.cam_id AS cam_id, MIN(o2.rowid) AS first_kept
-                FROM observations AS o2
-                JOIN tracks AS t2 ON t2.track_uid = o2.track_uid
-                WHERE o2.ts_ms >= ?
-                GROUP BY t2.cam_id
-            ) AS k ON k.cam_id = t.cam_id
-            WHERE o.ts_ms < ? AND (k.first_kept IS NULL OR o.rowid < k.first_kept)
-            """,
-            (cutoff_ts_ms, cutoff_ts_ms),
-        )
-        return [str(r[0]) for r in rows]
+    def _expired_by_stream_time_locked(self, cutoff_ts_ms: int) -> tuple[list[str], list[str]]:
+        """Return `(observation uids, mask event ids)` that `prune_older_than` may delete.
 
-    def _expired_mask_event_ids_locked(self, cutoff_ts_ms: int) -> list[str]:
-        rows = self._db.fetchall(
-            "SELECT event_id, track_uid, ts_ms FROM mask_events ORDER BY rowid ASC"
+        Every run has its own stream clock, so rows are judged per (camera, run): a row expires
+        if `ts_ms < cutoff_ts_ms` and it was inserted before the first retained row of its table
+        in that scope. The one exception is a camera's newest run that has not reached the
+        cutoff yet while an earlier run still retains rows: its clock only just started.
+        """
+        tables = [
+            self._db.fetchall(f"SELECT {key}, track_uid, ts_ms FROM {table} ORDER BY rowid ASC")
+            for table, key in (("observations", "uid"), ("mask_events", "event_id"))
+        ]
+        reached: set[tuple[str, int]] = set()
+        newest_run: dict[str, int] = {}
+        expired_per_table: list[dict[tuple[str, int], list[str]]] = []
+        for rows in tables:
+            kept_here: set[tuple[str, int]] = set()
+            expired: dict[tuple[str, int], list[str]] = {}
+            for key, track_uid, ts_ms in rows:
+                scope = _track_scope(str(track_uid))
+                cam_id, run_id = scope
+                newest_run[cam_id] = max(newest_run.get(cam_id, run_id), run_id)
+                if int(ts_ms) >= cutoff_ts_ms:
+                    kept_here.add(scope)
+                elif scope not in kept_here:
+                    expired.setdefault(scope, []).append(str(key))
+            reached |= kept_here
+            expired_per_table.append(expired)
+
+        def _clock_just_started(scope: tuple[str, int]) -> bool:
+            cam_id, run_id = scope
+            return (
+                scope not in reached
+                and run_id == newest_run[cam_id]
+                and any(c == cam_id and r < run_id for c, r in reached)
+            )
+
+        obs_uids, mask_ids = (
+            [
+                key
+                for scope, keys in expired.items()
+                if not _clock_just_started(scope)
+                for key in keys
+            ]
+            for expired in expired_per_table
         )
-        cams_with_kept_row: set[str] = set()
-        expired: list[str] = []
-        for event_id, track_uid, ts_ms in rows:
-            cam_id = str(track_uid).rpartition(":")[0]
-            if int(ts_ms) >= cutoff_ts_ms:
-                cams_with_kept_row.add(cam_id)
-            elif cam_id not in cams_with_kept_row:
-                expired.append(str(event_id))
-        return expired
+        return obs_uids, mask_ids
 
     def _delete_in_chunks_locked(self, table: str, key: str, values: Sequence[str]) -> int:
         deleted = 0
@@ -652,16 +673,20 @@ class SemanticVideoIndex:
         """Evict gallery entries and purge SQLite records strictly older than cutoff_ts_ms.
 
         `ts_ms` on observations and mask events is stream time, which restarts at 0 when a source
-        reopens. A row is therefore only treated as older than the cutoff if, in addition to
-        `ts_ms < cutoff_ts_ms`, it was inserted before the first retained row (`ts_ms >= cutoff`)
-        of the same camera. VLM verifications carry their own `created_ts_ms` clock.
+        reopens, so the cutoff is applied per (camera, run); see
+        `_expired_by_stream_time_locked`. VLM verifications carry their own `created_ts_ms` clock.
+
+        Known limit: a source reconnect *within* one run does not start a new scope. Rows written
+        after it are not pruned, however small their `ts_ms`, for as long as an earlier row of the
+        same camera and run with `ts_ms >= cutoff_ts_ms` is retained. Count-based retention
+        (`retention_max_observations`) is unaffected. Lifting this needs a persisted per-reconnect
+        segment id.
         """
         if isinstance(cutoff_ts_ms, bool) or not isinstance(cutoff_ts_ms, int) or cutoff_ts_ms < 0:
             raise ValueError(f"cutoff_ts_ms must be non-negative int, got {cutoff_ts_ms!r}")
         with self._lock:
             with self._db.transaction():
-                obs_uids = self._expired_observation_uids_locked(cutoff_ts_ms)
-                mask_ids = self._expired_mask_event_ids_locked(cutoff_ts_ms)
+                obs_uids, mask_ids = self._expired_by_stream_time_locked(cutoff_ts_ms)
                 obs_del = self._delete_in_chunks_locked("observations", "uid", obs_uids)
                 mask_del = self._delete_in_chunks_locked("mask_events", "event_id", mask_ids)
                 vlm_cur = self._db.execute(
