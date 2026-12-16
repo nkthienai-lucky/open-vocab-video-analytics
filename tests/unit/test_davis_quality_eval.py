@@ -186,6 +186,28 @@ def test_split_is_a_partition_of_the_30_val_sequences() -> None:
     assert len(set(split["dev"]) | set(split["test"])) == 30
 
 
+RECALL_SPLIT_PATH = common.SPLIT_PATH.with_name("split_recall.json")
+
+
+def test_recall_split_keeps_val_and_its_relatives_out_of_the_held_out_test() -> None:
+    raw = json.loads(RECALL_SPLIT_PATH.read_text(encoding="utf-8"))
+    split = common.load_split(RECALL_SPLIT_PATH)
+    dev, test, excluded = set(split["dev"]), set(split["test"]), set(raw["excluded"])
+    assert (len(dev), len(test), len(excluded)) == (50, 28, 12)
+    assert len(dev | test | excluded) == 90
+    old = common.load_split()
+    assert set(old["dev"]) | set(old["test"]) <= dev
+    assert {"dog-agility", "horsejump-low", "scooter-gray", "paragliding", "hockey"} <= dev
+    assert not test & {"bus", "bear", "hockey"}
+
+
+def test_provenance_hashes_the_split_file_it_is_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(common, "_git", lambda _cwd, *argv: "")
+    default = common.provenance()["split_sha256"]
+    recall = common.provenance(RECALL_SPLIT_PATH)["split_sha256"]
+    assert default != recall
+
+
 def test_query_targets_stay_inside_their_split() -> None:
     split = common.load_split()
     queries = common.load_queries()["queries"]

@@ -1,0 +1,34 @@
+{
+  "description": "Frozen dev/test protocol over the 90 DAVIS-2017 trainval sequences for the detection-recall work (branch feat/recall-upgrade). Committed before any model was run on the test sequences. Assignment used sequence names, one mid-sequence frame per train sequence with its GT boxes drawn, and a search of this repository for sequences used by earlier benchmarks and demos; no detector or encoder output.",
+  "rules": {
+    "dev": "All 30 val sequences (both halves of split.json: the old test half has already been evaluated and reported), plus every train sequence that shares a name family / shoot with a val sequence (bmx, breakdance, car/classic-car, dance, dog, drift, horsejump, kite/surf, motocross/motorbike, paragliding, scooter), plus hockey (demo scene and Wave 1-2 benchmark clip).",
+    "test": "Every remaining train sequence with at least one annotated foreground object whose category is in the 15-prompt index_vocabulary of retrieval_queries.json. mallard-fly and mallard-water are related and are both in test.",
+    "excluded": "Train sequences whose main annotated objects are outside the 15-prompt vocabulary. They are in neither split.",
+    "frames": "All frames of every sequence, no subsampling.",
+    "exposure_caveats": "bear and bus were used by earlier soak/demo runs and are excluded. Earlier numeric parity checks (FP16/INT8 SigLIP 2 export, M5) sampled raw frames across DAVIS without annotations or threshold tuning."
+  },
+  "dev": [
+    "bike-packing", "blackswan", "bmx-trees", "breakdance", "camel",
+    "car-roundabout", "car-shadow", "cows", "dance-twirl", "dog",
+    "dogs-jump", "drift-chicane", "drift-straight", "goat", "gold-fish",
+    "horsejump-high", "india", "judo", "kite-surf", "lab-coat",
+    "libby", "loading", "mbike-trick", "motocross-jump", "paragliding-launch",
+    "parkour", "pigs", "scooter-black", "shooting", "soapbox",
+    "bmx-bumps", "breakdance-flare", "car-turn", "classic-car", "dance-jump",
+    "dancing", "dog-agility", "dog-gooses", "dogs-scale", "drift-turn",
+    "hockey", "horsejump-low", "kite-walk", "miami-surf", "motocross-bumps",
+    "motorbike", "paragliding", "scooter-board", "scooter-gray", "surf"
+  ],
+  "test": [
+    "boxing-fisheye", "cat-girl", "color-run", "crossing", "disc-jockey",
+    "drone", "flamingo", "hike", "kid-football", "lady-running",
+    "lindy-hop", "longboard", "lucia", "mallard-fly", "mallard-water",
+    "night-race", "rallye", "rollerblade", "schoolgirls", "skate-park",
+    "snowboard", "stroller", "stunt", "swing", "tennis",
+    "tuk-tuk", "upside-down", "walking"
+  ],
+  "excluded": [
+    "bear", "boat", "bus", "elephant", "koala", "planes-water",
+    "rhino", "sheep", "soccerball", "tractor-sand", "train", "varanus-cage"
+  ]
+}

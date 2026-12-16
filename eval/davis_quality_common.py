@@ -47,8 +47,8 @@ QUERIES_PATH = REPO_ROOT / "eval" / "davis_quality" / "retrieval_queries.json"
 DAVIS_FPS = 24.0
 
 
-def load_split() -> dict[str, list[str]]:
-    raw = json.loads(SPLIT_PATH.read_text(encoding="utf-8"))
+def load_split(path: Path = SPLIT_PATH) -> dict[str, list[str]]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
     return {"dev": list(raw["dev"]), "test": list(raw["test"])}
 
 
@@ -429,7 +429,7 @@ def _git(cwd: Path, *argv: str) -> str:
     ).stdout.strip()
 
 
-def provenance() -> dict[str, Any]:
+def provenance(split_path: Path = SPLIT_PATH) -> dict[str, Any]:
     """Git state of this harness and of the `ov_analytics` sources that are actually imported."""
     src_dir = Path(hot_path.__file__).resolve().parent
     out: dict[str, Any] = {}
@@ -438,7 +438,7 @@ def provenance() -> dict[str, Any]:
             "sha": _git(where, "rev-parse", "HEAD"),
             "dirty": bool(_git(where, "status", "--porcelain", "--untracked-files=no")),
         }
-    out["split_sha256"] = hashlib.sha256(SPLIT_PATH.read_bytes()).hexdigest()
+    out["split_sha256"] = hashlib.sha256(split_path.read_bytes()).hexdigest()
     out["queries_sha256"] = hashlib.sha256(QUERIES_PATH.read_bytes()).hexdigest()
     return out
 
