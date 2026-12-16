@@ -80,6 +80,17 @@ flowchart LR
 | **M6** | FastAPI Query/Ingest Service + `LiveFrameHub` + `MediaMTX` RTSP/WebRTC Integration + Final E2E Audit | **Done** (`4097243`) |
 | **Waves 1–3 & Release** | Edge Inference (`OWLv2 TRT FP16`, `NV12`/adaptive frame pacing, `SmolVLM2` NF4+BF16 vision, `SAM 2.1` occlusion skip, dedup query + SQLite WAL retention, `/readyz`, `/metrics` Prometheus, `ops/docker-compose.yml`, `ops/demo_server.py`, `900`-frame MediaMTX soak) | **Done** (`d009035` → `43ba1b5` + Soak/Ops) |
 
+### Đa luồng 4 camera: throughput và chất lượng đọc cùng nhau
+
+`539.38 FPS` (Wave 9B) là throughput **unpaced**, detector chỉ cập nhật trên `28/800` frame. Đo lại theo thời gian thực (4 camera DAVIS × `30 FPS`, `RTX 5060`, commit `0b1daa1`, lần chạy 1; [artifact](./docs/benchmarks/wave9b_multistream_paced.json), [lần chạy 2](./docs/benchmarks/wave9b_multistream_paced_run2.json), chi tiết ở [STATUS.md §2.8](./STATUS.md)):
+
+| Cấu hình | FPS xử lý (trên `120` đưa vào) | Fresh-detection Hz (4 cam) | Detection age p95 | Box recall@0.5 |
+|---|---|---|---|---|
+| Sync, `B=1` | `116.4` | `24.85` | `137.7 ms` | `0.573` |
+| Async, dynamic `B=4` (cấu hình `539 FPS`) | `119.7` | `25.55` | `236.1 ms` | `0.541` |
+
+Async giữ được gần như mọi frame nhưng detection cũ hơn và recall thấp hơn sync.
+
 ---
 
 ## 3. Vận hành Production & Demo (`ops/`)
