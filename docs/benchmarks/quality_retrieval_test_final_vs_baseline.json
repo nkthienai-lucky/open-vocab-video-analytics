@@ -1,0 +1,83 @@
+{
+  "split": "test",
+  "ci": "95% paired percentile bootstrap, 10000 resamples of video clusters, seed 0",
+  "before": {
+    "artifact": "quality_retrieval_test_baseline.json",
+    "variant": "default",
+    "provenance": {
+      "harness": {
+        "sha": "b17c4842bfc7d6be5d8f47deee28c70d7538bbcc",
+        "dirty": false
+      },
+      "ov_analytics": {
+        "sha": "b17c4842bfc7d6be5d8f47deee28c70d7538bbcc",
+        "dirty": false
+      },
+      "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+      "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+    }
+  },
+  "after": {
+    "artifact": "quality_retrieval_test_final.json",
+    "variant": "default",
+    "provenance": {
+      "harness": {
+        "sha": "dfd66fd3109ffa411cf1142f92b248b98e10a16d",
+        "dirty": false
+      },
+      "ov_analytics": {
+        "sha": "dfd66fd3109ffa411cf1142f92b248b98e10a16d",
+        "dirty": false
+      },
+      "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+      "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+    }
+  },
+  "deltas": {
+    "video_r_at_1": {
+      "before": 0.5,
+      "after": 0.5,
+      "delta": 0.0,
+      "delta_ci95": [
+        0.0,
+        0.0
+      ]
+    },
+    "video_r_at_5": {
+      "before": 0.6333,
+      "after": 0.6333,
+      "delta": 0.0,
+      "delta_ci95": [
+        0.0,
+        0.0
+      ]
+    },
+    "moment_r_at_1": {
+      "before": 0.4667,
+      "after": 0.4667,
+      "delta": 0.0,
+      "delta_ci95": [
+        0.0,
+        0.0
+      ]
+    },
+    "moment_r_at_5": {
+      "before": 0.5,
+      "after": 0.5,
+      "delta": 0.0,
+      "delta_ci95": [
+        0.0,
+        0.0
+      ]
+    },
+    "moment_mrr": {
+      "before": 0.4833,
+      "after": 0.4833,
+      "delta": 0.0,
+      "delta_ci95": [
+        0.0,
+        0.0
+      ]
+    }
+  }
+}

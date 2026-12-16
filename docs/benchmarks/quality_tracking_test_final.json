@@ -1,0 +1,519 @@
+{
+  "benchmark": "davis2017-val tracking, fixed detection lag",
+  "split": "test",
+  "provenance": {
+    "harness": {
+      "sha": "dfd66fd3109ffa411cf1142f92b248b98e10a16d",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "dfd66fd3109ffa411cf1142f92b248b98e10a16d",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "vocabulary": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab, sync embedding",
+    "lag": "L=0 sync grounding; L>0 async path, detections delivered L frames late",
+    "overrides": {
+      "pipeline": {},
+      "tracker": {},
+      "grounder": {}
+    },
+    "device": "cuda:0",
+    "matching": "class-agnostic CLEAR MOT matching of emitted track boxes to tight boxes of DAVIS object masks at IoU >= 0.5; DAVIS annotates foreground objects only, so tracks on unannotated objects count as false positives",
+    "ci": "95% percentile bootstrap, 10000 resamples of sequences, seed 0"
+  },
+  "lags": {
+    "0": {
+      "sequences": 15,
+      "frames": 1044,
+      "gt_boxes": 1792,
+      "true_positives": 636,
+      "false_positives": 282,
+      "id_switches": 2,
+      "recall": {
+        "value": 0.3549,
+        "ci95": [
+          0.1619,
+          0.5852
+        ]
+      },
+      "precision": {
+        "value": 0.6928,
+        "ci95": [
+          0.4343,
+          0.9238
+        ]
+      },
+      "f1": {
+        "value": 0.4694,
+        "ci95": [
+          0.2471,
+          0.6749
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.2701,
+        "ci95": [
+          0.058,
+          0.6145
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 1.1161,
+        "ci95": [
+          0.0,
+          3.3188
+        ]
+      },
+      "mota": {
+        "value": 0.1964,
+        "ci95": [
+          -0.0721,
+          0.4607
+        ]
+      },
+      "per_sequence": {
+        "blackswan": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "car-roundabout": {
+          "frames": 75,
+          "gt": 75,
+          "tp": 63,
+          "fp": 166,
+          "id_switches": 0
+        },
+        "car-shadow": {
+          "frames": 40,
+          "gt": 40,
+          "tp": 0,
+          "fp": 5,
+          "id_switches": 0
+        },
+        "cows": {
+          "frames": 104,
+          "gt": 104,
+          "tp": 104,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dance-twirl": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 0,
+          "fp": 14,
+          "id_switches": 0
+        },
+        "dog": {
+          "frames": 60,
+          "gt": 60,
+          "tp": 51,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dogs-jump": {
+          "frames": 66,
+          "gt": 198,
+          "tp": 93,
+          "fp": 19,
+          "id_switches": 0
+        },
+        "drift-chicane": {
+          "frames": 52,
+          "gt": 52,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "drift-straight": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 35,
+          "fp": 21,
+          "id_switches": 0
+        },
+        "libby": {
+          "frames": 49,
+          "gt": 49,
+          "tp": 49,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "loading": {
+          "frames": 50,
+          "gt": 150,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "paragliding-launch": {
+          "frames": 80,
+          "gt": 240,
+          "tp": 53,
+          "fp": 12,
+          "id_switches": 0
+        },
+        "parkour": {
+          "frames": 100,
+          "gt": 100,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "pigs": {
+          "frames": 79,
+          "gt": 237,
+          "tp": 188,
+          "fp": 0,
+          "id_switches": 2
+        },
+        "soapbox": {
+          "frames": 99,
+          "gt": 297,
+          "tp": 0,
+          "fp": 45,
+          "id_switches": 0
+        }
+      }
+    },
+    "3": {
+      "sequences": 15,
+      "frames": 1044,
+      "gt_boxes": 1792,
+      "true_positives": 516,
+      "false_positives": 334,
+      "id_switches": 2,
+      "recall": {
+        "value": 0.2879,
+        "ci95": [
+          0.1018,
+          0.5108
+        ]
+      },
+      "precision": {
+        "value": 0.6071,
+        "ci95": [
+          0.3352,
+          0.8427
+        ]
+      },
+      "f1": {
+        "value": 0.3906,
+        "ci95": [
+          0.1604,
+          0.6022
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.3199,
+        "ci95": [
+          0.1107,
+          0.6178
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 1.1161,
+        "ci95": [
+          0.0,
+          3.3188
+        ]
+      },
+      "mota": {
+        "value": 0.1004,
+        "ci95": [
+          -0.1497,
+          0.3506
+        ]
+      },
+      "per_sequence": {
+        "blackswan": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "car-roundabout": {
+          "frames": 75,
+          "gt": 75,
+          "tp": 60,
+          "fp": 140,
+          "id_switches": 0
+        },
+        "car-shadow": {
+          "frames": 40,
+          "gt": 40,
+          "tp": 0,
+          "fp": 2,
+          "id_switches": 0
+        },
+        "cows": {
+          "frames": 104,
+          "gt": 104,
+          "tp": 104,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dance-twirl": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 0,
+          "fp": 14,
+          "id_switches": 0
+        },
+        "dog": {
+          "frames": 60,
+          "gt": 60,
+          "tp": 48,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dogs-jump": {
+          "frames": 66,
+          "gt": 198,
+          "tp": 61,
+          "fp": 48,
+          "id_switches": 0
+        },
+        "drift-chicane": {
+          "frames": 52,
+          "gt": 52,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "drift-straight": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 0,
+          "fp": 31,
+          "id_switches": 0
+        },
+        "libby": {
+          "frames": 49,
+          "gt": 49,
+          "tp": 13,
+          "fp": 36,
+          "id_switches": 0
+        },
+        "loading": {
+          "frames": 50,
+          "gt": 150,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "paragliding-launch": {
+          "frames": 80,
+          "gt": 240,
+          "tp": 43,
+          "fp": 19,
+          "id_switches": 0
+        },
+        "parkour": {
+          "frames": 100,
+          "gt": 100,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "pigs": {
+          "frames": 79,
+          "gt": 237,
+          "tp": 187,
+          "fp": 1,
+          "id_switches": 2
+        },
+        "soapbox": {
+          "frames": 99,
+          "gt": 297,
+          "tp": 0,
+          "fp": 43,
+          "id_switches": 0
+        }
+      }
+    },
+    "6": {
+      "sequences": 15,
+      "frames": 1044,
+      "gt_boxes": 1792,
+      "true_positives": 410,
+      "false_positives": 389,
+      "id_switches": 2,
+      "recall": {
+        "value": 0.2288,
+        "ci95": [
+          0.051,
+          0.4521
+        ]
+      },
+      "precision": {
+        "value": 0.5131,
+        "ci95": [
+          0.1973,
+          0.7517
+        ]
+      },
+      "f1": {
+        "value": 0.3165,
+        "ci95": [
+          0.0808,
+          0.548
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.3726,
+        "ci95": [
+          0.1703,
+          0.6114
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 1.1161,
+        "ci95": [
+          0.0,
+          3.3188
+        ]
+      },
+      "mota": {
+        "value": 0.0106,
+        "ci95": [
+          -0.1977,
+          0.2635
+        ]
+      },
+      "per_sequence": {
+        "blackswan": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "car-roundabout": {
+          "frames": 75,
+          "gt": 75,
+          "tp": 61,
+          "fp": 94,
+          "id_switches": 0
+        },
+        "car-shadow": {
+          "frames": 40,
+          "gt": 40,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "cows": {
+          "frames": 104,
+          "gt": 104,
+          "tp": 104,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "dance-twirl": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 0,
+          "fp": 18,
+          "id_switches": 0
+        },
+        "dog": {
+          "frames": 60,
+          "gt": 60,
+          "tp": 26,
+          "fp": 18,
+          "id_switches": 0
+        },
+        "dogs-jump": {
+          "frames": 66,
+          "gt": 198,
+          "tp": 31,
+          "fp": 83,
+          "id_switches": 0
+        },
+        "drift-chicane": {
+          "frames": 52,
+          "gt": 52,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "drift-straight": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 0,
+          "fp": 16,
+          "id_switches": 0
+        },
+        "libby": {
+          "frames": 49,
+          "gt": 49,
+          "tp": 10,
+          "fp": 39,
+          "id_switches": 0
+        },
+        "loading": {
+          "frames": 50,
+          "gt": 150,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "paragliding-launch": {
+          "frames": 80,
+          "gt": 240,
+          "tp": 3,
+          "fp": 60,
+          "id_switches": 0
+        },
+        "parkour": {
+          "frames": 100,
+          "gt": 100,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "pigs": {
+          "frames": 79,
+          "gt": 237,
+          "tp": 175,
+          "fp": 13,
+          "id_switches": 2
+        },
+        "soapbox": {
+          "frames": 99,
+          "gt": 297,
+          "tp": 0,
+          "fp": 48,
+          "id_switches": 0
+        }
+      }
+    }
+  },
+  "wall_seconds": 146.0
+}
