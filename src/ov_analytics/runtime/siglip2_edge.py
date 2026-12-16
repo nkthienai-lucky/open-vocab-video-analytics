@@ -156,6 +156,17 @@ class Siglip2EdgeVisionEncoder:
         return self._dim
 
     @property
+    def model_id(self) -> str | None:
+        """Model id of the paired text encoder, which defines this encoder's embedding space."""
+        value = getattr(self._text_encoder, "model_id", None)
+        return value if isinstance(value, str) else None
+
+    @property
+    def revision(self) -> str | None:
+        value = getattr(self._text_encoder, "revision", None)
+        return value if isinstance(value, str) else None
+
+    @property
     def logit_scale(self) -> float:
         if (
             self._text_encoder is not None

@@ -23,7 +23,11 @@ from scipy.optimize import linear_sum_assignment
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder, BaseOpenVocabGrounder
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
-from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
+from ov_analytics.index.semantic_store import (
+    ObservationBatchItem,
+    SemanticVideoIndex,
+    encoder_identity,
+)
 from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker, EmbedIndexJob
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
@@ -408,6 +412,13 @@ class HotPathPipeline:
         full[1, 2] /= float(sy)
         return full
 
+    def _upsert_observations(self, items: Sequence[ObservationBatchItem]) -> int:
+        # Bound at write time: lazily loaded encoders only know their revision after encoding.
+        identity = encoder_identity(self._encoder) if items else None
+        if identity is not None:
+            self._index.bind_encoder(*identity)
+        return len(self._index.upsert_observations_batch(items))
+
     def _on_async_embed_complete(self, job: EmbedIndexJob, embeddings: np.ndarray) -> int:
         with self._reid_lock:
             if self._closed or job.pipeline_epoch != self._embed_epoch:
@@ -445,7 +456,7 @@ class HotPathPipeline:
                 strict=True,
             )
         ]
-        return len(self._index.upsert_observations_batch(batch_items))
+        return self._upsert_observations(batch_items)
 
     def _crop_box_for_xyxy(
         self, xyxy: _Box, frame_hw: tuple[int, int]
@@ -903,7 +914,7 @@ class HotPathPipeline:
                             selected_tracks, obs_boxes, embeddings, strict=True
                         )
                     ]
-                    indexed_count = len(self._index.upsert_observations_batch(batch_items))
+                    indexed_count = self._upsert_observations(batch_items)
                     with self._reid_lock:
                         for trk in selected_tracks:
                             self._last_indexed_frame[int(trk.track_id)] = frame.frame_idx

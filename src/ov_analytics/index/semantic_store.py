@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+from cv_edge_sdk.observability.logging import StructuredLogger, get_logger
 from cv_edge_sdk.reid.gallery import VectorGallery
 from cv_edge_sdk.runtime.sqlite_wal import SQLiteWalConnection
 
@@ -61,7 +62,9 @@ CREATE TABLE IF NOT EXISTS observations (
     y2 REAL NOT NULL,
     conf REAL NOT NULL,
     class_label TEXT,
-    embedding BLOB
+    embedding BLOB,
+    encoder_model TEXT,
+    encoder_revision TEXT
 );
 CREATE TABLE IF NOT EXISTS index_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT
@@ -95,6 +98,16 @@ CREATE INDEX IF NOT EXISTS idx_vlm_ts ON vlm_verifications (created_ts_ms);
 
 # L2-normalized embeddings are persisted as little-endian float16 (2 bytes per dimension).
 _EMBEDDING_BLOB_DTYPE = np.dtype("<f2")
+
+
+def encoder_identity(encoder: object) -> tuple[str, str | None] | None:
+    """`(model_id, revision)` an encoder reports for itself, or None if it reports no model id."""
+    model = getattr(encoder, "model_id", None)
+    if not isinstance(model, str) or not model.strip():
+        return None
+    revision = getattr(encoder, "revision", None)
+    clean_revision = revision.strip() if isinstance(revision, str) and revision.strip() else None
+    return model.strip(), clean_revision
 
 
 def _track_uid(cam_id: str, track_id: int, run_id: int) -> str:
@@ -148,6 +161,7 @@ class SemanticVideoIndex:
         retention_max_observations: int | None = None,
         lexical_boost: float = 0.0,
         wal_checkpoint_interval: int = 500,
+        logger: StructuredLogger | None = None,
     ) -> None:
         if isinstance(embedding_dim, bool) or embedding_dim <= 0:
             raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
@@ -195,6 +209,11 @@ class SemanticVideoIndex:
         self._batch_write_ops = 0
         # Allocated on first write, so read-only sessions do not consume a run.
         self._run_id: int | None = None
+        self._max_entries = max_entries
+        self._logger = logger if logger is not None else get_logger("semantic_index")
+        # Embedding space served by this index: (model_id, revision), set by bind_encoder().
+        self._encoder_key: tuple[str, str | None] | None = None
+        self._max_rowid_at_open = 0
         self._lock = threading.RLock()
         self._gallery = VectorGallery(
             dim=self._dim,
@@ -209,7 +228,9 @@ class SemanticVideoIndex:
             try:
                 self._db.executescript(_DDL_SCRIPT)
                 self._migrate_locked()
-                self._rehydrate_gallery_locked(max_entries)
+                row = self._db.fetchone("SELECT COALESCE(MAX(rowid), 0) FROM observations")
+                self._max_rowid_at_open = int((row or (0,))[0])
+                self._rehydrate_gallery_locked()
                 self._sync_counts_locked()
             except BaseException:
                 self._db.close()
@@ -222,6 +243,10 @@ class SemanticVideoIndex:
                 self._db.execute("ALTER TABLE observations ADD COLUMN class_label TEXT")
             if "embedding" not in columns:
                 self._db.execute("ALTER TABLE observations ADD COLUMN embedding BLOB")
+            if "encoder_model" not in columns:
+                self._db.execute("ALTER TABLE observations ADD COLUMN encoder_model TEXT")
+            if "encoder_revision" not in columns:
+                self._db.execute("ALTER TABLE observations ADD COLUMN encoder_revision TEXT")
             if self._db.fetchone("SELECT 1 FROM index_runs LIMIT 1") is None:
                 has_rows = self._db.fetchone(
                     """
@@ -234,18 +259,97 @@ class SemanticVideoIndex:
                     # Rows written before run scoping existed own run 0.
                     self._db.execute("INSERT INTO index_runs DEFAULT VALUES")
 
-    def _rehydrate_gallery_locked(self, max_entries: int | None) -> None:
-        rows = self._db.fetchall(
+    def bind_encoder(self, model_id: str, revision: str | None = None) -> None:
+        """Declare which encoder's embeddings this index serves and stores.
+
+        Persisted rows from another model or revision, and rows from earlier sessions that
+        recorded no model, are dropped from search with a logged warning (they stay on disk).
+        `revision=None` means "not known" and matches any revision of `model_id`. Binding a
+        conflicting encoder to an already bound index raises `CV_QUERY_002`.
+        """
+        with self._lock:
+            bound = self._encoder_key
+            if bound is not None:
+                model, known_revision = bound
+                if model_id != model or (
+                    revision is not None
+                    and known_revision is not None
+                    and revision != known_revision
+                ):
+                    raise ov_error(
+                        "CV_QUERY_002",
+                        (
+                            f"Index is bound to encoder '{model}' (revision {known_revision}); "
+                            f"refusing to mix in '{model_id}' (revision {revision})"
+                        ),
+                    )
+                if revision is None or revision == known_revision:
+                    return
+            self._encoder_key = (model_id, revision)
+            self._gallery.clear()
+            self._rehydrate_gallery_locked()
+
+    def _servable_filter_locked(self) -> tuple[str, tuple[Any, ...], str] | None:
+        """SQL predicate over `o` for rows in the served embedding space, or None for all rows."""
+        if self._encoder_key is not None:
+            model, revision = self._encoder_key
+            # Unstamped rows written after open belong to this session's own writers.
+            sql = """(
+                (o.encoder_model = ? AND (? IS NULL OR o.encoder_revision IS NULL
+                                          OR o.encoder_revision = ?))
+                OR (o.encoder_model IS NULL AND o.rowid > ?)
+            )"""
+            params: tuple[Any, ...] = (model, revision, revision, self._max_rowid_at_open)
+            return sql, params, f"{model} (revision {revision})"
+
+        # Unbound: still never mix spaces. Serve whatever produced the newest embedding.
+        newest = self._db.fetchone(
             """
+            SELECT encoder_model, encoder_revision FROM observations
+            WHERE embedding IS NOT NULL ORDER BY rowid DESC LIMIT 1
+            """
+        )
+        if newest is None:
+            return None
+        model, revision = newest
+        if model is None:
+            return "o.encoder_model IS NULL", (), "unknown"
+        sql = """(o.encoder_model = ? AND (? IS NULL OR o.encoder_revision IS NULL
+                                           OR o.encoder_revision = ?))"""
+        return sql, (model, revision, revision), f"{model} (revision {revision})"
+
+    def _rehydrate_gallery_locked(self) -> None:
+        servable = self._servable_filter_locked()
+        if servable is None:
+            return
+        predicate, params, served = servable
+        skipped = self._db.fetchall(
+            f"""
+            SELECT COALESCE(o.encoder_model, 'unknown'), o.encoder_revision, COUNT(*)
+            FROM observations AS o
+            WHERE o.embedding IS NOT NULL AND NOT COALESCE({predicate}, 0)
+            GROUP BY 1, 2
+            """,
+            params,
+        )
+        if skipped:
+            detail = "; ".join(f"{m} (revision {r}): {n}" for m, r, n in skipped)
+            self._logger.warning(
+                f"Not serving persisted embeddings from a different encoder [{detail}]; "
+                f"serving {served}"
+            )
+        max_entries = self._max_entries
+        rows = self._db.fetchall(
+            f"""
             SELECT o.uid, o.track_uid, t.cam_id, COALESCE(o.class_label, t.class_label),
                    o.ts_ms, o.embedding
             FROM observations AS o
             JOIN tracks AS t ON t.track_uid = o.track_uid
-            WHERE o.embedding IS NOT NULL
+            WHERE o.embedding IS NOT NULL AND {predicate}
             ORDER BY o.rowid DESC
             LIMIT ?
             """,
-            (-1 if max_entries is None else int(max_entries),),
+            (*params, -1 if max_entries is None else int(max_entries)),
         )
         expected_bytes = self._dim * _EMBEDDING_BLOB_DTYPE.itemsize
         for uid, track_uid, cam_id, class_label, ts_ms, blob in reversed(rows):
@@ -522,8 +626,8 @@ class SemanticVideoIndex:
                         """
                         INSERT OR REPLACE INTO observations (
                             uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf,
-                            class_label, embedding
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            class_label, embedding, encoder_model, encoder_revision
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             obs_uid,
@@ -537,6 +641,7 @@ class SemanticVideoIndex:
                             float(item.conf),
                             item.class_label,
                             _embedding_to_blob(emb_arr),
+                            *(self._encoder_key or (None, None)),
                         ),
                     )
                 evicted_uids, trk_deleted = self._enforce_observation_retention_sql_locked(
