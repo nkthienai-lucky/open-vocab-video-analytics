@@ -1,0 +1,83 @@
+{
+  "split": "test",
+  "ci": "95% paired percentile bootstrap, 10000 resamples of clusters (tracking: videos; retrieval: target-video sets), seed 0",
+  "before": {
+    "artifact": "recall_retrieval_test_baseline.json",
+    "variant": "default",
+    "provenance": {
+      "harness": {
+        "sha": "a43e66ef197667b824da6ff1789b9ac15776cf51",
+        "dirty": false
+      },
+      "ov_analytics": {
+        "sha": "a43e66ef197667b824da6ff1789b9ac15776cf51",
+        "dirty": false
+      },
+      "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+      "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+    }
+  },
+  "after": {
+    "artifact": "recall_retrieval_test_selected.json",
+    "variant": "default",
+    "provenance": {
+      "harness": {
+        "sha": "a43e66ef197667b824da6ff1789b9ac15776cf51",
+        "dirty": false
+      },
+      "ov_analytics": {
+        "sha": "a43e66ef197667b824da6ff1789b9ac15776cf51",
+        "dirty": false
+      },
+      "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+      "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+    }
+  },
+  "deltas": {
+    "video_r_at_1": {
+      "before": 0.5,
+      "after": 0.8,
+      "delta": 0.3,
+      "delta_ci95": [
+        0.0667,
+        0.5517
+      ]
+    },
+    "video_r_at_5": {
+      "before": 0.6333,
+      "after": 0.9,
+      "delta": 0.2667,
+      "delta_ci95": [
+        0.0417,
+        0.5
+      ]
+    },
+    "moment_r_at_1": {
+      "before": 0.4667,
+      "after": 0.7333,
+      "delta": 0.2667,
+      "delta_ci95": [
+        0.0434,
+        0.5161
+      ]
+    },
+    "moment_r_at_5": {
+      "before": 0.5,
+      "after": 0.7667,
+      "delta": 0.2667,
+      "delta_ci95": [
+        0.0385,
+        0.5172
+      ]
+    },
+    "moment_mrr": {
+      "before": 0.4833,
+      "after": 0.7554,
+      "delta": 0.2721,
+      "delta_ci95": [
+        0.0605,
+        0.5191
+      ]
+    }
+  }
+}
