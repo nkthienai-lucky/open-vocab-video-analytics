@@ -1,0 +1,21 @@
+{
+  "description": "Configuration selected on dev under selection_rule_recall.json. Frozen and committed before any model was run on the 28 test sequences of split_recall.json.",
+  "arm": "kf3_r97_c4",
+  "pipeline": {
+    "objectness_recovery": {"enabled": true, "spawn_relative_objectness": 0.97},
+    "keyframe_interval": 3
+  },
+  "tracker": {"min_consecutive_frames": 4},
+  "dev": {
+    "eligible_on_tracking": ["kf5_r97_c3", "kf3_r95_c4", "kf3_r97_c4"],
+    "rejected_on_tracking": {
+      "kf3_r90_c4": "precision at L=0 and L=3 below baseline, id switches over the limit",
+      "kf2_r95_c4": "precision at L=3 below baseline",
+      "ablation_stride": "recall at L=3 not above baseline",
+      "ablation_score_only": "precision at L=0 and L=3 below baseline"
+    },
+    "tie_break": "kf3_r95_c4 (recall 0.4292, F1 0.52019) and kf3_r97_c4 (recall 0.4266, F1 0.52023) are within 0.01 recall; the rule takes the higher F1. kf5_r97_c3 has recall 0.3992.",
+    "latency_gate": "mean 12.01 -> 14.97 ms/frame, 1.25x (limit 1.5x), recall_latency_dev_selected.json",
+    "retrieval_gate": "moment MRR 0.5339 -> 0.5578 (limit -0.03), recall_retrieval_dev_{baseline,selected}.json"
+  }
+}
