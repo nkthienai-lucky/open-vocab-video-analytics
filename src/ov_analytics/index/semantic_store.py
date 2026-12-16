@@ -147,7 +147,13 @@ class ObservationBatchItem:
 
 
 class SemanticVideoIndex:
-    """Thread-safe semantic vector gallery + SQLite WAL metadata store."""
+    """Thread-safe semantic vector gallery + SQLite WAL metadata store.
+
+    Tracker IDs restart with every process, so track keys include a run id. A run is the writing
+    session of one `SemanticVideoIndex` instance: two instances never share tracks, but pipelines
+    that share one instance (including one recreated on it) share its run, and their track IDs
+    for the same camera can still collide.
+    """
 
     def __init__(
         self,

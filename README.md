@@ -100,6 +100,8 @@ flowchart LR
   PYTHONPATH=. .venv/bin/python ops/demo_server.py --host 127.0.0.1 --port 8088
   ```
 
+- **Thay đổi API ở `/api/v1/query` (`run_id`, định dạng `uid`):** mỗi phần tử `matches[]` có thêm trường `run_id` (int, `>= 0`). Một track được định danh bằng bộ ba `(run_id, cam_id, track_id)`; `track_id` một mình có thể lặp lại sau khi restart. `uid` nên được coi là chuỗi opaque: run `0` giữ dạng cũ `cam:track:frame`, các run sau có dạng `cam:track~run:frame`. Một *run* là phiên ghi của **một instance `SemanticVideoIndex`**: hai instance không trộn track với nhau, nhưng nhiều pipeline dùng chung một instance thì chung run và `track_id` cùng camera vẫn có thể trùng. Embedding chỉ được trả về cho đúng encoder đã tạo ra nó (model id + revision).
+
 ---
 
 ## 4. Mục lục Tài liệu & ADRs

@@ -305,7 +305,8 @@ class QueryMatch(_StrictModel):
 
     uid: str = Field(min_length=1)
     track_id: int
-    # Writer session that produced the track. `track_id` is only unique within a run.
+    # Writing session (one SemanticVideoIndex instance) that produced the track. Identify a
+    # track by (run_id, cam_id, track_id); treat `uid` as opaque.
     run_id: int = Field(default=0, ge=0)
     cam_id: str = Field(min_length=1)
     class_label: str = Field(min_length=1)
