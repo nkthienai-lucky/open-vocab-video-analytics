@@ -5,12 +5,15 @@ Entry point: `python ops/demo_server.py --videos <folder>`.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +23,7 @@ from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ov_analytics.adapters import (
     BaseEmbeddingEncoder,
@@ -58,6 +62,39 @@ SCORE_THRESHOLD = 0.22
 _MANIFEST_VERSION = 1
 
 
+class IndexBusyError(RuntimeError):
+    """Another process holds the lock on the index directory."""
+
+
+class IndexFolderMismatchError(RuntimeError):
+    """The index directory was built from a different videos folder."""
+
+
+@contextmanager
+def lock_index_dir(index_dir: Path) -> Iterator[None]:
+    """Hold an exclusive, non-blocking flock on `index_dir` (created if missing)."""
+    index_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(index_dir, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise IndexBusyError(
+                f"another demo run is already using {index_dir}; stop it first"
+            ) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _is_utf8(path: Path) -> bool:
+    try:
+        str(path).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class IngestReport:
     ingested: list[str] = field(default_factory=list)
@@ -81,7 +118,7 @@ def open_index(index_dir: Path, *, embedding_dim: int = 768) -> SemanticVideoInd
     )
 
 
-def scan_videos(videos_dir: Path) -> dict[str, Path]:
+def scan_videos(videos_dir: Path, *, log: Callable[[str], None] = print) -> dict[str, Path]:
     """Videos under `videos_dir`, keyed by relative path (the `cam_id` in query results)."""
     found: dict[str, Path] = {}
     for path in sorted(videos_dir.rglob("*")):
@@ -89,12 +126,20 @@ def scan_videos(videos_dir: Path) -> dict[str, Path]:
         if any(part.startswith(".") for part in relative.parts):
             continue
         if path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES:
+            # Such names arrive with surrogate escapes, and cv2 segfaults when given one.
+            if not _is_utf8(path):
+                log(f"skipping {str(path)!r}: the file name is not valid UTF-8, please rename it")
+                continue
             found[relative.as_posix().strip()] = path
     return found
 
 
-def _file_signature(path: Path) -> dict[str, int]:
-    stat = path.stat()
+def _file_signature(path: Path) -> dict[str, int] | None:
+    """Size and mtime of `path`, or None if it is gone."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
     return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
@@ -105,9 +150,12 @@ def _load_manifest(path: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def _save_manifest(path: Path, settings: dict[str, Any], videos: dict[str, Any]) -> None:
+def _save_manifest(
+    path: Path, videos_dir: str, settings: dict[str, Any], videos: dict[str, Any]
+) -> None:
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"settings": settings, "videos": videos}, indent=2), "utf-8")
+    content = {"videos_dir": videos_dir, "settings": settings, "videos": videos}
+    tmp.write_text(json.dumps(content, indent=2), "utf-8")
     os.replace(tmp, path)
 
 
@@ -151,7 +199,8 @@ def ingest_folder(
 
     A video is skipped if the manifest says it was fully indexed with these settings and its size
     and mtime have not changed. Rows of every other video (changed, removed, or left half written
-    by an interrupted run) are deleted first. `make_grounder` is only called if there is work.
+    by an interrupted run) are deleted first. `make_grounder` is only called if there is work,
+    and before anything is deleted, so a detector that cannot load leaves the index as it was.
     """
     manifest_path = index_dir / "manifest.json"
     settings = {
@@ -159,33 +208,47 @@ def ingest_folder(
         "prompts": list(prompts),
         "score_threshold": SCORE_THRESHOLD,
         "encoder": str(getattr(encoder, "model_id", "")),
+        # Search only serves embeddings of the loaded revision.
+        "encoder_revision": getattr(encoder, "revision", None),
     }
+    folder = str(videos_dir.expanduser().resolve())
     manifest = _load_manifest(manifest_path)
+    owner = manifest.get("videos_dir", folder)
+    if owner != folder:
+        raise IndexFolderMismatchError(
+            f"{index_dir} holds the index of {owner}, not {folder}; "
+            "pass another --index-dir or delete this one"
+        )
     recorded: dict[str, Any] = (
         dict(manifest.get("videos", {})) if manifest.get("settings") == settings else {}
     )
-    current = scan_videos(videos_dir)
+    current = scan_videos(videos_dir, log=log)
     done = {
         cam: recorded[cam]
         for cam, path in current.items()
         if cam in recorded and recorded[cam].get("file") == _file_signature(path)
     }
+    pending = [cam for cam in current if cam not in done]
+    grounder = make_grounder() if pending else None
+
     report = IngestReport(reused=sorted(done))
     for cam in index.camera_ids():
         if cam not in done:
             index.delete_camera(cam)
             if cam not in current:
                 report.removed.append(cam)
-    _save_manifest(manifest_path, settings, done)
+    _save_manifest(manifest_path, folder, settings, done)
 
-    pending = [cam for cam in current if cam not in done]
-    if not pending:
+    if grounder is None:
         return report
-    grounder = make_grounder()
     for number, cam in enumerate(pending, start=1):
         path = current[cam]
-        signature = _file_signature(path)
         log(f"[{number}/{len(pending)}] indexing {cam} ...")
+        signature = _file_signature(path)
+        if signature is None:
+            report.failed[cam] = "file was removed"
+            log("      skipped: file was removed")
+            continue
         started = time.monotonic()
         try:
             frames = _ingest_video(
@@ -202,8 +265,13 @@ def ingest_folder(
             report.failed[cam] = "no decodable frames"
             log("      skipped: no decodable frames")
             continue
+        if not path.exists():
+            index.delete_camera(cam)
+            report.failed[cam] = "file was removed while it was being indexed"
+            log("      skipped: file was removed while it was being indexed")
+            continue
         done[cam] = {"file": signature, "frames": frames}
-        _save_manifest(manifest_path, settings, done)
+        _save_manifest(manifest_path, folder, settings, done)
         report.ingested.append(cam)
         log(f"      {frames} frames in {time.monotonic() - started:.1f} s")
     return report
@@ -295,9 +363,25 @@ _PAGE_HTML = """<!doctype html>
 """
 
 
-def create_folder_app(state: ServiceState, *, prompts: Sequence[str]) -> FastAPI:
-    """The standard service app plus a search page at `/`."""
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def create_folder_app(state: ServiceState, *, prompts: Sequence[str], host: str) -> FastAPI:
+    """The standard service app plus a search page at `/`, for a server bound to `host`."""
     app = create_app(state)
+    if _is_loopback(host):
+        # Without this a web page can read the index through DNS rebinding.
+        app.add_middleware(
+            TrustedHostMiddleware,
+            allowed_hosts=["localhost", "127.0.0.1", "::1", "[::1]", host],
+            www_redirect=False,
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def page() -> str:
@@ -326,12 +410,26 @@ def run(
     if not videos_dir.is_dir():
         print(f"error: {videos_dir} is not a folder")
         return 2
-    if not scan_videos(videos_dir):
+    if not _is_utf8(videos_dir):
+        print(f"error: the folder path {str(videos_dir)!r} is not valid UTF-8, please rename it")
+        return 2
+    if not scan_videos(videos_dir, log=lambda _msg: None):
+        scan_videos(videos_dir)  # say why, if files were skipped
         print(f"error: no {'/'.join(sorted(VIDEO_SUFFIXES))} files in {videos_dir}")
         return 2
     index_dir = index_dir_for(videos_dir) if index_dir is None else index_dir.expanduser().resolve()
     print(f"videos: {videos_dir}\nindex:  {index_dir}")
+    try:
+        with lock_index_dir(index_dir):
+            return _index_and_serve(videos_dir, index_dir, host=host, port=port, prompts=prompts)
+    except (IndexBusyError, IndexFolderMismatchError) as exc:
+        print(f"error: {exc}")
+        return 2
 
+
+def _index_and_serve(
+    videos_dir: Path, index_dir: Path, *, host: str, port: int, prompts: Sequence[str]
+) -> int:
     encoder = Siglip2Encoder(batch_size=8)
     grounder = Owlv2Adapter()
 
@@ -371,7 +469,10 @@ def run(
         )
         print(f"\nopen http://{host}:{port}  (Ctrl+C to stop)\n", flush=True)
         run_server(
-            create_folder_app(state, prompts=prompts), host=host, port=port, log_level="warning"
+            create_folder_app(state, prompts=prompts, host=host),
+            host=host,
+            port=port,
+            log_level="warning",
         )
     except KeyboardInterrupt:
         print("\ninterrupted; finished videos stay indexed")

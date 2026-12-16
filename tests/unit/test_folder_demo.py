@@ -88,6 +88,7 @@ def _ingest(
     *,
     grounder: _Grounder | None = None,
     prompts: tuple[str, ...] = ("dog",),
+    encoder: _Encoder | None = None,
 ) -> tuple[folder_demo.IngestReport, list[_Grounder]]:
     """One 'process': open the index, sync it with the folder, close it."""
     made: list[_Grounder] = []
@@ -102,7 +103,7 @@ def _ingest(
             videos,
             index_dir,
             index,
-            encoder=_Encoder(),
+            encoder=encoder or _Encoder(),
             make_grounder=_make,
             prompts=prompts,
             log=lambda _msg: None,
@@ -233,7 +234,8 @@ def test_search_page_returns_moments_after_a_restart(videos: Path, tmp_path: Pat
         live_hub=LiveFrameHub(),
         manage_lifecycle=True,
     )
-    with TestClient(folder_demo.create_folder_app(state, prompts=("dog",))) as client:
+    app = folder_demo.create_folder_app(state, prompts=("dog",), host="127.0.0.1")
+    with TestClient(app, base_url="http://127.0.0.1:8088") as client:
         page = client.get("/")
         assert page.status_code == 200
         assert "/api/v1/query" in page.text
@@ -250,3 +252,182 @@ def test_search_page_returns_moments_after_a_restart(videos: Path, tmp_path: Pat
             thumb = client.get("/api/v1/observations/thumbnail", params={"uid": m["uid"]})
             assert thumb.status_code == 200
             assert cv2.imdecode(np.frombuffer(thumb.content, np.uint8), 1) is not None
+
+
+def test_file_names_that_are_not_utf8_are_skipped_and_logged(tmp_path: Path) -> None:
+    root = tmp_path / "videos"
+    good = _write_mp4(root / "good.mp4")
+    bad = Path(os.fsdecode(os.fsencode(root) + b"/bad\xff.mp4"))
+    bad.write_bytes(good.read_bytes())
+    messages: list[str] = []
+    assert list(folder_demo.scan_videos(root, log=messages.append)) == ["good.mp4"]
+    assert len(messages) == 1 and "UTF-8" in messages[0]
+    messages[0].encode("utf-8")  # printable on a UTF-8 terminal
+
+
+def test_a_detector_that_fails_to_load_leaves_the_index_untouched(
+    videos: Path, tmp_path: Path
+) -> None:
+    index_dir = tmp_path / "idx"
+    _ingest(videos, index_dir)
+    before = _snapshot(index_dir)
+    manifest = (index_dir / "manifest.json").read_bytes()
+
+    def _broken() -> _Grounder:
+        raise RuntimeError("CUDA driver too old")
+
+    index = folder_demo.open_index(index_dir, embedding_dim=8)
+    try:
+        with pytest.raises(RuntimeError, match="driver too old"):
+            folder_demo.ingest_folder(
+                videos,
+                index_dir,
+                index,
+                encoder=_Encoder(),
+                make_grounder=_broken,
+                prompts=("cat",),  # would rebuild every video
+                log=lambda _msg: None,
+            )
+    finally:
+        index.close()
+    assert _snapshot(index_dir) == before
+    assert (index_dir / "manifest.json").read_bytes() == manifest
+
+
+def test_a_new_encoder_revision_rebuilds_the_index(videos: Path, tmp_path: Path) -> None:
+    _ingest(videos, tmp_path / "idx")
+    newer = _Encoder()
+    newer.revision = "r2"
+    report, _ = _ingest(videos, tmp_path / "idx", encoder=newer)
+    assert report.ingested == ["a.mp4", "trip/b.MP4"]
+    assert report.reused == []
+
+
+def test_an_index_dir_that_belongs_to_another_folder_is_refused(
+    videos: Path, tmp_path: Path
+) -> None:
+    index_dir = tmp_path / "idx"
+    _ingest(videos, index_dir)
+    before = _snapshot(index_dir)
+    other = tmp_path / "other"
+    _write_mp4(other / "c.mp4")
+    with pytest.raises(folder_demo.IndexFolderMismatchError, match="videos"):
+        _ingest(other, index_dir)
+    assert _snapshot(index_dir) == before
+    report, _ = _ingest(videos / "trip" / "..", index_dir)  # same folder, other spelling
+    assert report.reused == ["a.mp4", "trip/b.MP4"]
+
+
+class _UnlinkingGrounder(_Grounder):
+    def __init__(self, victim: Path) -> None:
+        super().__init__()
+        self._victim = victim
+
+    def ground(
+        self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+    ) -> list[OpenVocabDetection]:
+        self._victim.unlink(missing_ok=True)
+        return super().ground(frame_bgr, prompts, score_threshold=score_threshold)
+
+
+def test_a_file_removed_before_its_turn_is_skipped(videos: Path, tmp_path: Path) -> None:
+    grounder = _UnlinkingGrounder(videos / "trip" / "b.MP4")
+    report, _ = _ingest(videos, tmp_path / "idx", grounder=grounder)
+    assert report.ingested == ["a.mp4"]
+    assert list(report.failed) == ["trip/b.MP4"]
+    assert _snapshot(tmp_path / "idx")[0] == ["a.mp4"]
+
+
+def test_a_file_removed_while_it_is_being_indexed_is_not_kept(videos: Path, tmp_path: Path) -> None:
+    grounder = _UnlinkingGrounder(videos / "a.mp4")
+    report, _ = _ingest(videos, tmp_path / "idx", grounder=grounder)
+    assert report.ingested == ["trip/b.MP4"]
+    assert list(report.failed) == ["a.mp4"]
+    assert _snapshot(tmp_path / "idx")[0] == ["trip/b.MP4"]
+
+
+class _LoadableEncoder(_Encoder):
+    def load(self) -> None: ...
+
+    def unload(self) -> None: ...
+
+
+class _LoadableGrounder(_Grounder):
+    device = "cuda:0"
+
+    def load(self) -> None: ...
+
+    def unload(self) -> None: ...
+
+
+def test_a_second_run_on_the_same_index_is_refused(
+    videos: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _must_not_load(**_kwargs: object) -> None:
+        raise AssertionError("models must not be created while the index is locked")
+
+    monkeypatch.setattr(folder_demo, "Siglip2Encoder", _must_not_load)
+    monkeypatch.setattr(folder_demo, "Owlv2Adapter", _must_not_load)
+    index_dir = tmp_path / "idx"
+    with folder_demo.lock_index_dir(index_dir):
+        code = folder_demo.run(videos, host="127.0.0.1", port=0, index_dir=index_dir)
+    assert code == 2
+    assert "already using" in capsys.readouterr().out
+    assert not (index_dir / "index.sqlite3").exists()
+
+
+def test_the_index_stays_locked_for_the_whole_run(
+    videos: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index_dir = tmp_path / "idx"
+    served: list[bool] = []
+
+    def _serve(*_args: object, **_kwargs: object) -> None:
+        with pytest.raises(folder_demo.IndexBusyError), folder_demo.lock_index_dir(index_dir):
+            pass
+        served.append(True)
+
+    class _SmallIndexEncoder(_LoadableEncoder):
+        def __init__(self, **_kwargs: object) -> None: ...
+
+    real_open = folder_demo.open_index
+    monkeypatch.setattr(folder_demo, "open_index", lambda path: real_open(path, embedding_dim=8))
+    monkeypatch.setattr(folder_demo, "Siglip2Encoder", _SmallIndexEncoder)
+    monkeypatch.setattr(folder_demo, "Owlv2Adapter", _LoadableGrounder)
+    monkeypatch.setattr(folder_demo, "run_server", _serve)
+    assert folder_demo.run(videos, host="127.0.0.1", port=0, index_dir=index_dir) == 0
+    assert served == [True]
+    with folder_demo.lock_index_dir(index_dir):
+        pass  # released on exit
+
+
+@pytest.mark.parametrize(
+    ("bind", "host_header", "status"),
+    [
+        ("127.0.0.1", "127.0.0.1:8088", 200),
+        ("127.0.0.1", "localhost:8088", 200),
+        ("127.0.0.1", "[::1]:8088", 200),
+        ("127.0.0.1", "attacker.example:8088", 400),
+        ("localhost", "attacker.example", 400),
+        ("::1", "attacker.example", 400),
+        ("0.0.0.0", "gpu-box.lan:8088", 200),
+    ],
+)
+def test_loopback_server_only_answers_to_loopback_host_names(
+    tmp_path: Path, bind: str, host_header: str, status: int
+) -> None:
+    index = folder_demo.open_index(tmp_path / "idx", embedding_dim=8)
+    state = ServiceState(
+        cam_id="folder",
+        index=index,
+        text_encoder=_Encoder(),
+        live_hub=LiveFrameHub(),
+        manage_lifecycle=True,
+    )
+    app = folder_demo.create_folder_app(state, prompts=("dog",), host=bind)
+    with TestClient(app) as client:
+        response = client.get("/api/demo/library", headers={"host": host_header})
+    assert response.status_code == status
