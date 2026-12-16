@@ -7,13 +7,13 @@ import math
 import re
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 from cv_edge_sdk.observability.logging import StructuredLogger, get_logger
-from cv_edge_sdk.reid.gallery import VectorGallery
+from cv_edge_sdk.reid.gallery import GalleryHit, VectorGallery
 from cv_edge_sdk.runtime.sqlite_wal import SQLiteWalConnection
 
 from ov_analytics.errors import OV_ERROR_REGISTRY, ov_error
@@ -23,6 +23,21 @@ from ov_analytics.schemas import (
     TrackMaskRecord,
     VlmVerificationOutput,
 )
+
+_LEADING_ARTICLE = re.compile(r"^(?:a|an|the)\s+")
+
+
+def _mean_of_best_per_track(hits: Sequence[GalleryHit], best_n: int) -> list[GalleryHit]:
+    """One hit per track: its best observation, scored by the mean of its `best_n` best cosines."""
+    by_track: dict[tuple[str, str], list[GalleryHit]] = {}
+    for hit in hits:
+        by_track.setdefault((hit.camera_id, hit.global_id), []).append(hit)
+    out: list[GalleryHit] = []
+    for track_hits in by_track.values():
+        track_hits.sort(key=lambda h: (-h.sim, h.uid))
+        top = track_hits[:best_n]
+        out.append(replace(top[0], sim=sum(h.sim for h in top) / len(top)))
+    return out
 
 
 def calibrated_sigmoid_score(
@@ -166,9 +181,20 @@ class SemanticVideoIndex:
         gallery_backend: Literal["auto", "rust", "python"] = "auto",
         retention_max_observations: int | None = None,
         lexical_boost: float = 0.0,
+        lexical_logit_boost: float = 0.0,
+        track_aggregation: Literal["max", "top3_mean"] = "max",
         wal_checkpoint_interval: int = 500,
         logger: StructuredLogger | None = None,
     ) -> None:
+        """Open or create an index at `db_path`.
+
+        `lexical_boost` adds to the calibrated probability of hits whose label appears verbatim
+        in the query. Calibrated SigLIP 2 probabilities are often below 0.01, so even a small
+        value outranks every unboosted hit; `lexical_logit_boost` adds to the logit instead, and
+        matches the label without its leading article. `track_aggregation` sets how a track is
+        scored in `deduplicate_tracks` queries: by its best observation, or by the mean cosine
+        of its three best.
+        """
         if isinstance(embedding_dim, bool) or embedding_dim <= 0:
             raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
         if (
@@ -196,6 +222,21 @@ class SemanticVideoIndex:
         ):
             raise ValueError(f"lexical_boost must be finite in [0.0, 0.25], got {lexical_boost!r}")
         if (
+            isinstance(lexical_logit_boost, bool)
+            or not isinstance(lexical_logit_boost, (int, float))
+            or not math.isfinite(lexical_logit_boost)
+            or not (0.0 <= float(lexical_logit_boost) <= 20.0)
+        ):
+            raise ValueError(
+                f"lexical_logit_boost must be finite in [0.0, 20.0], got {lexical_logit_boost!r}"
+            )
+        if lexical_boost > 0.0 and lexical_logit_boost > 0.0:
+            raise ValueError("set lexical_boost or lexical_logit_boost, not both")
+        if track_aggregation not in ("max", "top3_mean"):
+            raise ValueError(
+                f"track_aggregation must be 'max' or 'top3_mean', got {track_aggregation!r}"
+            )
+        if (
             isinstance(wal_checkpoint_interval, bool)
             or not isinstance(wal_checkpoint_interval, int)
             or wal_checkpoint_interval < 0
@@ -211,6 +252,8 @@ class SemanticVideoIndex:
         )
         self._retention_max_observations = retention_max_observations
         self._lexical_boost = float(lexical_boost)
+        self._lexical_logit_boost = float(lexical_logit_boost)
+        self._track_aggregation: Literal["max", "top3_mean"] = track_aggregation
         self._wal_checkpoint_interval = int(wal_checkpoint_interval)
         self._batch_write_ops = 0
         # Allocated on first write, so read-only sessions do not consume a run.
@@ -840,19 +883,23 @@ class SemanticVideoIndex:
         logit_bias: float,
         query_lower: str = "",
         lexical_boost: float = 0.0,
+        lexical_logit_boost: float = 0.0,
     ) -> list[QueryMatch]:
         matches: list[QueryMatch] = []
-        boost_enabled = lexical_boost > 0.0 and bool(query_lower)
+        boost_enabled = (lexical_boost > 0.0 or lexical_logit_boost > 0.0) and bool(query_lower)
         for hit in hits:
-            cal = calibrated_sigmoid_score(
-                hit.sim,
-                logit_scale=logit_scale,
-                logit_bias=logit_bias,
-            )
+            bias = logit_bias
+            add_to_probability = 0.0
             if boost_enabled:
                 lbl = str(hit.class_label).strip().lower()
+                if lexical_logit_boost > 0.0:
+                    lbl = _LEADING_ARTICLE.sub("", lbl, count=1)
                 if lbl and re.search(rf"(?<!\w){re.escape(lbl)}(?!\w)", query_lower):
-                    cal = min(1.0, cal + lexical_boost)
+                    bias += lexical_logit_boost
+                    add_to_probability = lexical_boost
+            cal = calibrated_sigmoid_score(hit.sim, logit_scale=logit_scale, logit_bias=bias)
+            if add_to_probability > 0.0:
+                cal = min(1.0, cal + add_to_probability)
             if cal < min_calibrated_score:
                 continue
             track_part, _, run_part = str(hit.global_id).partition("~")
@@ -899,8 +946,14 @@ class SemanticVideoIndex:
             gallery_len = len(self._gallery)
             if gallery_len == 0:
                 return []
-            need_overfetch = q.deduplicate_tracks or self._lexical_boost > 0.0
+            need_overfetch = (
+                q.deduplicate_tracks or self._lexical_boost > 0.0 or self._lexical_logit_boost > 0.0
+            )
             fetch_k = min(max(q.top_k * 5, 25), gallery_len) if need_overfetch else q.top_k
+            aggregate = q.deduplicate_tracks and self._track_aggregation == "top3_mean"
+            if aggregate:
+                # A track's mean needs all of its observations, so there is no partial fetch.
+                fetch_k = gallery_len
             hits = self._gallery.search(
                 emb_arr,
                 top_k=fetch_k,
@@ -910,6 +963,8 @@ class SemanticVideoIndex:
                 min_sim=-1.0,
                 part_vis_q=(1.0, 1.0),
             )
+            if aggregate:
+                hits = _mean_of_best_per_track(hits, best_n=3)
             query_lower = q.query_text.strip().lower()
             matches = self._build_sorted_matches(
                 hits,
@@ -918,12 +973,13 @@ class SemanticVideoIndex:
                 logit_bias=logit_bias,
                 query_lower=query_lower,
                 lexical_boost=self._lexical_boost,
+                lexical_logit_boost=self._lexical_logit_boost,
             )
             if not q.deduplicate_tracks:
                 return matches[: q.top_k]
             deduped = self._deduplicate_by_track(matches, q.top_k)
             # If one track dominated the bounded over-fetch, expand once to full gallery.
-            if len(deduped) < q.top_k and len(hits) == fetch_k and fetch_k < gallery_len:
+            if not aggregate and len(deduped) < q.top_k and len(hits) == fetch_k < gallery_len:
                 full_hits = self._gallery.search(
                     emb_arr,
                     top_k=gallery_len,
@@ -940,6 +996,7 @@ class SemanticVideoIndex:
                     logit_bias=logit_bias,
                     query_lower=query_lower,
                     lexical_boost=self._lexical_boost,
+                    lexical_logit_boost=self._lexical_logit_boost,
                 )
                 deduped = self._deduplicate_by_track(full_matches, q.top_k)
             return deduped
