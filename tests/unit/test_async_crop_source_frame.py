@@ -245,7 +245,11 @@ def test_async_grounder_retains_at_most_one_completed_frame() -> None:
         assert (res.frame_idx, res.ts_ms) == (2, 66)
         assert int(res.frame_bgr[0, 0, 0]) == 2
         del res
-        gc.collect()
+        # The worker drops its own `job` reference just after publishing the result.
+        deadline = time.monotonic() + 5.0
+        while any(r() is not None for r in refs) and time.monotonic() < deadline:
+            time.sleep(0.005)
+            gc.collect()
         assert all(r() is None for r in refs)
     finally:
         ag.stop()
