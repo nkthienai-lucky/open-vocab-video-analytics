@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import math
+import signal
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
+from types import FrameType
 from typing import Any, Literal
 
 import cv2
@@ -268,6 +271,39 @@ def _execute_query(state: ServiceState, query: NaturalLanguageQuery) -> QueryRes
     return QueryResponse(query_text=query.query_text, matches=matches)
 
 
+@contextmanager
+def _set_on_exit_signal(loop: asyncio.AbstractEventLoop, event: threading.Event) -> Iterator[None]:
+    """Set `event` when SIGINT/SIGTERM arrives, then run the handler that was already installed.
+
+    uvicorn waits for in-flight responses to finish before it runs lifespan shutdown, so a
+    streaming response that only ends on lifespan shutdown would block the exit forever.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    installed: list[tuple[signal.Signals, Any, Any]] = []
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        previous = signal.getsignal(signum)
+        if not callable(previous):
+            continue
+
+        def _handler(received: int, frame: FrameType | None, previous: Any = previous) -> None:
+            # Not set inline: Event.set() takes a lock the interrupted code may be holding.
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
+            previous(received, frame)
+
+        signal.signal(signum, _handler)
+        installed.append((signum, _handler, previous))
+    try:
+        yield
+    finally:
+        for signum, handler, previous in installed:
+            if signal.getsignal(signum) is handler:
+                signal.signal(signum, previous)
+
+
 def create_app(state: ServiceState) -> FastAPI:
     """Build configured FastAPI application bound to ServiceState."""
 
@@ -275,7 +311,8 @@ def create_app(state: ServiceState) -> FastAPI:
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         state._shutdown_event.clear()
         try:
-            yield
+            with _set_on_exit_signal(asyncio.get_running_loop(), state._shutdown_event):
+                yield
         finally:
             state._shutdown_event.set()
             if state.manage_lifecycle:
