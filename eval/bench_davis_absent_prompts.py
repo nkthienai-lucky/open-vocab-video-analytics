@@ -1,10 +1,13 @@
 """False tracks when none of the prompted classes is in the video.
 
 The tracking benchmark matches boxes class-agnostically, so it cannot see a track that sits on a
-real object under the wrong label. Here the pipeline is prompted only with classes that do not
-appear in the 15 dev videos of `split.json`: every emitted track box is a false alarm.
+real object under the wrong label. Here the pipeline is prompted only with classes that are not in
+the selected videos: every emitted track box is a false alarm. `search_without_recovery` is the
+search profile with only objectness recovery switched off, to attribute the difference.
 
-    PYTHONPATH=src:. python -m eval.bench_davis_absent_prompts --out <new.json>
+    PYTHONPATH=src:. python -m eval.bench_davis_absent_prompts --split dev --out <new.json>
+    PYTHONPATH=src:. python -m eval.bench_davis_absent_prompts --split test \
+        --split-file eval/davis_quality/split_recall.json --out <new.json>
 """
 
 from __future__ import annotations
@@ -34,12 +37,13 @@ ABSENT_PROMPTS = (
     "a submarine",
 )
 
-CONFIGS: dict[str, dict[str, dict[str, Any]]] = {
-    "before": {
-        "pipeline": {"objectness_recovery": {"enabled": False}, "keyframe_interval": 5},
-        "tracker": {"min_consecutive_frames": 2},
+CONFIGS: dict[str, dict[str, Any]] = {
+    "default": {"profile": "default", "pipeline": {}},
+    "search": {"profile": "search", "pipeline": {}},
+    "search_without_recovery": {
+        "profile": "search",
+        "pipeline": {"objectness_recovery": {"enabled": False}},
     },
-    "default": {"pipeline": {}, "tracker": {}},
 }
 
 
@@ -58,13 +62,15 @@ class _NullEncoder:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--split", choices=("dev", "test"), required=True)
+    parser.add_argument("--split-file", type=Path, default=common.SPLIT_PATH)
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
     if args.out.exists():
         parser.error(f"{args.out} already exists and will not be overwritten; pass a new --out")
 
     cv2.setNumThreads(1)
-    names = sorted(common.load_split()["dev"])
+    names = sorted(common.load_split(args.split_file)[args.split])
     grounder = common.CachedGrounder(
         kwargs={}, device=args.device, cache_path=common.CACHE_DIR / "detections.sqlite3"
     )
@@ -78,7 +84,8 @@ def main() -> None:
                     name,
                     lag=0,
                     pipeline_overrides={**spec["pipeline"], "enable_reid_recovery": False},
-                    tracker_overrides=spec["tracker"],
+                    tracker_overrides={},
+                    profile=spec["profile"],
                 )
                 with common.scratch_dir() as tmp:
                     index = SemanticVideoIndex(Path(tmp) / "index.sqlite3", max_entries=None)
@@ -118,8 +125,8 @@ def main() -> None:
 
     report = {
         "benchmark": "davis2017 false tracks under prompts for absent classes",
-        "split": "dev half of split.json (15 videos)",
-        "provenance": common.provenance(),
+        "split": f"{args.split} of {args.split_file.name} ({len(names)} videos)",
+        "provenance": common.provenance(args.split_file),
         "protocol": {
             "vocabulary": list(ABSENT_PROMPTS),
             "lag": 0,
