@@ -322,6 +322,10 @@ class QueryMatch(_StrictModel):
     bbox_xyxy: tuple[float, float, float, float] | None = None
     track_t_start_ms: int | None = None
     track_t_end_ms: int | None = None
+    # Detector class score of the scored observation, and whether that detection was only used
+    # because of objectness recovery.
+    conf: float | None = None
+    recovered: StrictBool = False
 
     @field_validator("track_id", "run_id", "t_start_ms", "t_end_ms", mode="before")
     @classmethod
@@ -503,11 +507,7 @@ class PipelineConfig(_StrictModel):
         """Build a PipelineConfig with open-vocab tracker, CMC, adaptive stride, and Re-ID."""
         defaults: dict[str, Any] = {
             "cam_id": cam_id,
-            # Keyframe interval, objectness recovery and the four-hit confirmation were selected
-            # together on the DAVIS dev split and confirmed on held-out videos
-            # (eval/davis_quality/selected_recall.json, docs/benchmarks/recall_*.json).
-            "keyframe_interval": 3,
-            "objectness_recovery": ObjectnessRecoveryConfig(enabled=True),
+            "keyframe_interval": 5,
             "enable_cmc": True,
             "adaptive_keyframe_stride": True,
             "enable_reid_recovery": True,
@@ -518,7 +518,24 @@ class PipelineConfig(_StrictModel):
             # Chosen on the DAVIS dev split (docs/benchmarks/quality_tracking_dev_*.json).
             # Only has an effect together with async_grounding=True.
             "async_object_motion": True,
-            "tracker": open_vocab_tracker_preset(min_consecutive_frames=4),
+            "tracker": open_vocab_tracker_preset(),
         }
         defaults.update(overrides)
         return cls(**defaults)
+
+    @classmethod
+    def for_open_vocab_search(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
+        """`for_open_vocab` tuned for building a search index: more recall, more false tracks.
+
+        Objectness recovery, keyframe interval 3 and four-hit confirmation, selected and measured
+        together with OWLv2 (STATUS.md section 2.11). Not for live monitoring or class-based
+        alerts: it raises false tracks for prompted classes that are not in the video, and short
+        tracks take longer to appear.
+        """
+        defaults: dict[str, Any] = {
+            "keyframe_interval": 3,
+            "objectness_recovery": ObjectnessRecoveryConfig(enabled=True),
+            "tracker": open_vocab_tracker_preset(min_consecutive_frames=4),
+        }
+        defaults.update(overrides)
+        return cls.for_open_vocab(cam_id, **defaults)

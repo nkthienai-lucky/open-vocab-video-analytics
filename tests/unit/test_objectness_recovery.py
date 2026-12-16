@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import types
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,10 +19,11 @@ from pydantic import ValidationError
 from eval import davis_quality_common as common
 from eval.davis_quality_common import FixedLagGrounder
 from ov_analytics.adapters.owlv2 import Owlv2Adapter
-from ov_analytics.index.semantic_store import SemanticVideoIndex
+from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
 from ov_analytics.pipeline import HotPathPipeline, hot_path
 from ov_analytics.pipeline.objectness_recovery import admit_detections
 from ov_analytics.schemas import (
+    NaturalLanguageQuery,
     ObjectnessRecoveryConfig,
     OpenVocabDetection,
     PipelineConfig,
@@ -46,7 +48,8 @@ def _det(
 
 
 def _admit(*dets: OpenVocabDetection) -> list[tuple[tuple[float, ...], float]]:
-    return [(d.xyxy, d.conf) for d in admit_detections(dets, ON, TRACKER)]
+    """`(box, score the tracker is fed)` per admitted detection."""
+    return [(a.detection.xyxy, a.tracker_conf) for a in admit_detections(dets, ON, TRACKER)]
 
 
 def test_objectness_is_optional_and_bounded() -> None:
@@ -62,7 +65,20 @@ def test_recovery_is_off_unless_asked_for() -> None:
 
 def test_disabled_recovery_changes_nothing() -> None:
     dets = [_det(0.12, 0.9), _det(0.25, 0.9, OTHER)]
-    assert admit_detections(dets, ObjectnessRecoveryConfig(), TRACKER) == dets
+    admitted = admit_detections(dets, ObjectnessRecoveryConfig(), TRACKER)
+    assert [a.detection for a in admitted] == dets
+    assert [(a.tracker_conf, a.recovered) for a in admitted] == [(0.12, False), (0.25, False)]
+
+
+@pytest.mark.parametrize(
+    ("conf", "recovered"), [(0.12, True), (0.29, True), (0.31, False), (0.60, False)]
+)
+def test_only_a_box_that_could_not_have_started_a_track_is_marked_recovered(
+    conf: float, recovered: bool
+) -> None:
+    (admitted,) = admit_detections([_det(conf, 0.9)], ON, TRACKER)
+    assert admitted.detection.conf == conf
+    assert admitted.recovered is recovered
 
 
 def test_low_score_box_with_the_highest_objectness_may_start_a_track() -> None:
@@ -321,25 +337,134 @@ def test_pipeline_asks_the_grounder_for_the_score_floor_only_with_recovery(tmp_p
     assert set(on.thresholds) == {0.10}
 
 
-def test_open_vocab_defaults_are_the_configuration_confirmed_on_the_held_out_test() -> None:
-    selected = json.loads(SELECTED_PATH.read_text(encoding="utf-8"))
+def test_open_vocab_defaults_do_not_include_any_part_of_the_search_profile() -> None:
     config = PipelineConfig.for_open_vocab(cam_id="cam")
+    assert config.objectness_recovery.enabled is False
+    assert config.keyframe_interval == 5
+    assert config.tracker == open_vocab_tracker_preset()
+    assert config.tracker.min_consecutive_frames == 2
+
+
+def test_search_profile_is_the_configuration_measured_on_the_held_out_test() -> None:
+    selected = json.loads(SELECTED_PATH.read_text(encoding="utf-8"))
     expected = PipelineConfig.for_open_vocab(
         cam_id="cam",
         **selected["pipeline"],
         tracker=open_vocab_tracker_preset(**selected["tracker"]),
     )
-    assert config == expected
-    assert config.objectness_recovery == ObjectnessRecoveryConfig(
-        enabled=True, spawn_relative_objectness=0.97
-    )
-    assert config.keyframe_interval == 3
-    assert config.tracker.min_consecutive_frames == 4
+    assert PipelineConfig.for_open_vocab_search(cam_id="cam") == expected
 
 
-def test_harness_tracker_overrides_apply_on_top_of_the_default_tracker() -> None:
+@pytest.mark.parametrize(("profile", "hits"), [("default", 2), ("search", 4)])
+def test_harness_tracker_overrides_apply_on_top_of_the_profile_tracker(
+    profile: str, hits: int
+) -> None:
     config = common.build_pipeline_config(
-        "cam", lag=0, pipeline_overrides={}, tracker_overrides={"lost_track_buffer_frames": 9}
+        "cam",
+        lag=0,
+        pipeline_overrides={},
+        tracker_overrides={"lost_track_buffer_frames": 9},
+        profile=profile,
     )
     assert config.tracker.lost_track_buffer_frames == 9
-    assert config.tracker.min_consecutive_frames == 4
+    assert config.tracker.min_consecutive_frames == hits
+
+
+class _SequenceGrounder:
+    """Returns one box per call; the class score and objectness come from the constructor."""
+
+    estimated_vram_mb = 0
+
+    def __init__(self, conf: float, objectness: float) -> None:
+        self._det = _det(conf, objectness)
+
+    def ground(
+        self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+    ) -> list[OpenVocabDetection]:
+        return [self._det] if self._det.conf >= score_threshold else []
+
+
+@pytest.mark.parametrize("async_embedding", [False, True], ids=["sync-embed", "async-embed"])
+@pytest.mark.parametrize("lag", [0, 2], ids=["sync", "async"])
+@pytest.mark.parametrize(("raw", "recovered"), [(0.11, True), (0.60, False)])
+def test_tracks_index_rows_and_query_matches_carry_the_raw_class_score(
+    tmp_path: Path, lag: int, async_embedding: bool, raw: float, recovered: bool
+) -> None:
+    config = PipelineConfig.for_open_vocab(
+        cam_id="cam",
+        keyframe_interval=2,
+        adaptive_keyframe_stride=False,
+        embedding_dim=4,
+        enable_cmc=False,
+        reindex_cooldown_frames=0,
+        min_crop_blur_var=0.0,
+        motion_gate=MotionGateConfig(enabled=False),
+        async_grounding=lag > 0,
+        async_object_motion=False,
+        objectness_recovery={"enabled": True},
+    ).model_copy(update={"async_embedding": async_embedding})
+    index = SemanticVideoIndex(tmp_path / "idx.sqlite3", embedding_dim=4)
+    frame = np.zeros((360, 480, 3), dtype=np.uint8)
+    now = 0
+    results: list[hot_path.HotPathFrameResult] = []
+    try:
+        with mock.patch.object(
+            hot_path,
+            "AsyncKeyframeGrounder",
+            lambda inner, **_kw: FixedLagGrounder(inner, lag=max(lag, 1), clock=lambda: now),
+        ):
+            pipeline = HotPathPipeline(
+                config,
+                grounder=_SequenceGrounder(raw, 0.6),
+                encoder=_Encoder(),
+                index=index,
+                publish_jpeg=False,
+            )
+            with pipeline:
+                for now in range(30):
+                    results.append(
+                        pipeline.process_frame(
+                            VideoFrame(
+                                frame_idx=now, ts_ms=now * 40, frame_bgr=frame, cam_id="cam"
+                            ),
+                            ["a dog"],
+                        )
+                    )
+                    pipeline.drain_async()
+        emitted = [(res, track) for res in results for track in res.tracks]
+        assert {round(float(track.conf), 4) for _res, track in emitted} == {raw}
+        assert {track.track_id in res.recovered_track_ids for res, track in emitted} == {recovered}
+
+        with sqlite3.connect(tmp_path / "idx.sqlite3") as db:
+            stored = db.execute("SELECT DISTINCT round(conf, 4) FROM observations").fetchall()
+            assert stored == [(raw,)]
+            stored_flags = db.execute("SELECT DISTINCT recovered FROM observations").fetchall()
+            assert stored_flags == [(int(recovered),)]
+
+        (match,) = index.query(
+            NaturalLanguageQuery(query_text="a dog", deduplicate_tracks=True),
+            np.eye(1, 4, dtype=np.float32)[0],
+        )
+        assert match.conf == pytest.approx(raw)
+        assert match.recovered is recovered
+    finally:
+        index.close()
+
+
+def test_index_written_before_the_recovered_column_still_opens(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    emb = np.eye(1, 4, dtype=np.float32)[0]
+    index = SemanticVideoIndex(path, embedding_dim=4)
+    index.upsert_observations_batch([ObservationBatchItem(1, "cam", "dog", 0, 0, BOX, 0.9, emb)])
+    index.close()
+    with sqlite3.connect(path) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(observations)")}
+        if "recovered" in columns:
+            db.execute("ALTER TABLE observations DROP COLUMN recovered")
+
+    reopened = SemanticVideoIndex(path, embedding_dim=4)
+    try:
+        (match,) = reopened.query(NaturalLanguageQuery(query_text="a dog"), emb)
+        assert (match.conf, match.recovered) == (pytest.approx(0.9), False)
+    finally:
+        reopened.close()

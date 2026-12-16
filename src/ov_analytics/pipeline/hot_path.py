@@ -31,7 +31,7 @@ from ov_analytics.index.semantic_store import (
 from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker, EmbedIndexJob
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
 from ov_analytics.pipeline.object_motion import compensate_object_motion
-from ov_analytics.pipeline.objectness_recovery import admit_detections
+from ov_analytics.pipeline.objectness_recovery import AdmittedDetection, admit_detections
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
 from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
@@ -70,6 +70,8 @@ class HotPathFrameResult:
     # Frame whose grounder detections were applied on this frame. Equal to `frame_idx` for
     # synchronous grounding, older for an async result, None when no detections were applied.
     detection_frame_idx: int | None = None
+    # Ids in `tracks` whose latest detection needed objectness recovery to be used.
+    recovered_track_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,25 +100,24 @@ def _encode_thumbnail(crop_bgr: np.ndarray) -> bytes | None:
     return buf.tobytes() if ok else None
 
 
-def _match_tracks_to_source_boxes(
+def _match_tracks_to_detections(
     tracks: Sequence[TrackOutput],
-    projected: Sequence[tuple[int, _Box, float]],
-    detections: Sequence[Any],
-) -> dict[int, _Box]:
-    """Map each track updated this step to the source-frame box of the detection that updated it.
+    fed: Sequence[tuple[_Box, float]],
+) -> dict[int, int]:
+    """Map each track updated this step to the index in `fed` of the detection that updated it.
 
-    `projected` holds `(source_index, warped_box, conf)` for the detections fed to the tracker.
-    A matched track carries the confidence of its detection, so confidence gates the pairing and
-    overlap with the warped box breaks ties. Tracks without a confident pairing are left out.
+    `fed` holds `(box, conf)` as given to the tracker. A matched track carries the confidence of
+    its detection, so confidence gates the pairing and overlap with the box breaks ties. Tracks
+    without a confident pairing are left out.
     """
     updated = [trk for trk in tracks if trk.time_since_update == 0]
-    if not updated or not projected:
+    if not updated or not fed:
         return {}
     invalid = 1e6
-    cost = np.full((len(updated), len(projected)), invalid, dtype=np.float64)
+    cost = np.full((len(updated), len(fed)), invalid, dtype=np.float64)
     for r, trk in enumerate(updated):
         tx1, ty1, tx2, ty2 = trk.xyxy
-        for c, (_src, (dx1, dy1, dx2, dy2), conf) in enumerate(projected):
+        for c, ((dx1, dy1, dx2, dy2), conf) in enumerate(fed):
             if abs(float(trk.conf) - conf) > 1e-4:
                 continue
             iw = max(0.0, min(tx2, dx2) - max(tx1, dx1))
@@ -126,12 +127,27 @@ def _match_tracks_to_source_boxes(
             iou = inter / union if union > 0.0 else 0.0
             dist = math.hypot(0.5 * (tx1 + tx2 - dx1 - dx2), 0.5 * (ty1 + ty2 - dy1 - dy2))
             cost[r, c] = (1.0 - iou) + 1e-6 * dist
+    return {
+        int(updated[r].track_id): int(c)
+        for r, c in zip(*linear_sum_assignment(cost), strict=True)
+        if cost[r, c] < invalid
+    }
+
+
+def _match_tracks_to_source_boxes(
+    tracks: Sequence[TrackOutput],
+    projected: Sequence[tuple[int, _Box, float]],
+    detections: Sequence[Any],
+) -> dict[int, _Box]:
+    """Map each track updated this step to the source-frame box of the detection that updated it.
+
+    `projected` holds `(source_index, warped_box, conf)` for the detections fed to the tracker.
+    """
     matched: dict[int, _Box] = {}
-    for r, c in zip(*linear_sum_assignment(cost), strict=True):
-        if cost[r, c] >= invalid:
-            continue
+    pairs = _match_tracks_to_detections(tracks, [(box, conf) for _src, box, conf in projected])
+    for track_id, c in pairs.items():
         x1, y1, x2, y2 = (float(v) for v in detections[projected[c][0]].xyxy)
-        matched[int(updated[r].track_id)] = (x1, y1, x2, y2)
+        matched[track_id] = (x1, y1, x2, y2)
     return matched
 
 
@@ -219,6 +235,9 @@ class HotPathPipeline:
         self._max_emitted_track_id = 0
         self._live_raw_ids: dict[int, int] = {}
         self._last_indexed_frame: dict[int, int] = {}
+        # Raw tracker id -> (class score of the detection that last updated it, was it recovered).
+        # Only used with objectness recovery, where the tracker is fed promoted scores.
+        self._track_scores: dict[int, tuple[float, bool]] = {}
 
         self._motion_gate = MotionGate(config.motion_gate)
         if config.enable_cmc:
@@ -385,6 +404,7 @@ class HotPathPipeline:
             self._frames_since_ground = self.config.keyframe_interval
             self._ground_step = 0
             self._live_raw_ids.clear()
+            self._track_scores.clear()
             self._tracker.reset()
             self._labels = DynamicLabelRegistry()
             self._track_id_offset = self._max_emitted_track_id
@@ -473,6 +493,16 @@ class HotPathPipeline:
         full[1, 2] /= float(sy)
         return full
 
+    def _record_track_scores(
+        self,
+        tracks: Sequence[TrackOutput],
+        fed: Sequence[tuple[_Box, AdmittedDetection]],
+    ) -> None:
+        pairs = _match_tracks_to_detections(tracks, [(box, adm.tracker_conf) for box, adm in fed])
+        for track_id, i in pairs.items():
+            adm = fed[i][1]
+            self._track_scores[track_id] = (adm.detection.conf, adm.recovered)
+
     def _thumbnails_for(self, crops: Sequence[np.ndarray]) -> list[bytes | None]:
         if not self.config.store_thumbnails:
             return [None] * len(crops)
@@ -514,13 +544,15 @@ class HotPathPipeline:
                 conf=trk.conf,
                 embedding=emb,
                 thumbnail_jpeg=thumb,
+                recovered=recovered,
             )
-            for trk, box, lbl, emb, thumb in zip(
+            for trk, box, lbl, emb, thumb, recovered in zip(
                 selected_tracks,
                 job.obs_boxes or [t.xyxy for t in selected_tracks],
                 job.class_labels,
                 embeddings,
                 self._thumbnails_for(job.selected_crops),
+                job.obs_recovered or [False] * len(selected_tracks),
                 strict=True,
             )
         ]
@@ -785,12 +817,17 @@ class HotPathPipeline:
                         )
                         async_res = None
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
+                    admitted: list[AdmittedDetection] | None = None
                     if recovery.enabled:
+                        admitted = admit_detections(
+                            async_res.detections, recovery, self.config.tracker
+                        )
                         async_res = replace(
                             async_res,
-                            detections=admit_detections(
-                                async_res.detections, recovery, self.config.tracker
-                            ),
+                            detections=[
+                                adm.detection.model_copy(update={"conf": adm.tracker_conf})
+                                for adm in admitted
+                            ],
                         )
                     ran_grounder = True
                     keyframe_started.append(True)
@@ -823,6 +860,11 @@ class HotPathPipeline:
                         frame_wh=(w, h),
                         affine_warp=affine_warp,
                     )
+                    if admitted is not None:
+                        self._record_track_scores(
+                            raw_tracks,
+                            [(box, admitted[src]) for src, box, _conf, _lbl in warped_dets],
+                        )
                     obs_frame_idx = async_res.frame_idx
                     obs_ts_ms = async_res.ts_ms
                     if async_res.frame_bgr is None:
@@ -880,8 +922,13 @@ class HotPathPipeline:
                     self._record_grounding_outcome(False)
                     raise
                 self._record_grounding_outcome(True)
+                admitted = None
                 if recovery.enabled:
-                    detections = admit_detections(detections, recovery, self.config.tracker)
+                    admitted = admit_detections(detections, recovery, self.config.tracker)
+                    detections = [
+                        adm.detection.model_copy(update={"conf": adm.tracker_conf})
+                        for adm in admitted
+                    ]
                 raw_dets = [
                     RawDetection(
                         xyxy=det.xyxy,
@@ -897,6 +944,26 @@ class HotPathPipeline:
                     frame_wh=(w, h),
                     affine_warp=affine_warp,
                 )
+                if admitted is not None:
+                    self._record_track_scores(
+                        raw_tracks, [(adm.detection.xyxy, adm) for adm in admitted]
+                    )
+
+            # From here on tracks carry the detector's class score, not the score the tracker was
+            # fed: Re-ID, crop selection, the index and the caller all read `conf`.
+            recovered_flags = [False] * len(raw_tracks)
+            if recovery.enabled:
+                scores = [self._track_scores.get(int(trk.track_id)) for trk in raw_tracks]
+                raw_tracks = [
+                    trk if score is None else replace(trk, conf=score[0])
+                    for trk, score in zip(raw_tracks, scores, strict=True)
+                ]
+                recovered_flags = [score is not None and score[1] for score in scores]
+                if len(self._track_scores) > 4096:
+                    alive = {int(trk.track_id) for trk in raw_tracks}
+                    self._track_scores = {
+                        tid: s for tid, s in self._track_scores.items() if tid in alive
+                    }
 
             self._last_foreground_boxes = [
                 trk.xyxy for trk in raw_tracks if trk.time_since_update <= 2
@@ -906,6 +973,7 @@ class HotPathPipeline:
                     self._live_raw_ids[int(trk.track_id)] = self._ground_step
             for closed in self._tracker.pop_closed_tracks():
                 self._live_raw_ids.pop(int(closed.track_id), None)
+                self._track_scores.pop(int(closed.track_id), None)
             max_step_cutoff = max(self.config.tracker.effective_lost_buffer, 1) + 2
             for stale_rid in [
                 rid
@@ -938,6 +1006,11 @@ class HotPathPipeline:
                     trk.xyxy if source_boxes is None else source_boxes[int(trk.track_id)]
                     for trk in selected_tracks
                 ]
+                recovered_by_id = {
+                    int(trk.track_id): flag
+                    for trk, flag in zip(tracks, recovered_flags, strict=True)
+                }
+                obs_recovered = [recovered_by_id[int(trk.track_id)] for trk in selected_tracks]
                 cooldown = self.config.reindex_cooldown_frames
 
                 active_now_raw_ids = {
@@ -981,6 +1054,7 @@ class HotPathPipeline:
                             obs_frame_idx=obs_frame_idx,
                             obs_ts_ms=obs_ts_ms,
                             obs_boxes=obs_boxes,
+                            obs_recovered=obs_recovered,
                         )
                         if accepted:
                             for trk in selected_tracks:
@@ -1029,12 +1103,14 @@ class HotPathPipeline:
                                 conf=trk.conf,
                                 embedding=emb,
                                 thumbnail_jpeg=thumb,
+                                recovered=recovered,
                             )
-                            for trk, box, emb, thumb in zip(
+                            for trk, box, emb, thumb, recovered in zip(
                                 selected_tracks,
                                 obs_boxes,
                                 embeddings,
                                 self._thumbnails_for(selected_crops),
+                                obs_recovered,
                                 strict=True,
                             )
                         ]
@@ -1102,6 +1178,10 @@ class HotPathPipeline:
             tracks=tuple(tracks),
             indexed_count=indexed_count,
             detection_frame_idx=obs_frame_idx if ran_grounder else None,
+            # Re-ID remaps ids but preserves order, so the flags still line up with `tracks`.
+            recovered_track_ids=frozenset(
+                int(trk.track_id) for trk, flag in zip(tracks, recovered_flags, strict=True) if flag
+            ),
         )
 
     def _warp_detections_since(

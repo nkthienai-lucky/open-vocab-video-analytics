@@ -61,7 +61,7 @@ DEFAULT_PROMPTS = (
 )
 SCORE_THRESHOLD = 0.22
 # Bump when the same settings would index different rows, so existing indexes are rebuilt.
-# 2: objectness recovery became a `for_open_vocab` default.
+# 2: indexing switched to `PipelineConfig.for_open_vocab_search`.
 _MANIFEST_VERSION = 2
 
 
@@ -185,7 +185,7 @@ def _ingest_video(
     """Run the Tier 1 pipeline over one file, synchronously, and return the frames read."""
     source = OpenCvVideoSource(path, cam_id=cam_id)
     source.open()
-    config = PipelineConfig.for_open_vocab(
+    config = PipelineConfig.for_open_vocab_search(
         cam_id=cam_id, embedding_dim=encoder.dim, store_thumbnails=True
     )
     pipeline = HotPathPipeline(

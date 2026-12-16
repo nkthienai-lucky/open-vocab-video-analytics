@@ -40,6 +40,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DAVIS_ROOT = REPO_ROOT / "data" / "raw" / "davis2017" / "DAVIS"
 CACHE_DIR = REPO_ROOT / "data" / "cache" / "davis_quality"
 SPLIT_PATH = REPO_ROOT / "eval" / "davis_quality" / "split.json"
+PROFILES = {
+    "default": PipelineConfig.for_open_vocab,
+    "search": PipelineConfig.for_open_vocab_search,
+}
 QUERIES_PATH = REPO_ROOT / "eval" / "davis_quality" / "retrieval_queries.json"
 DAVIS_FPS = 24.0
 
@@ -359,16 +363,18 @@ def build_pipeline_config(
     lag: int,
     pipeline_overrides: Mapping[str, Any],
     tracker_overrides: Mapping[str, Any],
+    profile: str = "default",
 ) -> PipelineConfig:
+    factory = PROFILES[profile]
     kwargs = dict(pipeline_overrides)
     if tracker_overrides:
-        default_tracker = PipelineConfig.for_open_vocab(cam_id=cam_id).tracker
+        base_tracker = factory(cam_id).tracker
         kwargs["tracker"] = UnifiedTrackerConfig(
-            **{**default_tracker.model_dump(), **tracker_overrides}
+            **{**base_tracker.model_dump(), **tracker_overrides}
         )
     kwargs["async_grounding"] = lag > 0
     kwargs["async_embedding"] = False
-    return PipelineConfig.for_open_vocab(cam_id=cam_id, **kwargs)
+    return factory(cam_id, **kwargs)
 
 
 def run_sequence(

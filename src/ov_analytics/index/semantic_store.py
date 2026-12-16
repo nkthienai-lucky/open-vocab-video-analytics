@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS observations (
     embedding BLOB,
     encoder_model TEXT,
     encoder_revision TEXT,
-    thumbnail BLOB
+    thumbnail BLOB,
+    recovered INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS index_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT
@@ -162,6 +163,8 @@ class ObservationBatchItem:
     embedding: np.ndarray
     # JPEG of the pixels `embedding` was computed from, if the caller wants to show the hit later.
     thumbnail_jpeg: bytes | None = None
+    # The detection behind this observation was only used because of objectness recovery.
+    recovered: bool = False
 
 
 class SemanticVideoIndex:
@@ -301,6 +304,10 @@ class SemanticVideoIndex:
                 self._db.execute("ALTER TABLE observations ADD COLUMN encoder_revision TEXT")
             if "thumbnail" not in columns:
                 self._db.execute("ALTER TABLE observations ADD COLUMN thumbnail BLOB")
+            if "recovered" not in columns:
+                self._db.execute(
+                    "ALTER TABLE observations ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0"
+                )
             if self._db.fetchone("SELECT 1 FROM index_runs LIMIT 1") is None:
                 has_rows = self._db.fetchone(
                     """
@@ -680,8 +687,9 @@ class SemanticVideoIndex:
                         """
                         INSERT OR REPLACE INTO observations (
                             uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf,
-                            class_label, embedding, encoder_model, encoder_revision, thumbnail
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            class_label, embedding, encoder_model, encoder_revision, thumbnail,
+                            recovered
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             obs_uid,
@@ -697,6 +705,7 @@ class SemanticVideoIndex:
                             _embedding_to_blob(emb_arr),
                             *(self._encoder_key or (None, None)),
                             item.thumbnail_jpeg,
+                            1 if item.recovered else 0,
                         ),
                     )
                 evicted_uids, trk_deleted = self._enforce_observation_retention_sql_locked(
@@ -982,7 +991,8 @@ class SemanticVideoIndex:
         placeholders = ",".join("?" for _ in matches)
         rows = self._db.fetchall(
             f"""
-            SELECT o.uid, o.frame_idx, o.x1, o.y1, o.x2, o.y2, t.first_ts_ms, t.last_ts_ms
+            SELECT o.uid, o.frame_idx, o.x1, o.y1, o.x2, o.y2, t.first_ts_ms, t.last_ts_ms,
+                   o.conf, o.recovered
             FROM observations AS o
             JOIN tracks AS t ON t.track_uid = o.track_uid
             WHERE o.uid IN ({placeholders})
@@ -1003,6 +1013,8 @@ class SemanticVideoIndex:
                         "bbox_xyxy": (float(row[2]), float(row[3]), float(row[4]), float(row[5])),
                         "track_t_start_ms": int(row[6]),
                         "track_t_end_ms": int(row[7]),
+                        "conf": float(row[8]),
+                        "recovered": bool(row[9]),
                     }
                 )
             )

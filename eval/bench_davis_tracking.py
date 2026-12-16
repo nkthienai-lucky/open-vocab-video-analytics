@@ -37,6 +37,12 @@ def main() -> None:
         default=common.SPLIT_PATH,
         help="split definition; split_recall.json is the 90-sequence recall protocol",
     )
+    parser.add_argument(
+        "--profile",
+        choices=sorted(common.PROFILES),
+        default="default",
+        help="PipelineConfig factory the overrides are applied to",
+    )
     parser.add_argument("--lags", type=int, nargs="+", default=[0, 3, 6])
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--iou-threshold", type=float, default=0.5)
@@ -73,6 +79,7 @@ def main() -> None:
                     lag=lag,
                     pipeline_overrides=args.pipeline_json,
                     tracker_overrides=args.tracker_json,
+                    profile=args.profile,
                 )
                 with common.scratch_dir() as tmp:
                     index = SemanticVideoIndex(Path(tmp) / "index.sqlite3", max_entries=None)
@@ -109,6 +116,7 @@ def main() -> None:
         "protocol": {
             "vocabulary": list(vocabulary),
             "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab, sync embedding",
+            "profile": args.profile,
             "lag": "L=0 sync grounding; L>0 async path, detections delivered L frames late",
             "overrides": {
                 "pipeline": args.pipeline_json,

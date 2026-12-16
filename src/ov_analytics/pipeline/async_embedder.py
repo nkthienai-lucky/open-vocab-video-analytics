@@ -38,6 +38,7 @@ class EmbedIndexJob:
     obs_frame_idx: int | None = None
     obs_ts_ms: int | None = None
     obs_boxes: tuple[tuple[float, float, float, float], ...] = ()
+    obs_recovered: tuple[bool, ...] = ()
 
 
 class AsyncEmbedIndexWorker:
@@ -225,6 +226,7 @@ class AsyncEmbedIndexWorker:
         obs_frame_idx: int | None = None,
         obs_ts_ms: int | None = None,
         obs_boxes: Sequence[tuple[float, float, float, float]] = (),
+        obs_recovered: Sequence[bool] = (),
     ) -> bool:
         """Copy small crops and enqueue job (drop-oldest when queue full)."""
         if len(selected_tracks) != len(selected_crops):
@@ -258,6 +260,7 @@ class AsyncEmbedIndexWorker:
                 obs_frame_idx=obs_frame_idx,
                 obs_ts_ms=obs_ts_ms,
                 obs_boxes=tuple(obs_boxes),
+                obs_recovered=tuple(obs_recovered),
             )
             dropped_old = False
             if len(self._queue) >= self._max_queue:

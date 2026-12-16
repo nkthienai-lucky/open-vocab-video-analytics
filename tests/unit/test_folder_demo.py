@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -16,7 +17,7 @@ from ops import folder_demo
 from ov_analytics.api import ServiceState
 from ov_analytics.errors import ov_error
 from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
-from ov_analytics.schemas import OpenVocabDetection
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
 
 
 def _write_mp4(path: Path, *, frames: int = 30) -> Path:
@@ -533,3 +534,22 @@ def test_model_and_vram_errors_still_abort_the_run(
     with pytest.raises(type(error())):
         _ingest(videos, tmp_path / "idx", grounder=grounder)
     assert grounder.calls == 4, "nothing may be indexed after the failure"
+
+
+def test_folder_ingest_uses_the_search_profile(
+    videos: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configs: list[PipelineConfig] = []
+    real = folder_demo.HotPathPipeline
+
+    def _spy(config: PipelineConfig, **kwargs: Any) -> Any:
+        configs.append(config)
+        return real(config, **kwargs)
+
+    monkeypatch.setattr(folder_demo, "HotPathPipeline", _spy)
+    _ingest(videos, tmp_path / "idx")
+    assert configs
+    for config in configs:
+        assert config == PipelineConfig.for_open_vocab_search(
+            cam_id=config.cam_id, embedding_dim=8, store_thumbnails=True
+        )
