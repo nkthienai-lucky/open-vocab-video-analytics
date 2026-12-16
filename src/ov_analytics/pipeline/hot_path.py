@@ -237,8 +237,11 @@ class HotPathPipeline:
         self._last_async_embed_stats: dict[str, Any] | None = None
         self._embed_epoch = 0
         self._closed = False
+        tracker_config = config.tracker
+        if config.class_aware_tracks:
+            tracker_config = tracker_config.model_copy(update={"cross_class_matching": False})
         self._tracker = UnifiedTracker(
-            config.tracker,
+            tracker_config,
             backend=self._tracker_backend,
             registry=OV_ERROR_REGISTRY,
         )

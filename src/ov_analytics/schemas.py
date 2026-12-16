@@ -425,6 +425,9 @@ class PipelineConfig(_StrictModel):
     async_embedding: StrictBool = False
     cmc_max_width: int = Field(default=480, ge=0)
     max_async_lag_frames: int = Field(default=24, ge=1)
+    # Disable cross-class matching in the tracker. With it on, the spawn guard and duplicate
+    # suppression treat overlapping boxes of any two labels as one object (rider and horse).
+    class_aware_tracks: StrictBool = False
 
     @field_validator("cam_id")
     @classmethod
