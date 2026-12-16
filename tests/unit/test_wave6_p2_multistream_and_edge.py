@@ -293,6 +293,7 @@ def test_multi_stream_edge_pool_concurrent_streams_and_api(tmp_path: Path) -> No
         final_st = client.get("/api/v1/streams/status").json()
         assert final_st["total_streams"] == 3
         assert _frames_accounted_for(final_st) == 18
+        assert all(s["frames_processed"] >= 1 for s in final_st["streams"].values())
         assert set(final_st["streams"].keys()) == set(cams)
         assert final_st["batcher"]["total_requests"] >= 3
 
