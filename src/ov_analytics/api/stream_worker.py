@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from cv_edge_sdk.ingest.protocol import VideoSourceProtocol
@@ -19,7 +19,22 @@ from cv_edge_sdk.observability.logging import StructuredLogger, get_logger
 from ov_analytics.errors import ov_error, scrub_ov_secrets
 from ov_analytics.pipeline.hot_path import HotPathPipeline
 
-_RETRYABLE_LOOP_ERRORS = frozenset({"CV_VRAM_001", "CV_VRAM_002", "CV_GROUND_002"})
+# Errors caused by the setup (weights, prompts, model/index compatibility): every later frame
+# would fail the same way, so they stop the stream instead of dropping the frame.
+_CONFIG_ERROR_CODES = frozenset({"CV_GROUND_001", "CV_GROUND_003", "CV_MODEL_001", "CV_MODEL_004"})
+
+_FrameOutcome = Literal["ok", "dropped", "exhausted", "stop"]
+
+
+def _is_config_error(exc: Exception) -> bool:
+    if not isinstance(exc, AppError):
+        return False
+    if exc.code_str == "CV_QUERY_002":
+        # The code covers both a dimension/encoder mismatch and a NaN or zero-norm embedding
+        # from one frame's crops. Only the latter reports `expected_dim` without a shape.
+        details = exc.details or {}
+        return "expected_dim" not in details or "actual_shape" in details
+    return exc.code_str in _CONFIG_ERROR_CODES
 
 
 def validate_stream_prompts(prompts: Sequence[str]) -> tuple[str, ...]:
@@ -159,6 +174,11 @@ class RtspStreamManager:
         self._last_frame_idx: int | None = None
         self._last_ts_ms: int | None = None
         self._consecutive_errors = 0
+        # Dropped frames in a row in this source session; bounded by the retry budget.
+        self._frame_failure_streak = 0
+        # Dropped frames since the last frame that completed a grounding step. Non-keyframes
+        # skip most of the pipeline, so their success says nothing about the keyframe path.
+        self._failures_since_keyframe = 0
         self._error_counts: dict[str, int] = {}
         self._last_error: str | None = None
         self._started_monotonic: float | None = None
@@ -274,6 +294,8 @@ class RtspStreamManager:
                     "reset_attempt": False,
                     "capture_hung": False,
                 }
+                with self._lock:
+                    self._frame_failure_streak = 0
                 try:
                     if self._async_capture:
                         fatal_stop, disconnect_reason = self._run_async_capture_session(
@@ -302,12 +324,13 @@ class RtspStreamManager:
                                 disconnect_reason = "Source read returned None (EOF/disconnect)"
                                 break
 
-                            should_stop, ok = self._process_captured_frame(
-                                frame, prompts, threshold
-                            )
-                            if ok:
+                            outcome = self._process_captured_frame(frame, prompts, threshold)
+                            if outcome == "ok":
                                 attempt = 0
-                            if should_stop:
+                            elif outcome == "exhausted":
+                                disconnect_reason = "Frame failure budget exhausted"
+                                break
+                            elif outcome == "stop":
                                 fatal_stop = True
                                 break
                 except AppError as exc:
@@ -442,6 +465,7 @@ class RtspStreamManager:
                 "last_ts_ms": self._last_ts_ms,
                 "buffered_frames": len(self._buffer),
                 "consecutive_errors": self._consecutive_errors,
+                "failures_since_keyframe": self._failures_since_keyframe,
                 "grounder_consecutive_failures": int(
                     getattr(self._pipeline, "grounder_consecutive_failures", 0)
                 ),
@@ -466,61 +490,64 @@ class RtspStreamManager:
         frame: Any,
         prompts: tuple[str, ...],
         threshold: float,
-    ) -> tuple[bool, bool]:
-        """Process one captured frame; returns (should_stop, succeeded)."""
+    ) -> _FrameOutcome:
+        """Process one captured frame.
+
+        A frame that raises is dropped. Returns "exhausted" once more than the budgeted number
+        of frames in a row have been dropped (the session should end, and may reconnect), and
+        "stop" for config errors or a stop request (the stream should not be restarted).
+        """
         t0 = time.monotonic()
         try:
             res = self._pipeline.process_frame(frame, prompts, score_threshold=threshold)
-        except AppError as exc:
-            safe_err = str(scrub_ov_secrets(str(exc)))
-            is_retryable = exc.code_str in _RETRYABLE_LOOP_ERRORS
-            with self._lock:
-                self._last_error = safe_err
-                self._error_counts[exc.code_str] = self._error_counts.get(exc.code_str, 0) + 1
-                if is_retryable:
-                    self._consecutive_errors += 1
-                    exceeded = self._consecutive_errors > self._max_consecutive_retryable_errors
-                else:
-                    exceeded = True
-            self._logger.warning(
-                f"Stream frame processing error ({exc.code_str}): {safe_err}",
-                cam_id=self._pipeline.config.cam_id,
-                frame_id=frame.frame_idx,
-                error_code=exc.code_str,
-            )
-            if exceeded:
-                return True, False
-            if self._stop_event.wait(self._retry_backoff_sec):
-                return True, False
-            return False, False
         except Exception as exc:
-            safe_err = str(scrub_ov_secrets(f"Unhandled stream failure: {exc}"))
+            if isinstance(exc, AppError):
+                code = exc.code_str
+                safe_err = str(scrub_ov_secrets(str(exc)))
+            else:
+                code = type(exc).__name__
+                safe_err = str(scrub_ov_secrets(f"Unhandled stream failure: {exc}"))
+            fatal = _is_config_error(exc)
             with self._lock:
                 self._last_error = safe_err
-            self._logger.error(
-                safe_err,
+                self._error_counts[code] = self._error_counts.get(code, 0) + 1
+                self._consecutive_errors += 1
+                self._frame_failure_streak += 1
+                self._failures_since_keyframe += 1
+                exhausted = self._frame_failure_streak > self._max_consecutive_retryable_errors
+            log = self._logger.error if fatal or exhausted else self._logger.warning
+            log(
+                f"Stream frame processing error ({code}): {safe_err}",
                 cam_id=self._pipeline.config.cam_id,
                 frame_id=frame.frame_idx,
-                error_code="CV_QUERY_002",
+                error_code=code,
             )
-            return True, False
+            if fatal:
+                return "stop"
+            if exhausted:
+                return "exhausted"
+            if self._stop_event.wait(self._retry_backoff_sec):
+                return "stop"
+            return "dropped"
 
         dt = time.monotonic() - t0
         with self._lock:
             self._consecutive_errors = 0
+            self._frame_failure_streak = 0
             self._reconnecting = False
             self._total_compute_sec += dt
             self._compute_ms_window.append(dt * 1000.0)
             self._frames_processed += 1
             if res.ran_grounder:
                 self._keyframe_ground_calls += 1
+                self._failures_since_keyframe = 0
             if res.gate_reason == "static_skip":
                 self._motion_skips += 1
             self._embeddings_indexed += res.indexed_count
             self._last_frame_idx = res.frame_idx
             self._last_ts_ms = res.ts_ms
             self._buffer.append(frame.frame_bgr.copy())
-        return False, True
+        return "ok"
 
     def _run_async_capture_session(
         self,
@@ -607,10 +634,12 @@ class RtspStreamManager:
                     self._pipeline.reset_tracking()
                     pending_reset = False
                 if frame is not None:
-                    should_stop, ok = self._process_captured_frame(frame, prompts, threshold)
-                    if ok:
+                    outcome = self._process_captured_frame(frame, prompts, threshold)
+                    if outcome == "ok":
                         flags["reset_attempt"] = True
-                    if should_stop:
+                    elif outcome == "exhausted":
+                        return False, "Frame failure budget exhausted"
+                    elif outcome == "stop":
                         return True, None
                 if err is not None:
                     raise err

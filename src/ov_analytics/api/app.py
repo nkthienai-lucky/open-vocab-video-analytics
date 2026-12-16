@@ -93,6 +93,7 @@ class StreamStatusResponse(_StrictApiModel):
     buffered_frames: int = 0
     consecutive_errors: int = 0
     grounder_consecutive_failures: int = 0
+    failures_since_keyframe: int = 0
     reconnect_count: int = 0
     reconnecting: bool = False
     error_counts: dict[str, int] = Field(default_factory=dict)
@@ -175,7 +176,8 @@ class ServiceState:
     governor: VramBudgetGovernor | None = None
     probe: GpuMemoryProbe | None = None
     manage_lifecycle: bool = True
-    # /readyz reports `grounder_failing` once this many grounding attempts in a row have failed.
+    # /readyz reports `grounder_failing` once this many grounding attempts in a row have failed,
+    # and `stream_frames_failing` once this many frames were dropped with no keyframe completing.
     grounder_failure_threshold: int = 3
     _event_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _event_futures: dict[str, Future[VlmVerificationOutput]] = field(
@@ -366,6 +368,8 @@ def create_app(state: ServiceState) -> FastAPI:
                 reasons.append("stream_consecutive_errors")
             if int(st.get("grounder_consecutive_failures", 0)) >= state.grounder_failure_threshold:
                 reasons.append("grounder_failing")
+            elif int(st.get("failures_since_keyframe", 0)) >= state.grounder_failure_threshold:
+                reasons.append("stream_frames_failing")
 
         if state.stream_pool is not None:
             pst = state.stream_pool.status()
@@ -386,6 +390,10 @@ def create_app(state: ServiceState) -> FastAPI:
                 grounder_failures = int(sub_st.get("grounder_consecutive_failures", 0))
                 if grounder_failures >= state.grounder_failure_threshold:
                     reasons.append(f"grounder_failing:{cid}")
+                elif int(sub_st.get("failures_since_keyframe", 0)) >= (
+                    state.grounder_failure_threshold
+                ):
+                    reasons.append(f"stream_frames_failing:{cid}")
 
         vlm_running: bool | None = None
         vlm_queue_pending = 0

@@ -266,3 +266,179 @@ def test_readyz_tolerates_grounder_failures_below_threshold(tmp_path: Path) -> N
             assert resp.json()["reasons"] == ["grounder_failing"]
             pipe._record_grounding_outcome(True)
             assert client.get("/readyz").status_code == 200
+
+
+# --- One bad frame must not take a camera down ---
+
+
+def _fail_on_calls(pipe: HotPathPipeline, error: Callable[[], Exception], calls: set[int]) -> None:
+    """Make the given 1-based `process_frame` calls raise; other calls run for real."""
+    real = pipe.process_frame
+    seen = 0
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        nonlocal seen
+        seen += 1
+        if seen in calls:
+            raise error()
+        return real(*args, **kwargs)
+
+    pipe.process_frame = _wrapped  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda: RuntimeError("cv2.error: corrupt macroblock"),
+        lambda: ov_error("CV_MODEL_002", "runner returned a short batch"),
+        lambda: ov_error("CV_REID_001", "crop encode failed"),
+        lambda: ov_error(
+            "CV_QUERY_002", "Embedding contains NaN or Inf values", details={"expected_dim": 768}
+        ),
+    ],
+    ids=["runtime-error", "model-inference", "reid", "nan-embedding"],
+)
+def test_single_frame_error_drops_the_frame_and_keeps_the_camera(
+    tmp_path: Path, error: Callable[[], Exception]
+) -> None:
+    source = _ParkedSource(num_frames=12)
+    with _index(tmp_path) as index:
+        pipe = _pipeline(index, _SwitchableGrounder(None))
+        _fail_on_calls(pipe, error, {3})
+        manager = RtspStreamManager(source, pipe, auto_reconnect=True, retry_backoff_sec=0.01)
+        with _running(source, manager):
+            _wait_until(lambda: source.parked.is_set() or not manager.is_running)
+            st = manager.status()
+            assert st["running"] is True, st["last_error"]
+            assert st["frames_processed"] == 11
+            assert st["consecutive_errors"] == 0
+            assert st["last_error"] is not None
+            assert source.open_calls == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda: ov_error("CV_GROUND_001", "Failed to load OWLv2: no such checkpoint"),
+        lambda: ov_error("CV_GROUND_003", "At least one non-empty prompt is required"),
+        lambda: ov_error("CV_MODEL_001", "Missing engine file"),
+        lambda: ov_error(
+            "CV_QUERY_002",
+            "Embedding shape (512,) does not match index dim=(768,)",
+            details={"expected_dim": 768, "actual_shape": [512]},
+        ),
+        lambda: ov_error("CV_QUERY_002", "Index is bound to encoder 'a'; refusing to mix in 'b'"),
+    ],
+    ids=["model-load", "bad-prompts", "missing-model", "dim-mismatch", "encoder-mismatch"],
+)
+def test_config_errors_stay_fatal_even_with_auto_reconnect(
+    tmp_path: Path, error: Callable[[], Exception]
+) -> None:
+    source = _ParkedSource(num_frames=12)
+    with _index(tmp_path) as index:
+        pipe = _pipeline(index, _SwitchableGrounder(None))
+        _fail_on_calls(pipe, error, {3})
+        manager = RtspStreamManager(source, pipe, auto_reconnect=True, retry_backoff_sec=0.01)
+        with _running(source, manager):
+            _wait_until(lambda: not manager.is_running)
+            st = manager.status()
+            assert st["frames_processed"] == 2
+            assert st["reconnect_count"] == 0
+            assert source.reads == 3
+
+
+@pytest.mark.parametrize(
+    "error",
+    [lambda: RuntimeError("decoder wedged"), lambda: ov_error("CV_GROUND_002", "busy")],
+    ids=["unclassified", "retryable"],
+)
+def test_frame_failure_budget_is_bounded_without_auto_reconnect(
+    tmp_path: Path, error: Callable[[], Exception]
+) -> None:
+    source = _ParkedSource(num_frames=50)
+    with _index(tmp_path) as index:
+        pipe = _pipeline(index, _SwitchableGrounder(None))
+        _fail_on_calls(pipe, error, set(range(1, 1000)))
+        manager = RtspStreamManager(
+            source, pipe, max_consecutive_retryable_errors=3, retry_backoff_sec=0.01
+        )
+        with _running(source, manager):
+            _wait_until(lambda: not manager.is_running)
+            assert source.reads == 4
+            assert manager.status()["frames_processed"] == 0
+
+
+@pytest.mark.parametrize("async_capture", [False, True], ids=["sync", "async-capture"])
+def test_exhausted_frame_failure_budget_reconnects_and_recovers(
+    tmp_path: Path, async_capture: bool
+) -> None:
+    class _LiveSource(_ParkedSource):
+        def read(self) -> VideoFrame | None:
+            time.sleep(0.005)
+            self.reads += 1
+            return _frame(self.reads - 1)
+
+    source = _LiveSource(num_frames=0)
+    with _index(tmp_path) as index:
+        pipe = _pipeline(index, _SwitchableGrounder(None))
+        # Budget is 3, so the 4th consecutive failure ends the first session.
+        _fail_on_calls(pipe, lambda: RuntimeError("stale decoder state"), {1, 2, 3, 4})
+        manager = RtspStreamManager(
+            source,
+            pipe,
+            async_capture=async_capture,
+            auto_reconnect=True,
+            max_consecutive_retryable_errors=3,
+            retry_backoff_sec=0.01,
+            reconnect_initial_backoff_sec=0.01,
+            reconnect_max_backoff_sec=0.05,
+        )
+        with _running(source, manager):
+            _wait_until(lambda: int(manager.status()["frames_processed"]) >= 3)
+            st = manager.status()
+            assert st["running"] is True
+            assert st["reconnect_count"] == 1
+            assert source.open_calls == 2
+
+
+def test_readyz_reports_frames_that_keep_failing_after_grounding(tmp_path: Path) -> None:
+    source = _ParkedSource(num_frames=20)
+    with _index(tmp_path) as index:
+        hub = LiveFrameHub()
+        pipe = _pipeline(index, _SwitchableGrounder(None), hub=hub)
+        real = pipe.process_frame
+        calls = 0
+
+        def _encoder_dead_on_keyframes(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls % 2 == 1:
+                raise ov_error("CV_REID_001", "crop encode failed")
+            res = real(*args, **kwargs)
+            return type(res)(
+                frame_idx=res.frame_idx,
+                ts_ms=res.ts_ms,
+                ran_grounder=False,
+                gate_reason=res.gate_reason,
+                tracks=res.tracks,
+                indexed_count=0,
+            )
+
+        pipe.process_frame = _encoder_dead_on_keyframes  # type: ignore[method-assign]
+        manager = RtspStreamManager(source, pipe, retry_backoff_sec=0.01)
+        state = ServiceState(
+            cam_id="cam-rob",
+            index=index,
+            text_encoder=SyntheticEmbeddingEncoder(dim=768),
+            live_hub=hub,
+            stream_manager=manager,
+            manage_lifecycle=False,
+        )
+        with _running(source, manager), TestClient(create_app(state)) as client:
+            assert source.parked.wait(timeout=20.0)
+            st = manager.status()
+            assert st["running"] is True
+            assert st["consecutive_errors"] == 0
+            resp = client.get("/readyz")
+            assert resp.status_code == 503, resp.json()
+            assert resp.json()["reasons"] == ["stream_frames_failing"]
