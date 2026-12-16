@@ -91,6 +91,21 @@ flowchart LR
 
 Async giữ được gần như mọi frame nhưng detection cũ hơn và recall thấp hơn sync.
 
+### Chất lượng: text -> moment retrieval và tracking trên DAVIS-2017 val
+
+15 video dev để chọn cấu hình, 15 video test chỉ chạy một lần. Trước = `b17c484` (hành vi của `499cc44`), sau = `dfd66fd`, `RTX 5060`; CI 95% bootstrap theo video, chi tiết và caveats ở [STATUS.md §2.9](./STATUS.md).
+
+| Tập test (15 video) | Trước | Sau | Delta [95% CI] | Artifact |
+|---|---|---|---|---|
+| Tracking F1, detection trễ 3 frame | `0.343` | `0.391` | `+0.047` [`+0.008`, `+0.100`] | [paired](./docs/benchmarks/quality_tracking_test_final_vs_baseline.json) |
+| Tracking F1, detection trễ 6 frame | `0.289` | `0.317` | `+0.028` [`+0.002`, `+0.073`] | [paired](./docs/benchmarks/quality_tracking_test_final_vs_baseline.json) |
+| MOTA, detection trễ 3 frame | `0.017` | `0.100` | `+0.083` [`+0.018`, `+0.163`] | [paired](./docs/benchmarks/quality_tracking_test_final_vs_baseline.json) |
+| Tracking F1, sync | `0.469` | `0.469` | không đổi | [paired](./docs/benchmarks/quality_tracking_test_final_vs_baseline.json) |
+| Text -> moment R@5 (30 queries) | `0.500` | `0.500` | không đổi | [paired](./docs/benchmarks/quality_retrieval_test_final_vs_baseline.json) |
+| Text -> moment MRR (30 queries) | `0.483` | `0.483` | không đổi | [paired](./docs/benchmarks/quality_retrieval_test_final_vs_baseline.json) |
+
+Phần cải thiện đến từ bù chuyển động vật thể cho detection async (`async_object_motion`). Bỏ mạo từ trong prompt OWLv2, text templates, top-3 mean và lexical boost không cải thiện dev nên tắt. Ngưỡng "no confident match" chọn trên dev không chuyển sang test (nhận nhầm `5/10` query không tồn tại). Query do Claude viết, chưa được người kiểm tra.
+
 ---
 
 ## 3. Vận hành Production & Demo (`ops/`)

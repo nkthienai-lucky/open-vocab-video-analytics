@@ -125,3 +125,42 @@
 | Async grounding, dynamic `B=4` (the `539 FPS` configuration) | `119.7 / 119.6` | `7 / 8` | `25.55 / 25.55` | `236.1 / 237.3 ms` | `0.541 / 0.535` | `0.544 / 0.538` |
 
 > **How to read it.** `539.38 FPS` is unpaced throughput and is not a real-time capacity claim; in this run the input caps throughput at `120 FPS`. With live input, async grounding keeps almost every frame but its detections are about `100 ms` older at p95 and its box recall is about `3` points lower than sync. Recall is class-agnostic, on emitted track boxes against boxes of the DAVIS object masks. The aggregate is dominated by scene: `cows` and `bus` are above `0.98` in every configuration, `car-shadow` is `0.0` in every configuration including sync (no confirmed track on the car), and the fast-moving `horsejump-high` is where sync and async separate (`0.439` vs `0.362` at `B=4`, run 1). Four short sequences, two runs: this is a sanity-level quality axis, not a tracking benchmark.
+
+### 2.9. Text -> moment retrieval and tracking quality on DAVIS-2017 val, before/after
+
+`RTX 5060` + `i7-10700`, clean trees. **Before** = `b17c484` (the harness on top of `499cc44`, no runtime change). **After** = `dfd66fd` (final defaults). All 30 val videos, `15` dev / `15` test videos, split frozen before the first run ([split](./eval/davis_quality/split.json)); options were chosen on dev under a [rule committed before the first run](./eval/davis_quality/selection_rule.json) (`fcc14b9`), then test was run once per configuration.
+
+Reproduce: `PYTHONPATH=src:. python -m eval.bench_davis_tracking --split test --out <new.json>` and `python -m eval.bench_davis_retrieval --split test --threshold-from <dev.json> --out <new.json>`; paired CIs with `python -m eval.compare_davis_quality`.
+
+**Tracking, test split** (`15` videos, class-agnostic CLEAR MOT matching at IoU `0.5`; `L` = frames between requesting detections and receiving them). Artifacts: [before](./docs/benchmarks/quality_tracking_test_baseline.json), [after](./docs/benchmarks/quality_tracking_test_final.json), [paired CIs](./docs/benchmarks/quality_tracking_test_final_vs_baseline.json).
+
+| Metric | `L=0` (sync), before = after | `L=3` before | `L=3` after | `L=3` delta [95% CI] | `L=6` before | `L=6` after | `L=6` delta [95% CI] |
+|---|---|---|---|---|---|---|---|
+| Recall | `0.355` | `0.257` | `0.288` | `+0.031` [`+0.001`, `+0.069`] | `0.209` | `0.229` | `+0.020` [`+0.001`, `+0.060`] |
+| Precision | `0.693` | `0.519` | `0.607` | `+0.089` [`+0.017`, `+0.220`] | `0.470` | `0.513` | `+0.043` [`+0.001`, `+0.102`] |
+| F1 | `0.469` | `0.343` | `0.391` | `+0.047` [`+0.008`, `+0.100`] | `0.289` | `0.317` | `+0.028` [`+0.002`, `+0.073`] |
+| False positives / frame | `0.270` | `0.409` | `0.320` | `-0.089` [`-0.177`, `-0.017`] | `0.404` | `0.373` | `-0.032` [`-0.085`, `+0.001`] |
+| Identity switches | `2` | `2` | `2` | `0` | `2` | `2` | `0` |
+| MOTA | `0.196` | `0.017` | `0.100` | `+0.083` [`+0.018`, `+0.163`] | `-0.028` | `0.011` | `+0.039` [`+0.001`, `+0.118`] |
+
+**Text -> moment retrieval, test split** (`30` positive queries against one index of all 30 videos; a moment hit needs the right video and IoU `>= 0.3` with a target object's GT box). Before and after are identical: the only default that changed affects async grounding, and indexing here is synchronous. Artifacts: [before](./docs/benchmarks/quality_retrieval_test_baseline.json), [after](./docs/benchmarks/quality_retrieval_test_final.json), [paired CIs](./docs/benchmarks/quality_retrieval_test_final_vs_baseline.json).
+
+| | Video R@1 | Video R@5 | Moment R@1 | Moment R@5 | Moment MRR |
+|---|---|---|---|---|---|
+| Test (`30` queries) | `0.500` [`0.286`, `0.750`] | `0.633` [`0.407`, `0.846`] | `0.467` [`0.235`, `0.739`] | `0.500` [`0.256`, `0.778`] | `0.483` [`0.250`, `0.759`] |
+| Dev (`32` queries, used for selection) | `0.688` | `0.938` | `0.500` | `0.562` | `0.534` |
+
+"No confident match": the threshold on the top-1 calibrated score that admits `1/10` absent queries on dev (`0.00174`) admits **`5/10` absent queries on test** while accepting `76.7%` of positive queries (AUROC `0.767` on test vs `0.916` on dev). It does not transfer and is not a default.
+
+**What was tried, on dev** (artifacts `docs/benchmarks/quality_*_dev_*.json`):
+
+| Option | Dev result vs before | Default |
+|---|---|---|
+| `async_object_motion` | F1 `0.369 -> 0.381` at `L=3`, `0.310 -> 0.326` at `L=6`; MOTA `-0.065 -> -0.044`, `-0.126 -> -0.098` | **on** in `PipelineConfig.for_open_vocab` |
+| `class_aware_tracks` | F1 `0.4575 -> 0.4581` at `L=0`: `5` fewer false-positive boxes in one video, no recall change | off. Passed the rule, rejected by hand: it splits an object whose label oscillates between `cow` and `cattle` into two tracks (existing test), which this benchmark cannot see |
+| `strip_leading_article` | MRR `0.534 -> 0.529`, video R@5 `0.938 -> 0.875`; mean F1 over lags `0.379 -> 0.387`, MOTA lower at all three lags | off (negative) |
+| SigLIP 2 text templates | MRR `0.534 -> 0.446` (AUROC vs absent queries `0.916 -> 0.972`) | off (negative) |
+| Track score = mean of top-3 observations | MRR `0.534 -> 0.538`, video R@5 `0.938 -> 0.906` | off (under the `+0.02` bar) |
+| Lexical boost: probability `0.10`, logit `1` / `2` / `4` | MRR `0.534` for all four | off (no effect) |
+
+> **How to read it.** Each split has 15 videos, the intervals are percentile bootstraps over videos with no multiple-comparison correction, and several lower bounds are close to zero. The test gain comes from 4 of 15 videos (at `L=3` none got worse, at `L=6` one dropped by `0.006` F1). A fixed lag models detector latency deterministically; this is not a wall-clock streaming run. Object-motion compensation costs `5.73 ms` mean / `14.11 ms` p95 per applied async result on the `i7-10700` (`dfd66fd`, [artifact](./docs/benchmarks/quality_object_motion_latency.json)); end-to-end FPS was not re-measured. Queries and their target object ids were written by Claude and are not human-verified. DAVIS annotates foreground objects only, so tracks and retrievals on unannotated objects count as errors. The 15-prompt index vocabulary was chosen to cover DAVIS categories, so these numbers do not measure detection of unknown classes.
