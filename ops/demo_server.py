@@ -42,6 +42,21 @@ from ov_analytics.runtime import (
 )
 from ov_analytics.schemas import BoxPromptSpec, PipelineConfig, TrackMaskRecord
 
+# VramBudgetGovernor charges every resident component, and Segment (SAM 2) must be admitted while
+# a Verify (SmolVLM2) holds its lease, so these have to sum to <= the 6656 MiB hard ceiling.
+# Sum: 6400 MiB, leaving 256 MiB. Measured on the RTX 5060 8151 MiB:
+#   OWLv2 BF16   800: 751.3 MiB Torch peak (docs/benchmarks/m2_grounding_siglip2_benchmark.json)
+#   SigLIP 2    1200: 1254 MiB NVML device total for TRT FP16, including the CUDA context
+#                     (docs/benchmarks/m5_edge_optimization_benchmark.json)
+#   SAM 2.1     1800: 533.3 MiB Torch peak, 1340 MiB highest NVML device total
+#                     (docs/benchmarks/m3_sam2_benchmark.json); margin >= 460 MiB
+#   SmolVLM2    2600: NF4, 2034 MiB NVML above baseline
+#                     (docs/benchmarks/m4_vlm_distillation_benchmark.json); margin 566 MiB (28%)
+OWLV2_ESTIMATED_VRAM_MB = 800
+SIGLIP2_ESTIMATED_VRAM_MB = 1200
+SAM2_ESTIMATED_VRAM_MB = 1800
+SMOLVLM2_ESTIMATED_VRAM_MB = 2600
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DAVIS_ROOT = PROJECT_ROOT / "data/raw/davis2017/DAVIS"
 SIGLIP2_ENGINE_PATH = PROJECT_ROOT / "data/models/siglip2_vision_fp16.engine"
@@ -1010,7 +1025,9 @@ def main() -> None:
                 verify_sha256=True,
                 strict_meta=True,
             )
-        grounder = Owlv2Adapter(estimated_vram_mb=800, governor=gov, vision_runner=owl_runner)
+        grounder = Owlv2Adapter(
+            estimated_vram_mb=OWLV2_ESTIMATED_VRAM_MB, governor=gov, vision_runner=owl_runner
+        )
 
         if not args.no_trt_siglip2 and SIGLIP2_ENGINE_PATH.is_file():
             edge_encoder = Siglip2EdgeVisionEncoder(
@@ -1020,14 +1037,16 @@ def main() -> None:
                 batch_size=8,
                 verify_sha256=True,
                 strict_meta=True,
-                estimated_vram_mb=1200,
+                estimated_vram_mb=SIGLIP2_ESTIMATED_VRAM_MB,
                 text_encoder=text_encoder,
                 governor=gov,
             )
             edge_encoder.load()
             vision_encoder = edge_encoder
         else:
-            gpu_siglip = Siglip2Encoder(batch_size=8, estimated_vram_mb=1200, governor=gov)
+            gpu_siglip = Siglip2Encoder(
+                batch_size=8, estimated_vram_mb=SIGLIP2_ESTIMATED_VRAM_MB, governor=gov
+            )
             gpu_siglip.load()
             vision_encoder = gpu_siglip
         grounder.load()
@@ -1058,9 +1077,9 @@ def main() -> None:
             auto_reconnect=True,
         )
 
-        sam2 = Sam2VideoTrackerAdapter(estimated_vram_mb=1800, governor=gov)
+        sam2 = Sam2VideoTrackerAdapter(estimated_vram_mb=SAM2_ESTIMATED_VRAM_MB, governor=gov)
         vlm = SmolVLM2Adapter(
-            estimated_vram_mb=3500,
+            estimated_vram_mb=SMOLVLM2_ESTIMATED_VRAM_MB,
             response_format="vqa_yesno",
             max_frames=4,
             max_image_size=384,

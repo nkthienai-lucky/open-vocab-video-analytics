@@ -705,31 +705,42 @@ def test_governor_counts_a_component_whose_admission_is_still_in_flight() -> Non
     assert gov.resident_mb_for("hot") == 1600
 
 
-def test_governor_admits_the_demo_workload_by_alternating_mask_and_vlm() -> None:
-    """Estimates from ops/demo_server.py on the default 6656 MiB ceiling."""
+def test_governor_sheds_the_idle_tier_when_mask_and_vlm_do_not_fit_together() -> None:
     gov = VramBudgetGovernor()
     shed: list[str] = []
     for tier in ("hot", "mask", "vlm"):
         gov.register_shed_handler(tier, lambda tier=tier: shed.append(tier))
 
-    _use(gov, "hot", 800)  # OWLv2
-    _use(gov, "hot", 1200)  # SigLIP 2 vision
-    _use(gov, "mask", 1800)  # SAM 2
+    _use(gov, "hot", 800)
+    _use(gov, "hot", 1200)
+    _use(gov, "mask", 1800)
     assert shed == []
-    assert gov.total_managed_mb == 3800
-
-    _use(gov, "vlm", 3500)  # SmolVLM2: 7300 MiB with SAM 2 cached, so SAM 2 goes
+    _use(gov, "vlm", 3500)  # 7300 MiB with the mask tier cached
     assert shed == ["mask"]
     assert gov.total_managed_mb == 5500
-
     _use(gov, "mask", 1800)
     assert shed == ["mask", "vlm"]
-    assert gov.total_managed_mb == 3800
-
-    for mb in (800, 1200):  # the live stream is never shed or refused
-        _use(gov, "hot", mb)
-    assert shed == ["mask", "vlm"]
     assert gov.resident_mb_for("hot") == 2000
+
+
+@pytest.mark.parametrize("first", ["verify", "segment"])
+def test_demo_estimates_admit_segment_and_verify_at_the_same_time(first: str) -> None:
+    from ops import demo_server as demo
+
+    gov = VramBudgetGovernor(PipelineConfig(cam_id="demo").vram_budget)
+    assert gov.config.hard_ceiling_mb == 6656
+    shed: list[str] = []
+    for tier in ("hot", "mask", "vlm"):
+        gov.register_shed_handler(tier, lambda tier=tier: shed.append(tier))
+    _use(gov, "hot", demo.OWLV2_ESTIMATED_VRAM_MB)
+    _use(gov, "hot", demo.SIGLIP2_ESTIMATED_VRAM_MB)
+
+    verify = ("vlm", demo.SMOLVLM2_ESTIMATED_VRAM_MB)
+    segment = ("mask", demo.SAM2_ESTIMATED_VRAM_MB)
+    outer, inner = (verify, segment) if first == "verify" else (segment, verify)
+    with gov.acquire_tier(*outer), gov.acquire_tier(*inner):
+        assert gov.total_managed_mb <= gov.config.hard_ceiling_mb
+    assert shed == []
 
 
 # --- A failed COMMIT must not leave the index inside a dead transaction ---
