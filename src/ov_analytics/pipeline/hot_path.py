@@ -30,6 +30,7 @@ from ov_analytics.index.semantic_store import (
 )
 from ov_analytics.pipeline.async_embedder import AsyncEmbedIndexWorker, EmbedIndexJob
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyframeGrounder
+from ov_analytics.pipeline.object_motion import compensate_object_motion
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
 from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
@@ -82,6 +83,18 @@ class HotPathSummary:
 
 
 _Box = tuple[float, float, float, float]
+
+_THUMBNAIL_MAX_SIDE_PX = 320
+
+
+def _encode_thumbnail(crop_bgr: np.ndarray) -> bytes | None:
+    h, w = crop_bgr.shape[:2]
+    scale = _THUMBNAIL_MAX_SIDE_PX / float(max(h, w))
+    if scale < 1.0:
+        size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+        crop_bgr = cv2.resize(crop_bgr, size, interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", crop_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return buf.tobytes() if ok else None
 
 
 def _match_tracks_to_source_boxes(
@@ -237,12 +250,59 @@ class HotPathPipeline:
         self._last_async_embed_stats: dict[str, Any] | None = None
         self._embed_epoch = 0
         self._closed = False
+        # Own lock: health is read by /readyz while `_lock` is held for a whole grounding call.
+        self._grounder_health_lock = threading.Lock()
+        self._grounder_consecutive_failures = 0
+        self._indexing_consecutive_failures = 0
+        self._keyframe_consecutive_failures = 0
+        tracker_config = config.tracker
+        if config.class_aware_tracks:
+            tracker_config = tracker_config.model_copy(update={"cross_class_matching": False})
         self._tracker = UnifiedTracker(
-            config.tracker,
+            tracker_config,
             backend=self._tracker_backend,
             registry=OV_ERROR_REGISTRY,
         )
         self._labels = DynamicLabelRegistry()
+
+    @property
+    def grounder_consecutive_failures(self) -> int:
+        """Grounding attempts (sync or async) that failed since the last one that succeeded."""
+        with self._grounder_health_lock:
+            return self._grounder_consecutive_failures
+
+    def _record_grounding_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._grounder_consecutive_failures = (
+                0 if succeeded else self._grounder_consecutive_failures + 1
+            )
+
+    @property
+    def indexing_consecutive_failures(self) -> int:
+        """Embed/index attempts (sync or async) that failed since the last one that wrote crops."""
+        with self._grounder_health_lock:
+            return self._indexing_consecutive_failures
+
+    def _record_indexing_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._indexing_consecutive_failures = (
+                0 if succeeded else self._indexing_consecutive_failures + 1
+            )
+
+    @property
+    def keyframe_consecutive_failures(self) -> int:
+        """Frames that raised while applying a grounding step, since the last one that didn't.
+
+        Frames without a grounding step neither add to this nor reset it.
+        """
+        with self._grounder_health_lock:
+            return self._keyframe_consecutive_failures
+
+    def _record_keyframe_outcome(self, succeeded: bool) -> None:
+        with self._grounder_health_lock:
+            self._keyframe_consecutive_failures = (
+                0 if succeeded else self._keyframe_consecutive_failures + 1
+            )
 
     def close(self) -> None:
         """Stop background async grounder & embed workers (if enabled) idempotently."""
@@ -412,6 +472,11 @@ class HotPathPipeline:
         full[1, 2] /= float(sy)
         return full
 
+    def _thumbnails_for(self, crops: Sequence[np.ndarray]) -> list[bytes | None]:
+        if not self.config.store_thumbnails:
+            return [None] * len(crops)
+        return [_encode_thumbnail(crop) for crop in crops]
+
     def _upsert_observations(self, items: Sequence[ObservationBatchItem]) -> int:
         # Bound at write time: lazily loaded encoders only know their revision after encoding.
         identity = encoder_identity(self._encoder) if items else None
@@ -447,12 +512,14 @@ class HotPathPipeline:
                 bbox_xyxy=box,
                 conf=trk.conf,
                 embedding=emb,
+                thumbnail_jpeg=thumb,
             )
-            for trk, box, lbl, emb in zip(
+            for trk, box, lbl, emb, thumb in zip(
                 selected_tracks,
                 job.obs_boxes or [t.xyxy for t in selected_tracks],
                 job.class_labels,
                 embeddings,
+                self._thumbnails_for(job.selected_crops),
                 strict=True,
             )
         ]
@@ -600,6 +667,24 @@ class HotPathPipeline:
         score_threshold: float = 0.25,
     ) -> HotPathFrameResult:
         """Process one VideoFrame sequentially through MotionGate, Grounder, Tracker, and Index."""
+        keyframe_started: list[bool] = []
+        try:
+            result = self._process_frame(frame, prompts, score_threshold, keyframe_started)
+        except Exception:
+            if keyframe_started:
+                self._record_keyframe_outcome(False)
+            raise
+        if result.ran_grounder:
+            self._record_keyframe_outcome(True)
+        return result
+
+    def _process_frame(
+        self,
+        frame: VideoFrame,
+        prompts: Sequence[str],
+        score_threshold: float,
+        keyframe_started: list[bool],
+    ) -> HotPathFrameResult:
         valid_prompts = self._validate_prompts(prompts)
         h, w = frame.frame_bgr.shape[:2]
 
@@ -664,7 +749,9 @@ class HotPathPipeline:
             if self.config.async_grounding and self._ground_step > 0:
                 if self._async_grounder is None:
                     self._async_grounder = AsyncKeyframeGrounder(
-                        self._grounder, governor=self._governor
+                        self._grounder,
+                        governor=self._governor,
+                        on_outcome=self._record_grounding_outcome,
                     )
                     self._async_grounder.start()
                 prompts_tuple = tuple(valid_prompts)
@@ -695,12 +782,21 @@ class HotPathPipeline:
                         async_res = None
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
                     ran_grounder = True
+                    keyframe_started.append(True)
                     self._ground_step += 1
                     warped_dets = self._project_detections_since(
                         async_res.detections,
                         source_frame_idx=async_res.frame_idx,
                         frame_wh=(w, h),
                     )
+                    if self.config.async_object_motion and async_res.frame_bgr is not None:
+                        warped_dets = compensate_object_motion(
+                            async_res.frame_bgr,
+                            frame.frame_bgr,
+                            async_res.detections,
+                            warped_dets,
+                            self._camera_affine_since(async_res.frame_idx),
+                        )
                     raw_dets = [
                         RawDetection(
                             xyxy=det_box,
@@ -758,15 +854,21 @@ class HotPathPipeline:
                 )
             else:
                 ran_grounder = True
+                keyframe_started.append(True)
                 self._frames_since_ground = 0
                 self._ground_step += 1
                 self._last_async_prompts = tuple(valid_prompts)
-                with self._tier_ctx(self._grounder):
-                    detections = self._grounder.ground(
-                        frame.frame_bgr,
-                        valid_prompts,
-                        score_threshold=ground_threshold,
-                    )
+                try:
+                    with self._tier_ctx(self._grounder):
+                        detections = self._grounder.ground(
+                            frame.frame_bgr,
+                            valid_prompts,
+                            score_threshold=ground_threshold,
+                        )
+                except Exception:
+                    self._record_grounding_outcome(False)
+                    raise
+                self._record_grounding_outcome(True)
                 raw_dets = [
                     RawDetection(
                         xyxy=det.xyxy,
@@ -845,6 +947,7 @@ class HotPathPipeline:
                             self._encoder,
                             self._on_async_embed_complete,
                             governor=self._governor,
+                            on_outcome=self._record_indexing_outcome,
                         )
                         self._async_embedder.start()
                     class_labels = tuple(
@@ -886,35 +989,48 @@ class HotPathPipeline:
                             ]:
                                 self._last_indexed_frame.pop(k, None)
                 elif selected_crops:
-                    with self._tier_ctx(self._encoder):
-                        embeddings = self._encoder.encode_crops(selected_crops)
-                    if self._reid is not None:
-                        with self._reid_lock:
-                            selected_tracks = self._reid.resolve_and_update(
-                                selected_tracks,
-                                embeddings,
-                                frame_idx=frame.frame_idx,
-                                frame_wh=(w, h),
-                                live_raw_ids=live_offset_ids,
-                                unencoded_active_tracks=unencoded_active,
+                    # Only keyframes with crops report: an empty one says nothing about
+                    # whether encoding and writing work.
+                    try:
+                        with self._tier_ctx(self._encoder):
+                            embeddings = self._encoder.encode_crops(selected_crops)
+                        if self._reid is not None:
+                            with self._reid_lock:
+                                selected_tracks = self._reid.resolve_and_update(
+                                    selected_tracks,
+                                    embeddings,
+                                    frame_idx=frame.frame_idx,
+                                    frame_wh=(w, h),
+                                    live_raw_ids=live_offset_ids,
+                                    unencoded_active_tracks=unencoded_active,
+                                )
+                                tracks = self._reid.remap_tracks(tracks)
+                        batch_items = [
+                            ObservationBatchItem(
+                                track_id=trk.track_id,
+                                cam_id=self.config.cam_id,
+                                class_label=self._labels.label_for(trk.class_id),
+                                frame_idx=obs_frame_idx,
+                                ts_ms=obs_ts_ms,
+                                bbox_xyxy=box,
+                                conf=trk.conf,
+                                embedding=emb,
+                                thumbnail_jpeg=thumb,
                             )
-                            tracks = self._reid.remap_tracks(tracks)
-                    batch_items = [
-                        ObservationBatchItem(
-                            track_id=trk.track_id,
-                            cam_id=self.config.cam_id,
-                            class_label=self._labels.label_for(trk.class_id),
-                            frame_idx=obs_frame_idx,
-                            ts_ms=obs_ts_ms,
-                            bbox_xyxy=box,
-                            conf=trk.conf,
-                            embedding=emb,
-                        )
-                        for trk, box, emb in zip(
-                            selected_tracks, obs_boxes, embeddings, strict=True
-                        )
-                    ]
-                    indexed_count = self._upsert_observations(batch_items)
+                            for trk, box, emb, thumb in zip(
+                                selected_tracks,
+                                obs_boxes,
+                                embeddings,
+                                self._thumbnails_for(selected_crops),
+                                strict=True,
+                            )
+                        ]
+                        indexed_count = self._upsert_observations(batch_items)
+                    except Exception:
+                        self._record_indexing_outcome(False)
+                        raise
+                    if batch_items:
+                        self._record_indexing_outcome(True)
                     with self._reid_lock:
                         for trk in selected_tracks:
                             self._last_indexed_frame[int(trk.track_id)] = frame.frame_idx
@@ -990,6 +1106,19 @@ class HotPathPipeline:
             )
         ]
 
+    def _camera_affine_since(self, source_frame_idx: int) -> np.ndarray:
+        """Accumulated 2x3 CMC warp from `source_frame_idx` to the newest frame in history."""
+        mat = np.eye(3, dtype=np.float64)
+        for fidx, warp in self._cmc_warp_history:
+            if fidx <= source_frame_idx or warp is None:
+                continue
+            w_arr = np.asarray(warp, dtype=np.float64)
+            if w_arr.shape != (2, 3) or not np.isfinite(w_arr).all():
+                continue
+            step = np.vstack([w_arr, np.array([[0.0, 0.0, 1.0]], dtype=np.float64)])
+            mat = step @ mat
+        return mat[:2, :]
+
     def _project_detections_since(
         self,
         detections: Sequence[Any],
@@ -1009,17 +1138,7 @@ class HotPathPipeline:
                 cam_id=self.config.cam_id,
                 frame_id=source_frame_idx,
             )
-        mat = np.eye(3, dtype=np.float64)
-        for fidx, warp in self._cmc_warp_history:
-            if fidx <= source_frame_idx or warp is None:
-                continue
-            w_arr = np.asarray(warp, dtype=np.float64)
-            if w_arr.shape != (2, 3) or not np.isfinite(w_arr).all():
-                continue
-            step = np.vstack([w_arr, np.array([[0.0, 0.0, 1.0]], dtype=np.float64)])
-            mat = step @ mat
-
-        affine = mat[:2, :]
+        affine = self._camera_affine_since(source_frame_idx)
         has_transform = not np.allclose(affine, np.eye(2, 3, dtype=np.float64), atol=1e-6)
         w, h = float(frame_wh[0]), float(frame_wh[1])
         projected: list[tuple[int, _Box, float, str]] = []

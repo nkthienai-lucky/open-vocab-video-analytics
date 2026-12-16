@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import math
+import signal
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import Future
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
+from types import FrameType
 from typing import Any, Literal
 
 import cv2
 from cv_edge_sdk.observability import PrometheusMetricsBuilder
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ov_analytics.adapters.protocols import BaseEmbeddingEncoder
@@ -90,8 +93,14 @@ class StreamStatusResponse(_StrictApiModel):
     embeddings_indexed: int = 0
     last_frame_idx: int | None = None
     last_ts_ms: int | None = None
+    last_frame_age_sec: float | None = None
+    frame_in_flight_sec: float | None = None
+    uptime_sec: float = 0.0
     buffered_frames: int = 0
     consecutive_errors: int = 0
+    grounder_consecutive_failures: int = 0
+    keyframe_consecutive_failures: int = 0
+    indexing_consecutive_failures: int = 0
     reconnect_count: int = 0
     reconnecting: bool = False
     error_counts: dict[str, int] = Field(default_factory=dict)
@@ -174,6 +183,17 @@ class ServiceState:
     governor: VramBudgetGovernor | None = None
     probe: GpuMemoryProbe | None = None
     manage_lifecycle: bool = True
+    # /readyz reports `grounder_failing` once this many grounding attempts in a row have failed,
+    # `stream_frames_failing` once this many keyframes in a row have raised, and
+    # `indexing_failing` once this many embed/index attempts in a row have failed.
+    grounder_failure_threshold: int = 3
+    # /readyz reports `stream_stalled:<cam>` when a running stream has not completed a frame for
+    # `stream_stall_after_sec`, or has no first frame `stream_startup_grace_sec` after start. A
+    # frame that is being processed gets `stream_slow_frame_sec` instead: the first frame to need
+    # a lazily loaded model includes the load.
+    stream_stall_after_sec: float = 10.0
+    stream_startup_grace_sec: float = 60.0
+    stream_slow_frame_sec: float = 60.0
     _event_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _event_futures: dict[str, Future[VlmVerificationOutput]] = field(
         default_factory=dict, init=False, repr=False
@@ -183,6 +203,28 @@ class ServiceState:
     )
 
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.grounder_failure_threshold, bool)
+            or not isinstance(self.grounder_failure_threshold, int)
+            or self.grounder_failure_threshold < 1
+        ):
+            raise ValueError(
+                "grounder_failure_threshold must be int >= 1, got "
+                f"{self.grounder_failure_threshold!r}"
+            )
+        for name in (
+            "stream_stall_after_sec",
+            "stream_startup_grace_sec",
+            "stream_slow_frame_sec",
+        ):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0.0
+            ):
+                raise ValueError(f"{name} must be finite > 0.0, got {value!r}")
         if self.text_encoder.dim != self.index.dim:
             raise ov_error(
                 "CV_QUERY_002",
@@ -213,6 +255,18 @@ class ServiceState:
                 "CV_QUERY_002",
                 "stream_pool.index must match ServiceState.index",
             )
+
+
+def _is_stalled(state: ServiceState, stream_status: dict[str, Any]) -> bool:
+    if not stream_status.get("running", False):
+        return False
+    in_flight = stream_status.get("frame_in_flight_sec")
+    if in_flight is not None:
+        return float(in_flight) > state.stream_slow_frame_sec
+    age = stream_status.get("last_frame_age_sec")
+    if age is not None:
+        return float(age) > state.stream_stall_after_sec
+    return float(stream_status.get("uptime_sec", 0.0)) > state.stream_startup_grace_sec
 
 
 def _error_status_code(code_str: str) -> int:
@@ -254,6 +308,39 @@ def _execute_query(state: ServiceState, query: NaturalLanguageQuery) -> QueryRes
     return QueryResponse(query_text=query.query_text, matches=matches)
 
 
+@contextmanager
+def _set_on_exit_signal(loop: asyncio.AbstractEventLoop, event: threading.Event) -> Iterator[None]:
+    """Set `event` when SIGINT/SIGTERM arrives, then run the handler that was already installed.
+
+    uvicorn waits for in-flight responses to finish before it runs lifespan shutdown, so a
+    streaming response that only ends on lifespan shutdown would block the exit forever.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    installed: list[tuple[signal.Signals, Any, Any]] = []
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        previous = signal.getsignal(signum)
+        if not callable(previous):
+            continue
+
+        def _handler(received: int, frame: FrameType | None, previous: Any = previous) -> None:
+            # Not set inline: Event.set() takes a lock the interrupted code may be holding.
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
+            previous(received, frame)
+
+        signal.signal(signum, _handler)
+        installed.append((signum, _handler, previous))
+    try:
+        yield
+    finally:
+        for signum, handler, previous in installed:
+            if signal.getsignal(signum) is handler:
+                signal.signal(signum, previous)
+
+
 def create_app(state: ServiceState) -> FastAPI:
     """Build configured FastAPI application bound to ServiceState."""
 
@@ -261,7 +348,8 @@ def create_app(state: ServiceState) -> FastAPI:
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         state._shutdown_event.clear()
         try:
-            yield
+            with _set_on_exit_signal(asyncio.get_running_loop(), state._shutdown_event):
+                yield
         finally:
             state._shutdown_event.set()
             if state.manage_lifecycle:
@@ -352,6 +440,16 @@ def create_app(state: ServiceState) -> FastAPI:
                 reasons.append("stream_reconnecting")
             if int(st.get("consecutive_errors", 0)) > 0:
                 reasons.append("stream_consecutive_errors")
+            if int(st.get("grounder_consecutive_failures", 0)) >= state.grounder_failure_threshold:
+                reasons.append("grounder_failing")
+            elif int(st.get("keyframe_consecutive_failures", 0)) >= (
+                state.grounder_failure_threshold
+            ):
+                reasons.append("stream_frames_failing")
+            if int(st.get("indexing_consecutive_failures", 0)) >= state.grounder_failure_threshold:
+                reasons.append("indexing_failing")
+            if _is_stalled(state, st):
+                reasons.append(f"stream_stalled:{state.stream_manager.pipeline.config.cam_id}")
 
         if state.stream_pool is not None:
             pst = state.stream_pool.status()
@@ -369,6 +467,18 @@ def create_app(state: ServiceState) -> FastAPI:
                     reasons.append(f"stream_reconnecting:{cid}")
                 if int(sub_st.get("consecutive_errors", 0)) > 0:
                     reasons.append(f"stream_consecutive_errors:{cid}")
+                grounder_failures = int(sub_st.get("grounder_consecutive_failures", 0))
+                if grounder_failures >= state.grounder_failure_threshold:
+                    reasons.append(f"grounder_failing:{cid}")
+                elif int(sub_st.get("keyframe_consecutive_failures", 0)) >= (
+                    state.grounder_failure_threshold
+                ):
+                    reasons.append(f"stream_frames_failing:{cid}")
+                indexing_failures = int(sub_st.get("indexing_consecutive_failures", 0))
+                if indexing_failures >= state.grounder_failure_threshold:
+                    reasons.append(f"indexing_failing:{cid}")
+                if _is_stalled(state, sub_st):
+                    reasons.append(f"stream_stalled:{cid}")
 
         vlm_running: bool | None = None
         vlm_queue_pending = 0
@@ -441,6 +551,11 @@ def create_app(state: ServiceState) -> FastAPI:
             )
             mb.add_gauge(
                 "ov_stream_consecutive_errors", int(st.get("consecutive_errors", 0)), labels=labels
+            )
+            mb.add_gauge(
+                "ov_stream_grounder_consecutive_failures",
+                int(st.get("grounder_consecutive_failures", 0)),
+                labels=labels,
             )
             mb.add_gauge(
                 "ov_stream_pipeline_compute_fps",
@@ -527,6 +642,17 @@ def create_app(state: ServiceState) -> FastAPI:
             content=mb.render(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
+
+    @app.get(
+        "/api/v1/observations/thumbnail",
+        response_class=Response,
+        responses={200: {"content": {"image/jpeg": {}}}, 404: {}},
+    )
+    async def observation_thumbnail(uid: str) -> Response:
+        jpeg = await run_in_threadpool(state.index.get_thumbnail, uid)
+        if jpeg is None:
+            raise HTTPException(status_code=404, detail="No thumbnail stored for this observation")
+        return Response(content=jpeg, media_type="image/jpeg")
 
     @app.post("/api/v1/query", response_model=QueryResponse)
     async def query_index(payload: NaturalLanguageQuery) -> QueryResponse:

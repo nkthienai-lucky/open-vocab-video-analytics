@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import inspect
 import math
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -22,6 +23,7 @@ from cv_edge_sdk.inference.runner import (
     write_sidecar_meta,
 )
 from cv_edge_sdk.observability.errors import AppError
+from cv_edge_sdk.observability.logging import get_logger
 
 from ov_analytics.errors import ov_error
 from ov_analytics.runtime import BaseMultiTensorRunner, VramBudgetGovernor
@@ -32,6 +34,7 @@ _OWLV2_PROMPT_TEMPLATES: tuple[str, ...] = (
     "a photo of a {}",
     "a camera view of a {}",
 )
+_LEADING_ARTICLE = re.compile(r"^(?:a|an|the)\s+", re.IGNORECASE)
 _OWLV2_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
 _OWLV2_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
 
@@ -458,6 +461,7 @@ class Owlv2Adapter:
         vision_runner: BaseMultiTensorRunner | None = None,
         enable_prompt_ensembling: bool = True,
         use_fast_preprocess: bool = True,
+        strip_leading_article: bool = False,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -493,6 +497,10 @@ class Owlv2Adapter:
         self._vision_runner = vision_runner
         self.enable_prompt_ensembling = bool(enable_prompt_ensembling)
         self.use_fast_preprocess = bool(use_fast_preprocess)
+        # Templates already contain an article, so "a car" is otherwise encoded as
+        # "a photo of a a car". Detection labels keep the prompt exactly as given.
+        self.strip_leading_article = bool(strip_leading_article)
+        self._truncation_warned: set[str] = set()
         self._lock = threading.RLock()
         self._processor: Any = None
         self._model: Any = None
@@ -623,20 +631,46 @@ class Owlv2Adapter:
             except Exception:
                 pass
 
+    def _texts_for_chunk(self, chunk: Sequence[str]) -> list[str]:
+        """Exact strings sent to the text tower for `chunk`, templates applied."""
+        if not (self.enable_prompt_ensembling and _OWLV2_PROMPT_TEMPLATES):
+            return list(chunk)
+        subjects = (
+            [_LEADING_ARTICLE.sub("", p, count=1) for p in chunk]
+            if self.strip_leading_article
+            else list(chunk)
+        )
+        return [tmpl.format(s) for s in subjects for tmpl in _OWLV2_PROMPT_TEMPLATES]
+
+    def _warn_if_truncated(self, texts: Sequence[str]) -> None:
+        tokenizer = getattr(self._processor, "tokenizer", None)
+        limit = getattr(tokenizer, "model_max_length", None)
+        if tokenizer is None or not isinstance(limit, int):
+            return
+        for text in texts:
+            if text in self._truncation_warned:
+                continue
+            tokens = len(tokenizer(text)["input_ids"])
+            if tokens <= limit:
+                continue
+            if len(self._truncation_warned) < 1024:
+                self._truncation_warned.add(text)
+            get_logger("owlv2").warning(
+                f"Prompt {text!r} is {tokens} tokens; OWLv2 reads {limit} and the rest is dropped"
+            )
+
     def _get_cached_text_features(self, chunk: Sequence[str]) -> tuple[Any, Any]:
-        key = ("ens" if self.enable_prompt_ensembling else "raw", *chunk)
+        texts = self._texts_for_chunk(chunk)
+        # Keyed on what is actually encoded, so prompts that template identically share a row.
+        key = ("ens" if self.enable_prompt_ensembling else "raw", *texts)
         cached = self._text_cache.get(key)
         if cached is not None:
             self._text_cache.move_to_end(key)
             return cached
 
-        if self.enable_prompt_ensembling and _OWLV2_PROMPT_TEMPLATES:
-            flat_prompts = [
-                tmpl.format(prompt) for prompt in chunk for tmpl in _OWLV2_PROMPT_TEMPLATES
-            ]
-            text_inputs = self._processor(text=[flat_prompts], return_tensors="pt")
-        else:
-            text_inputs = self._processor(text=[list(chunk)], return_tensors="pt")
+        self._warn_if_truncated(texts)
+        # Without truncation a prompt over the text tower's 16 positions fails every keyframe.
+        text_inputs = self._processor(text=[texts], truncation=True, return_tensors="pt")
         input_ids = text_inputs["input_ids"].to(self.device)
         attn_mask = text_inputs.get("attention_mask")
         if attn_mask is not None:
@@ -980,7 +1014,9 @@ class Owlv2Adapter:
                 if pil_img is None:
                     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                     pil_img = pil_image_cls.fromarray(rgb)
-                inputs = self._processor(text=[chunk], images=pil_img, return_tensors="pt")
+                inputs = self._processor(
+                    text=[chunk], images=pil_img, truncation=True, return_tensors="pt"
+                )
                 moved = {
                     k: (
                         v.to(self.device, dtype=self._model_dtype)

@@ -1,0 +1,505 @@
+"""Search a folder of videos by text: ingest once, keep the index on disk, serve a search page.
+
+Entry point: `python ops/demo_server.py --videos <folder>`.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource
+from cv_edge_sdk.observability.errors import AppError
+from cv_edge_sdk.runtime.live_hub import LiveFrameHub
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from ov_analytics.adapters import (
+    BaseEmbeddingEncoder,
+    BaseOpenVocabGrounder,
+    Owlv2Adapter,
+    Siglip2Encoder,
+)
+from ov_analytics.api import ServiceState, create_app
+from ov_analytics.api.server import run_server
+from ov_analytics.index import SemanticVideoIndex
+from ov_analytics.pipeline import HotPathPipeline
+from ov_analytics.schemas import PipelineConfig
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+INDEX_ROOT = PROJECT_ROOT / "data/demo-index"
+VIDEO_SUFFIXES = frozenset({".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm"})
+# What the detector looks for while indexing. 15 prompts fit in one OWLv2 call.
+DEFAULT_PROMPTS = (
+    "person",
+    "car",
+    "bus",
+    "truck",
+    "motorcycle",
+    "bicycle",
+    "dog",
+    "cat",
+    "horse",
+    "cow",
+    "bird",
+    "boat",
+    "airplane",
+    "train",
+    "animal",
+)
+SCORE_THRESHOLD = 0.22
+_MANIFEST_VERSION = 1
+
+
+class IndexBusyError(RuntimeError):
+    """Another process holds the lock on the index directory."""
+
+
+class IndexFolderMismatchError(RuntimeError):
+    """The index directory was built from a different videos folder."""
+
+
+@contextmanager
+def lock_index_dir(index_dir: Path) -> Iterator[None]:
+    """Hold an exclusive, non-blocking flock on `index_dir` (created if missing)."""
+    index_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(index_dir, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise IndexBusyError(
+                f"another demo run is already using {index_dir}; stop it first"
+            ) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _is_utf8(path: Path) -> bool:
+    try:
+        str(path).encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class IngestReport:
+    ingested: list[str] = field(default_factory=list)
+    reused: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+    failed: dict[str, str] = field(default_factory=dict)
+
+
+def index_dir_for(videos_dir: Path) -> Path:
+    """Index location for a folder: under the repo's gitignored `data/`, never in the folder."""
+    resolved = videos_dir.expanduser().resolve()
+    digest = hashlib.sha1(os.fsencode(resolved)).hexdigest()[:10]
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", resolved.name) or "videos"
+    return INDEX_ROOT / f"{slug}-{digest}"
+
+
+def open_index(index_dir: Path, *, embedding_dim: int = 768) -> SemanticVideoIndex:
+    index_dir.mkdir(parents=True, exist_ok=True)
+    return SemanticVideoIndex(
+        index_dir / "index.sqlite3", embedding_dim=embedding_dim, max_entries=None
+    )
+
+
+def scan_videos(videos_dir: Path, *, log: Callable[[str], None] = print) -> dict[str, Path]:
+    """Videos under `videos_dir`, keyed by relative path (the `cam_id` in query results)."""
+    found: dict[str, Path] = {}
+    for path in sorted(videos_dir.rglob("*")):
+        relative = path.relative_to(videos_dir)
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        if path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES:
+            # Such names arrive with surrogate escapes, and cv2 segfaults when given one.
+            if not _is_utf8(path):
+                log(f"skipping {str(path)!r}: the file name is not valid UTF-8, please rename it")
+                continue
+            found[relative.as_posix().strip()] = path
+    return found
+
+
+def _file_signature(path: Path) -> dict[str, int] | None:
+    """Size and mtime of `path`, or None if it is gone."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _load_manifest(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _save_manifest(
+    path: Path, videos_dir: str, settings: dict[str, Any], videos: dict[str, Any]
+) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    content = {"videos_dir": videos_dir, "settings": settings, "videos": videos}
+    tmp.write_text(json.dumps(content, indent=2), "utf-8")
+    os.replace(tmp, path)
+
+
+def _is_video_error(exc: Exception) -> bool:
+    """True for failures caused by one file's content.
+
+    Everything else (model loading or inference, VRAM, CUDA, the database) would hit the next
+    video too and aborts the run.
+    """
+    if isinstance(exc, AppError):
+        return exc.code_str.startswith("CV_INGEST_") or exc.code_str == "CV_GROUND_003"
+    return isinstance(exc, (ValueError, ArithmeticError, cv2.error))
+
+
+def _ingest_video(
+    cam_id: str,
+    path: Path,
+    index: SemanticVideoIndex,
+    *,
+    grounder: BaseOpenVocabGrounder,
+    encoder: BaseEmbeddingEncoder,
+    prompts: Sequence[str],
+) -> int:
+    """Run the Tier 1 pipeline over one file, synchronously, and return the frames read."""
+    source = OpenCvVideoSource(path, cam_id=cam_id)
+    source.open()
+    config = PipelineConfig.for_open_vocab(
+        cam_id=cam_id, embedding_dim=encoder.dim, store_thumbnails=True
+    )
+    pipeline = HotPathPipeline(
+        config, grounder=grounder, encoder=encoder, index=index, publish_jpeg=False
+    )
+    try:
+        summary = pipeline.run_source(source, prompts, score_threshold=SCORE_THRESHOLD)
+    finally:
+        pipeline.close()
+        source.close()
+    return summary.frames_read
+
+
+def ingest_folder(
+    videos_dir: Path,
+    index_dir: Path,
+    index: SemanticVideoIndex,
+    *,
+    encoder: BaseEmbeddingEncoder,
+    make_grounder: Callable[[], BaseOpenVocabGrounder],
+    prompts: Sequence[str],
+    log: Callable[[str], None] = print,
+) -> IngestReport:
+    """Bring `index` in line with the videos in `videos_dir`.
+
+    A video is skipped if the manifest says it was fully indexed with these settings and its size
+    and mtime have not changed. Rows of every other video (changed, removed, or left half written
+    by an interrupted run) are deleted first. `make_grounder` is only called if there is work,
+    and before anything is deleted, so a detector that cannot load leaves the index as it was.
+    """
+    manifest_path = index_dir / "manifest.json"
+    settings = {
+        "version": _MANIFEST_VERSION,
+        "prompts": list(prompts),
+        "score_threshold": SCORE_THRESHOLD,
+        "encoder": str(getattr(encoder, "model_id", "")),
+        # Search only serves embeddings of the loaded revision.
+        "encoder_revision": getattr(encoder, "revision", None),
+    }
+    folder = str(videos_dir.expanduser().resolve())
+    manifest = _load_manifest(manifest_path)
+    owner = manifest.get("videos_dir")
+    if owner is None:
+        # The manifest is written before the first row, so rows without one are not ours.
+        if index.camera_ids():
+            raise IndexFolderMismatchError(
+                f"{index_dir} already contains an index that this demo did not create; "
+                "pass an empty --index-dir"
+            )
+    elif owner != folder:
+        raise IndexFolderMismatchError(
+            f"{index_dir} holds the index of {owner}, not {folder}; "
+            "pass another --index-dir or delete this one"
+        )
+    recorded: dict[str, Any] = (
+        dict(manifest.get("videos", {})) if manifest.get("settings") == settings else {}
+    )
+    current = scan_videos(videos_dir, log=log)
+    done = {
+        cam: recorded[cam]
+        for cam, path in current.items()
+        if cam in recorded and recorded[cam].get("file") == _file_signature(path)
+    }
+    pending = [cam for cam in current if cam not in done]
+    grounder = make_grounder() if pending else None
+
+    report = IngestReport(reused=sorted(done))
+    for cam in index.camera_ids():
+        if cam not in done:
+            index.delete_camera(cam)
+            if cam not in current:
+                report.removed.append(cam)
+    _save_manifest(manifest_path, folder, settings, done)
+
+    if grounder is None:
+        return report
+    for number, cam in enumerate(pending, start=1):
+        path = current[cam]
+        log(f"[{number}/{len(pending)}] indexing {cam} ...")
+        signature = _file_signature(path)
+        if signature is None:
+            report.failed[cam] = "file was removed"
+            log("      skipped: file was removed")
+            continue
+        started = time.monotonic()
+        try:
+            frames = _ingest_video(
+                cam, path, index, grounder=grounder, encoder=encoder, prompts=prompts
+            )
+        except Exception as exc:
+            if not _is_video_error(exc):
+                raise
+            index.delete_camera(cam)
+            reason = str(exc) if isinstance(exc, AppError) else f"{type(exc).__name__}: {exc}"
+            report.failed[cam] = reason
+            log(f"      skipped: {reason}")
+            continue
+        if frames == 0:
+            report.failed[cam] = "no decodable frames"
+            log("      skipped: no decodable frames")
+            continue
+        if not path.exists():
+            index.delete_camera(cam)
+            report.failed[cam] = "file was removed while it was being indexed"
+            log("      skipped: file was removed while it was being indexed")
+            continue
+        done[cam] = {"file": signature, "frames": frames}
+        _save_manifest(manifest_path, folder, settings, done)
+        report.ingested.append(cam)
+        log(f"      {frames} frames in {time.monotonic() - started:.1f} s")
+    return report
+
+
+_PAGE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Find the moment</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 1000px; margin: 2rem auto;
+           padding: 0 1rem; color: #1a1a1a; }
+    h1 { font-size: 1.3rem; }
+    form { display: flex; gap: 8px; }
+    input { flex: 1; padding: 8px; font-size: 1rem; border: 1px solid #999; border-radius: 6px; }
+    button { padding: 8px 16px; font-size: 1rem; border: 0; border-radius: 6px;
+             background: #1f5fd1; color: #fff; cursor: pointer; }
+    .muted { color: #666; font-size: .85rem; }
+    #results { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+               gap: 12px; margin-top: 1rem; }
+    figure { margin: 0; border: 1px solid #ddd; border-radius: 8px; overflow: hidden; }
+    figure img { width: 100%; height: 160px; object-fit: contain; background: #111;
+                 display: block; }
+    figcaption { padding: 8px; font-size: .82rem; line-height: 1.45; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>Find the moment</h1>
+  <form id="form">
+    <input id="query" placeholder="Describe what to look for, e.g. a brown dog" autofocus />
+    <button>Search</button>
+  </form>
+  <p class="muted" id="library"></p>
+  <p id="status" role="status"></p>
+  <div id="results"></div>
+  <script>
+    const $ = id => document.getElementById(id);
+    const clock = ms => {
+      const t = Math.round(ms / 100) / 10, m = Math.floor(t / 60);
+      return m + ':' + (t - 60 * m).toFixed(1).padStart(4, '0');
+    };
+    const line = (parent, tag, text) => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      parent.append(el, document.createElement('br'));
+    };
+    fetch('/api/demo/library').then(r => r.json()).then(lib => {
+      $('library').textContent = lib.videos.length + ' video(s), ' + lib.observations +
+        ' indexed crops. Only objects the detector found for these labels are searchable: ' +
+        lib.prompts.join(', ') + '.';
+    });
+    $('form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const text = $('query').value.trim();
+      if (!text) return;
+      $('status').textContent = 'Searching...';
+      $('results').replaceChildren();
+      const res = await fetch('/api/v1/query', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({query_text: text, top_k: 12, deduplicate_tracks: true})
+      });
+      const data = await res.json();
+      if (!res.ok) { $('status').textContent = data.message || JSON.stringify(data); return; }
+      $('status').textContent = data.matches.length
+        ? 'Closest tracks, best first. Search always returns the nearest ones, ' +
+          'even if nothing really matches.'
+        : 'The index has no objects to search.';
+      for (const m of data.matches) {
+        const card = document.createElement('figure');
+        const img = document.createElement('img');
+        img.src = '/api/v1/observations/thumbnail?uid=' + encodeURIComponent(m.uid);
+        img.alt = m.class_label;
+        const cap = document.createElement('figcaption');
+        line(cap, 'b', m.cam_id);
+        line(cap, 'span', clock(m.track_t_start_ms ?? m.t_start_ms) + ' - ' +
+                          clock(m.track_t_end_ms ?? m.t_end_ms));
+        line(cap, 'span', 'best match at ' + clock(m.t_start_ms) +
+                          (m.frame_idx === null ? '' : ' (frame ' + m.frame_idx + ')'));
+        line(cap, 'span', m.class_label + ', cosine ' + m.raw_cosine.toFixed(3));
+        card.append(img, cap);
+        $('results').append(card);
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def create_folder_app(state: ServiceState, *, prompts: Sequence[str], host: str) -> FastAPI:
+    """The standard service app plus a search page at `/`, for a server bound to `host`."""
+    app = create_app(state)
+    if _is_loopback(host):
+        # Without this a web page can read the index through DNS rebinding.
+        app.add_middleware(
+            TrustedHostMiddleware,
+            allowed_hosts=["localhost", "127.0.0.1", "::1", "[::1]", host],
+            www_redirect=False,
+        )
+
+    @app.get("/", response_class=HTMLResponse)
+    def page() -> str:
+        return _PAGE_HTML
+
+    @app.get("/api/demo/library")
+    def library() -> dict[str, Any]:
+        return {
+            "videos": state.index.camera_ids(),
+            "observations": state.index.observation_count(),
+            "prompts": list(prompts),
+        }
+
+    return app
+
+
+def run(
+    videos_dir: Path,
+    *,
+    host: str,
+    port: int,
+    prompts: Sequence[str] = DEFAULT_PROMPTS,
+    index_dir: Path | None = None,
+) -> int:
+    videos_dir = videos_dir.expanduser().resolve()
+    if not videos_dir.is_dir():
+        print(f"error: {videos_dir} is not a folder")
+        return 2
+    if not _is_utf8(videos_dir):
+        print(f"error: the folder path {str(videos_dir)!r} is not valid UTF-8, please rename it")
+        return 2
+    if not scan_videos(videos_dir, log=lambda _msg: None):
+        scan_videos(videos_dir)  # say why, if files were skipped
+        print(f"error: no {'/'.join(sorted(VIDEO_SUFFIXES))} files in {videos_dir}")
+        return 2
+    index_dir = index_dir_for(videos_dir) if index_dir is None else index_dir.expanduser().resolve()
+    print(f"videos: {videos_dir}\nindex:  {index_dir}")
+    try:
+        with lock_index_dir(index_dir):
+            return _index_and_serve(videos_dir, index_dir, host=host, port=port, prompts=prompts)
+    except (IndexBusyError, IndexFolderMismatchError) as exc:
+        print(f"error: {exc}")
+        return 2
+
+
+def _index_and_serve(
+    videos_dir: Path, index_dir: Path, *, host: str, port: int, prompts: Sequence[str]
+) -> int:
+    encoder = Siglip2Encoder(batch_size=8)
+    grounder = Owlv2Adapter()
+
+    def _make_grounder() -> Owlv2Adapter:
+        print("loading OWLv2 (first run downloads ~620 MB) ...")
+        grounder.load()
+        if not grounder.device.startswith("cuda"):
+            print("warning: no CUDA device visible, indexing on the CPU will be very slow")
+        return grounder
+
+    index: SemanticVideoIndex | None = None
+    try:
+        print("loading SigLIP 2 (first run downloads ~1.5 GB) ...")
+        encoder.load()
+        index = open_index(index_dir)
+        report = ingest_folder(
+            videos_dir,
+            index_dir,
+            index,
+            encoder=encoder,
+            make_grounder=_make_grounder,
+            prompts=prompts,
+        )
+        grounder.unload()
+        print(
+            f"index ready: {len(report.ingested)} indexed now, {len(report.reused)} reused, "
+            f"{len(report.removed)} removed, {len(report.failed)} skipped"
+        )
+        for cam, reason in report.failed.items():
+            print(f"  skipped {cam}: {reason}")
+        state = ServiceState(
+            cam_id="folder-demo",
+            index=index,
+            text_encoder=encoder,
+            live_hub=LiveFrameHub(),
+            manage_lifecycle=False,
+        )
+        print(f"\nopen http://{host}:{port}  (Ctrl+C to stop)\n", flush=True)
+        run_server(
+            create_folder_app(state, prompts=prompts, host=host),
+            host=host,
+            port=port,
+            log_level="warning",
+        )
+    except KeyboardInterrupt:
+        print("\ninterrupted; finished videos stay indexed")
+        return 130
+    finally:
+        grounder.unload()
+        encoder.unload()
+        if index is not None:
+            index.close()
+    return 0

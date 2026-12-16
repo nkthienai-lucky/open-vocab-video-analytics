@@ -314,6 +314,12 @@ class QueryMatch(_StrictModel):
     t_end_ms: int = Field(ge=0)
     raw_cosine: float
     calibrated_score: float = Field(ge=0.0, le=1.0)
+    # `t_start_ms`/`t_end_ms` above are the timestamp of the scored observation. These locate it
+    # in its frame and give the first and last indexed sighting of its track.
+    frame_idx: int | None = None
+    bbox_xyxy: tuple[float, float, float, float] | None = None
+    track_t_start_ms: int | None = None
+    track_t_end_ms: int | None = None
 
     @field_validator("track_id", "run_id", "t_start_ms", "t_end_ms", mode="before")
     @classmethod
@@ -425,6 +431,14 @@ class PipelineConfig(_StrictModel):
     async_embedding: StrictBool = False
     cmc_max_width: int = Field(default=480, ge=0)
     max_async_lag_frames: int = Field(default=24, ge=1)
+    # Disable cross-class matching in the tracker. With it on, the spawn guard and duplicate
+    # suppression treat overlapping boxes of any two labels as one object (rider and horse).
+    class_aware_tracks: StrictBool = False
+    # Move late async detections by the optical flow inside each box, not only by camera motion.
+    async_object_motion: StrictBool = False
+    # Persist a small JPEG of every embedded crop with its observation, for result thumbnails.
+    # Off by default: it puts pixels from the video into the index database.
+    store_thumbnails: StrictBool = False
 
     @field_validator("cam_id")
     @classmethod
@@ -479,6 +493,9 @@ class PipelineConfig(_StrictModel):
             "min_crop_size_px": 20,
             "min_crop_blur_var": 15.0,
             "crop_context_margin": 0.12,
+            # Chosen on the DAVIS dev split (docs/benchmarks/quality_tracking_dev_*.json).
+            # Only has an effect together with async_grounding=True.
+            "async_object_motion": True,
             "tracker": open_vocab_tracker_preset(),
         }
         defaults.update(overrides)

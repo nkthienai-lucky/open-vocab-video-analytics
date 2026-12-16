@@ -1,0 +1,29 @@
+{
+  "benchmark": "compensate_object_motion latency per applied async grounding result",
+  "provenance": {
+    "harness": {
+      "sha": "7deeea492c526ab3f4e4e29577d69e627fd52e12",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "7deeea492c526ab3f4e4e29577d69e627fd52e12",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "hardware": {
+    "cpu": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz",
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "opencv_threads": 16
+  },
+  "protocol": "every DAVIS-2017 dev keyframe with cached OWLv2 detections, source frame i -> current frame i+3, 480p, one call per keyframe with all its boxes, identity camera affine, single run, frame decoding excluded",
+  "calls": 228,
+  "boxes_per_call_mean": 4.11,
+  "latency_ms": {
+    "mean": 5.74,
+    "p50": 4.19,
+    "p95": 13.71,
+    "p99": 19.15
+  }
+}

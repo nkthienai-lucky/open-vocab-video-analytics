@@ -125,3 +125,79 @@
 | Async grounding, dynamic `B=4` (the `539 FPS` configuration) | `119.7 / 119.6` | `7 / 8` | `25.55 / 25.55` | `236.1 / 237.3 ms` | `0.541 / 0.535` | `0.544 / 0.538` |
 
 > **How to read it.** `539.38 FPS` is unpaced throughput and is not a real-time capacity claim; in this run the input caps throughput at `120 FPS`. With live input, async grounding keeps almost every frame but its detections are about `100 ms` older at p95 and its box recall is about `3` points lower than sync. Recall is class-agnostic, on emitted track boxes against boxes of the DAVIS object masks. The aggregate is dominated by scene: `cows` and `bus` are above `0.98` in every configuration, `car-shadow` is `0.0` in every configuration including sync (no confirmed track on the car), and the fast-moving `horsejump-high` is where sync and async separate (`0.439` vs `0.362` at `B=4`, run 1). Four short sequences, two runs: this is a sanity-level quality axis, not a tracking benchmark.
+
+### 2.9. Text -> moment retrieval and tracking quality on DAVIS-2017 val, before/after
+
+`RTX 5060` + `i7-10700`, clean trees. **Before** = `b17c484` (the harness on top of `499cc44`, no runtime change). **After** = `7deeea4` for tracking and `dfd66fd` for retrieval (`7deeea4` changes only the async path). All 30 val videos, `15` dev / `15` test videos, split frozen before the first run ([split](./eval/davis_quality/split.json)); options were chosen on dev under a [rule committed before the first run](./eval/davis_quality/selection_rule.json) (`fcc14b9`), then test was run once per configuration.
+
+> **Test was run a second time for the async path, only because of a bug fix.** The first run of the final configuration (`dfd66fd`) had object-motion compensation discarding camera zoom; code review found it, `7deeea4` fixes it, and the fixed-lag dev and test evaluations were re-run at that commit with nothing re-tuned. The numbers below are from the re-run. The first run is kept ([artifact](./docs/benchmarks/quality_tracking_test_final.json), [paired CIs](./docs/benchmarks/quality_tracking_test_final_vs_baseline.json)) and looked better at both lags (F1 delta `+0.047` / `+0.028`).
+
+Reproduce: `PYTHONPATH=src:. python -m eval.bench_davis_tracking --split test --out <new.json>` and `python -m eval.bench_davis_retrieval --split test --threshold-from <dev.json> --out <new.json>`; paired CIs with `python -m eval.compare_davis_quality`.
+
+**Tracking, test split** (`15` videos, class-agnostic CLEAR MOT matching at IoU `0.5`; `L` = frames between requesting detections and receiving them). Artifacts: [before](./docs/benchmarks/quality_tracking_test_baseline.json), [after](./docs/benchmarks/quality_tracking_test_final_zoomfix.json), [paired CIs](./docs/benchmarks/quality_tracking_test_final_zoomfix_vs_baseline.json).
+
+| Metric | `L=0` (sync), before = after | `L=3` before | `L=3` after | `L=3` delta [95% CI] | `L=6` before | `L=6` after | `L=6` delta [95% CI] |
+|---|---|---|---|---|---|---|---|
+| Recall | `0.355` | `0.257` | `0.288` | `+0.031` [`+0.001`, `+0.069`] | `0.209` | `0.224` | `+0.015` [`-0.001`, `+0.053`] |
+| Precision | `0.693` | `0.519` | `0.581` | `+0.063` [`+0.001`, `+0.179`] | `0.470` | `0.487` | `+0.017` [`-0.048`, `+0.082`] |
+| F1 | `0.469` | `0.343` | `0.385` | `+0.042` [`+0.001`, `+0.096`] | `0.289` | `0.307` | `+0.018` [`-0.008`, `+0.062`] |
+| False positives / frame | `0.270` | `0.409` | `0.356` | `-0.053` [`-0.130`, `0.000`] | `0.404` | `0.404` | `0.000` [`-0.070`, `+0.066`] |
+| Identity switches | `2` | `2` | `2` | `0` | `2` | `2` | `0` |
+| MOTA | `0.196` | `0.017` | `0.079` | `+0.062` [`+0.001`, `+0.138`] | `-0.028` | `-0.013` | `+0.015` [`-0.039`, `+0.093`] |
+
+**Text -> moment retrieval, test split** (`30` positive queries against one index of all 30 videos; a moment hit needs the right video and IoU `>= 0.3` with a target object's GT box). Before and after are identical: the only default that changed affects async grounding, and indexing here is synchronous. Artifacts: [before](./docs/benchmarks/quality_retrieval_test_baseline.json), [after](./docs/benchmarks/quality_retrieval_test_final.json), [paired CIs](./docs/benchmarks/quality_retrieval_test_final_vs_baseline.json).
+
+| | Video R@1 | Video R@5 | Moment R@1 | Moment R@5 | Moment MRR |
+|---|---|---|---|---|---|
+| Test (`30` queries) | `0.500` [`0.286`, `0.750`] | `0.633` [`0.407`, `0.846`] | `0.467` [`0.235`, `0.739`] | `0.500` [`0.256`, `0.778`] | `0.483` [`0.250`, `0.759`] |
+| Dev (`32` queries, used for selection) | `0.688` | `0.938` | `0.500` | `0.562` | `0.534` |
+
+"No confident match": the threshold on the top-1 calibrated score that admits `1/10` absent queries on dev (`0.00174`) admits **`5/10` absent queries on test** while accepting `76.7%` of positive queries (AUROC `0.767` on test vs `0.916` on dev). It does not transfer and is not a default.
+
+**What was tried, on dev** (artifacts `docs/benchmarks/quality_*_dev_*.json`):
+
+| Option | Dev result vs before | Default |
+|---|---|---|
+| `async_object_motion` | F1 `0.369 -> 0.381` at `L=3`, `0.310 -> 0.324` at `L=6`; MOTA `-0.065 -> -0.044`, `-0.126 -> -0.100` (re-measured at `7deeea4`, [artifact](./docs/benchmarks/quality_tracking_dev_final_zoomfix.json); selected on the pre-fix code and still passes the rule) | **on** in `PipelineConfig.for_open_vocab` |
+| `class_aware_tracks` | F1 `0.4575 -> 0.4581` at `L=0`: `5` fewer false-positive boxes in one video, no recall change | off. Passed the rule, rejected by hand: it splits an object whose label oscillates between `cow` and `cattle` into two tracks (existing test), which this benchmark cannot see |
+| `strip_leading_article` | MRR `0.534 -> 0.529`, video R@5 `0.938 -> 0.875`; mean F1 over lags `0.379 -> 0.387`, MOTA lower at all three lags | off (negative) |
+| SigLIP 2 text templates | MRR `0.534 -> 0.446` (AUROC vs absent queries `0.916 -> 0.972`) | off (negative) |
+| Track score = mean of top-3 observations | MRR `0.534 -> 0.538`, video R@5 `0.938 -> 0.906` | off (under the `+0.02` bar) |
+| Lexical boost: probability `0.10`, logit `1` / `2` / `4` | MRR `0.534` for all four | off (no effect) |
+
+> **How to read it.** Each split has 15 videos and there is no multiple-comparison correction. Tracking intervals are percentile bootstraps over videos. Retrieval intervals resample groups of queries that share the same set of target videos (`17` groups on test); a video can appear in more than one group, so they are not a bootstrap over independent videos. The test gain is concentrated: without `paragliding-launch` the `L=3` F1 delta falls from `+0.042` to `+0.017`, and without `car-roundabout` the `L=6` delta falls from `+0.018` to `-0.002`. The supported claim is an improvement at `L=3`; `L=6` is inconclusive on test. A fixed lag models detector latency deterministically; this is not a wall-clock streaming run. Object-motion compensation costs `5.74 ms` mean / `13.71 ms` p95 per applied async result, measured at `480p` with `4.1` boxes per call on average on the `i7-10700` (`7deeea4`, [artifact](./docs/benchmarks/quality_object_motion_latency_zoomfix.json)); it runs per box and is not capped, so crowded or larger frames will cost more, and end-to-end FPS was not re-measured. Queries and their target object ids were written by Claude and are not human-verified. DAVIS annotates foreground objects only, so tracks and retrievals on unannotated objects count as errors. The 15-prompt index vocabulary was chosen to cover DAVIS categories, so these numbers do not measure detection of unknown classes.
+
+### 2.10. Folder demo, one end-to-end check on the `RTX 5060` (functional, not a benchmark)
+
+Code at `b7ab047`, `RTX 5060`, WSL2, weights already in the Hugging Face cache. `$DAVIS` is `DAVIS/JPEGImages/480p`, `$PY` is an interpreter with the `gpu` extra. No artifact is committed: the videos and the index live under the gitignored `data/`.
+
+```bash
+mkdir -p data/demo-videos
+for s in dog cows horsejump-high bus; do
+  ffmpeg -framerate 24 -i $DAVIS/$s/%05d.jpg -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" \
+    -c:v libx264 -pix_fmt yuv420p data/demo-videos/$s.mp4
+done
+# first run; stopped with SIGTERM after the queries below, then run again unchanged
+PYTHONPATH=src:. $PY -u ops/demo_server.py --videos data/demo-videos --port 18088
+curl -s localhost:18088/api/v1/query -H 'Content-Type: application/json' \
+  -d '{"query_text": "a horse jumping over a fence", "top_k": 3, "deduplicate_tracks": true}'
+curl -s -G localhost:18088/api/v1/observations/thumbnail \
+  --data-urlencode 'uid=horsejump-high.mp4:1:15' -o horse.jpg
+```
+
+Observed:
+
+- First run printed `4 indexed now, 0 reused` (`21` observations). Per-file indexing times it printed, one run, model loading excluded: bus `80` frames `2.0 s`, cows `104` frames `1.4 s`, dog `60` frames `1.1 s`, horsejump-high `50` frames `0.7 s`.
+- Top-1 results (track range, best frame):
+
+| Query | File | Track range | Best match | Label | Cosine |
+|---|---|---|---|---|---|
+| `a dog` | `dog.mp4` | `0.000-2.208 s` | frame `18` (`0.750 s`) | dog | `0.108` |
+| `a horse jumping over a fence` | `horsejump-high.mp4` | `0.000-2.000 s` | frame `15` (`0.625 s`) | horse | `0.148` |
+| `a bus on the street` | `bus.mp4` | `0.000-2.750 s` | frame `49` (`2.042 s`) | bus | `0.137` |
+| `a cow` | `cows.mp4` | `0.000-3.750 s` | frame `15` (`0.625 s`) | cow | `0.140` |
+
+- The served thumbnails for the dog, horse and bus rows were opened and show that dog, that horse over the fence and that bus. All `21` stored thumbnails were also compared with the crop cut from the mp4 at their row's `frame_idx` and box: same shape, largest mean absolute pixel difference `3.69/255` (JPEG).
+- The search page at `/` was loaded in headless Chromium and showed the cards with thumbnails and time ranges.
+- Second run printed `0 indexed now, 4 reused` and never loaded OWLv2. The top-3 results of all four queries were identical to the first run, and the four top-1 thumbnails were byte-identical.
+- Not covered: a fresh clone through `uv run --extra gpu` including package and weight downloads, long videos, and retrieval quality (see §2.9 for that).

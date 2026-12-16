@@ -6,22 +6,21 @@ import argparse
 import base64
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Annotated, Any
 
 import cv2
 import numpy as np
-import uvicorn
 from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
 from fastapi import Body, HTTPException
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse
 
 from ov_analytics.adapters import (
     BaseEmbeddingEncoder,
@@ -31,6 +30,7 @@ from ov_analytics.adapters import (
     SmolVLM2Adapter,
 )
 from ov_analytics.api import RtspStreamManager, ServiceState, create_app
+from ov_analytics.api.server import run_server
 from ov_analytics.index import SemanticVideoIndex
 from ov_analytics.masks import decode_mask_rle
 from ov_analytics.pipeline import AsyncVlmWorker, HotPathFrameResult, HotPathPipeline
@@ -41,6 +41,21 @@ from ov_analytics.runtime import (
     VramBudgetGovernor,
 )
 from ov_analytics.schemas import BoxPromptSpec, PipelineConfig, TrackMaskRecord
+
+# VramBudgetGovernor charges every resident component, and Segment (SAM 2) must be admitted while
+# a Verify (SmolVLM2) holds its lease, so these have to sum to <= the 6656 MiB hard ceiling.
+# Sum: 6400 MiB, leaving 256 MiB. Measured on the RTX 5060 8151 MiB:
+#   OWLv2 BF16   800: 751.3 MiB Torch peak (docs/benchmarks/m2_grounding_siglip2_benchmark.json)
+#   SigLIP 2    1200: 1254 MiB NVML device total for TRT FP16, including the CUDA context
+#                     (docs/benchmarks/m5_edge_optimization_benchmark.json)
+#   SAM 2.1     1800: 533.3 MiB Torch peak, 1340 MiB highest NVML device total
+#                     (docs/benchmarks/m3_sam2_benchmark.json); margin >= 460 MiB
+#   SmolVLM2    2600: NF4, 2034 MiB NVML above baseline
+#                     (docs/benchmarks/m4_vlm_distillation_benchmark.json); margin 566 MiB (28%)
+OWLV2_ESTIMATED_VRAM_MB = 800
+SIGLIP2_ESTIMATED_VRAM_MB = 1200
+SAM2_ESTIMATED_VRAM_MB = 1800
+SMOLVLM2_ESTIMATED_VRAM_MB = 2600
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DAVIS_ROOT = PROJECT_ROOT / "data/raw/davis2017/DAVIS"
@@ -353,7 +368,7 @@ class SwitchableLoopingSource:
 
 
 class AnnotatedDemoHotPathPipeline(HotPathPipeline):
-    """HotPathPipeline subclass drawing tracked boxes + HUD onto LiveFrameHub & caching crops."""
+    """HotPathPipeline subclass drawing tracked boxes + HUD onto LiveFrameHub."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._demo_live_hub: LiveFrameHub = kwargs.pop("live_hub")
@@ -361,7 +376,6 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
         kwargs["publish_jpeg"] = False
         super().__init__(*args, **kwargs)
         self._demo_lock = threading.RLock()
-        self._crops: OrderedDict[tuple[int, int], bytes] = OrderedDict()
         self._latest_frame: np.ndarray | None = None
         self._latest_boxes: list[tuple[int, str, tuple[float, float, float, float], float]] = []
 
@@ -415,15 +429,6 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
             )
             active_boxes.append((trk.track_id, label, trk.xyxy, trk.conf))
 
-            if res.ran_grounder and trk.time_since_update == 0 and (x2 - x1) > 4 and (y2 - y1) > 4:
-                crop = frame.frame_bgr[y1:y2, x1:x2]
-                ok_c, buf_c = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-                if ok_c:
-                    with self._demo_lock:
-                        self._crops[(trk.track_id, frame.ts_ms)] = buf_c.tobytes()
-                        while len(self._crops) > 12000:
-                            self._crops.popitem(last=False)
-
         with self._demo_lock:
             self._latest_frame = frame.frame_bgr.copy()
             self._latest_boxes = active_boxes
@@ -462,16 +467,6 @@ class AnnotatedDemoHotPathPipeline(HotPathPipeline):
             jpeg_bytes=jpeg_bytes,
         )
         return res
-
-    def get_crop_jpeg(self, track_id: int, ts_ms: int) -> bytes | None:
-        with self._demo_lock:
-            exact = self._crops.get((track_id, ts_ms))
-            if exact is not None:
-                return exact
-            for (tid, _ts), jpg in reversed(self._crops.items()):
-                if tid == track_id:
-                    return jpg
-            return None
 
     def latest_frame_and_box(
         self,
@@ -808,7 +803,7 @@ _DASHBOARD_HTML = """<!doctype html>
         card.className = 'mcard';
 
         const img = document.createElement('img');
-        img.src = '/api/demo/crop/' + encodeURIComponent(tid) + '/' + encodeURIComponent(ts);
+        img.src = '/api/v1/observations/thumbnail?uid=' + encodeURIComponent(m.uid);
         img.alt = String(m.class_label ?? '');
         card.appendChild(img);
 
@@ -958,7 +953,37 @@ def main() -> None:
     parser.add_argument("--no-trt-siglip2", action="store_true")
     parser.add_argument("--no-async-grounding", action="store_true")
     parser.add_argument("--vn-traffic-src", type=Path, default=DEFAULT_VN_TRAFFIC_SRC)
+    parser.add_argument(
+        "--videos",
+        type=Path,
+        help="search your own videos instead of running the live scenario demo",
+    )
+    parser.add_argument(
+        "--prompts",
+        help="with --videos: comma-separated labels the detector looks for while indexing",
+    )
+    parser.add_argument(
+        "--index-dir",
+        type=Path,
+        help="with --videos: where to keep the index (default: data/demo-index/<folder>-<hash>)",
+    )
     args = parser.parse_args()
+
+    if args.videos is not None:
+        if str(PROJECT_ROOT) not in sys.path:
+            sys.path.insert(0, str(PROJECT_ROOT))
+        from ops import folder_demo
+
+        prompts = tuple(p.strip() for p in (args.prompts or "").split(",") if p.strip())
+        raise SystemExit(
+            folder_demo.run(
+                args.videos,
+                host=args.host,
+                port=args.port,
+                prompts=prompts or folder_demo.DEFAULT_PROMPTS,
+                index_dir=args.index_dir,
+            )
+        )
 
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="ov_demo_")
     index: SemanticVideoIndex | None = None
@@ -989,6 +1014,7 @@ def main() -> None:
             keyframe_interval=5,
             max_crops_per_keyframe=6,
             async_grounding=not args.no_async_grounding,
+            store_thumbnails=True,
         )
         probe = NvmlGpuProbe(device_index=0)
         gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
@@ -1010,7 +1036,9 @@ def main() -> None:
                 verify_sha256=True,
                 strict_meta=True,
             )
-        grounder = Owlv2Adapter(estimated_vram_mb=800, governor=gov, vision_runner=owl_runner)
+        grounder = Owlv2Adapter(
+            estimated_vram_mb=OWLV2_ESTIMATED_VRAM_MB, governor=gov, vision_runner=owl_runner
+        )
 
         if not args.no_trt_siglip2 and SIGLIP2_ENGINE_PATH.is_file():
             edge_encoder = Siglip2EdgeVisionEncoder(
@@ -1020,14 +1048,16 @@ def main() -> None:
                 batch_size=8,
                 verify_sha256=True,
                 strict_meta=True,
-                estimated_vram_mb=1200,
+                estimated_vram_mb=SIGLIP2_ESTIMATED_VRAM_MB,
                 text_encoder=text_encoder,
                 governor=gov,
             )
             edge_encoder.load()
             vision_encoder = edge_encoder
         else:
-            gpu_siglip = Siglip2Encoder(batch_size=8, estimated_vram_mb=1200, governor=gov)
+            gpu_siglip = Siglip2Encoder(
+                batch_size=8, estimated_vram_mb=SIGLIP2_ESTIMATED_VRAM_MB, governor=gov
+            )
             gpu_siglip.load()
             vision_encoder = gpu_siglip
         grounder.load()
@@ -1058,9 +1088,9 @@ def main() -> None:
             auto_reconnect=True,
         )
 
-        sam2 = Sam2VideoTrackerAdapter(estimated_vram_mb=1800, governor=gov)
+        sam2 = Sam2VideoTrackerAdapter(estimated_vram_mb=SAM2_ESTIMATED_VRAM_MB, governor=gov)
         vlm = SmolVLM2Adapter(
-            estimated_vram_mb=3500,
+            estimated_vram_mb=SMOLVLM2_ESTIMATED_VRAM_MB,
             response_format="vqa_yesno",
             max_frames=4,
             max_image_size=384,
@@ -1124,13 +1154,6 @@ def main() -> None:
                 "mask_mb": gov.resident_mb_for("mask"),
                 "vlm_mb": gov.resident_mb_for("vlm"),
             }
-
-        @app.get("/api/demo/crop/{track_id}/{ts_ms}")
-        def demo_crop(track_id: int, ts_ms: int) -> Response:
-            jpg = pipeline.get_crop_jpeg(track_id, ts_ms)
-            if jpg is None:
-                raise HTTPException(status_code=404, detail="Crop thumbnail not cached")
-            return Response(content=jpg, media_type="image/jpeg")
 
         @app.post("/api/demo/segment")
         def demo_segment() -> dict[str, Any]:
@@ -1230,7 +1253,7 @@ def main() -> None:
             }
 
         stream_mgr.start()
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        run_server(app, host=args.host, port=args.port)
     finally:
         if stream_mgr is not None:
             stream_mgr.stop()
