@@ -164,3 +164,38 @@ Reproduce: `PYTHONPATH=src:. python -m eval.bench_davis_tracking --split test --
 | Lexical boost: probability `0.10`, logit `1` / `2` / `4` | MRR `0.534` for all four | off (no effect) |
 
 > **How to read it.** Each split has 15 videos, the intervals are percentile bootstraps over videos with no multiple-comparison correction, and several lower bounds are close to zero. The test gain comes from 4 of 15 videos (at `L=3` none got worse, at `L=6` one dropped by `0.006` F1). A fixed lag models detector latency deterministically; this is not a wall-clock streaming run. Object-motion compensation costs `5.73 ms` mean / `14.11 ms` p95 per applied async result on the `i7-10700` (`dfd66fd`, [artifact](./docs/benchmarks/quality_object_motion_latency.json)); end-to-end FPS was not re-measured. Queries and their target object ids were written by Claude and are not human-verified. DAVIS annotates foreground objects only, so tracks and retrievals on unannotated objects count as errors. The 15-prompt index vocabulary was chosen to cover DAVIS categories, so these numbers do not measure detection of unknown classes.
+
+### 2.10. Folder demo, one end-to-end check on the `RTX 5060` (functional, not a benchmark)
+
+Code at `b7ab047`, `RTX 5060`, WSL2, weights already in the Hugging Face cache. `$DAVIS` is `DAVIS/JPEGImages/480p`, `$PY` is an interpreter with the `gpu` extra. No artifact is committed: the videos and the index live under the gitignored `data/`.
+
+```bash
+mkdir -p data/demo-videos
+for s in dog cows horsejump-high bus; do
+  ffmpeg -framerate 24 -i $DAVIS/$s/%05d.jpg -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" \
+    -c:v libx264 -pix_fmt yuv420p data/demo-videos/$s.mp4
+done
+# first run; stopped with SIGTERM after the queries below, then run again unchanged
+PYTHONPATH=src:. $PY -u ops/demo_server.py --videos data/demo-videos --port 18088
+curl -s localhost:18088/api/v1/query -H 'Content-Type: application/json' \
+  -d '{"query_text": "a horse jumping over a fence", "top_k": 3, "deduplicate_tracks": true}'
+curl -s -G localhost:18088/api/v1/observations/thumbnail \
+  --data-urlencode 'uid=horsejump-high.mp4:1:15' -o horse.jpg
+```
+
+Observed:
+
+- First run printed `4 indexed now, 0 reused` (`21` observations). Per-file indexing times it printed, one run, model loading excluded: bus `80` frames `2.0 s`, cows `104` frames `1.4 s`, dog `60` frames `1.1 s`, horsejump-high `50` frames `0.7 s`.
+- Top-1 results (track range, best frame):
+
+| Query | File | Track range | Best match | Label | Cosine |
+|---|---|---|---|---|---|
+| `a dog` | `dog.mp4` | `0.000-2.208 s` | frame `18` (`0.750 s`) | dog | `0.108` |
+| `a horse jumping over a fence` | `horsejump-high.mp4` | `0.000-2.000 s` | frame `15` (`0.625 s`) | horse | `0.148` |
+| `a bus on the street` | `bus.mp4` | `0.000-2.750 s` | frame `49` (`2.042 s`) | bus | `0.137` |
+| `a cow` | `cows.mp4` | `0.000-3.750 s` | frame `15` (`0.625 s`) | cow | `0.140` |
+
+- The served thumbnails for the dog, horse and bus rows were opened and show that dog, that horse over the fence and that bus. All `21` stored thumbnails were also compared with the crop cut from the mp4 at their row's `frame_idx` and box: same shape, largest mean absolute pixel difference `3.69/255` (JPEG).
+- The search page at `/` was loaded in headless Chromium and showed the cards with thumbnails and time ranges.
+- Second run printed `0 indexed now, 4 reused` and never loaded OWLv2. The top-3 results of all four queries were identical to the first run, and the four top-1 thumbnails were byte-identical.
+- Not covered: a fresh clone through `uv run --extra gpu` including package and weight downloads, long videos, and retrieval quality (see §2.9 for that).
