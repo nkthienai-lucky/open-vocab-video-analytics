@@ -26,6 +26,7 @@ from unittest import mock
 import cv2
 import numpy as np
 from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
 
 from ov_analytics.adapters.owlv2 import DEFAULT_OWLV2_MODEL, Owlv2Adapter
 from ov_analytics.adapters.siglip2 import DEFAULT_SIGLIP2_MODEL, Siglip2Encoder
@@ -33,11 +34,7 @@ from ov_analytics.eval_metrics.moment_retrieval import Box, gt_boxes_by_object_i
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.pipeline import hot_path
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult
-from ov_analytics.schemas import (
-    OpenVocabDetection,
-    PipelineConfig,
-    open_vocab_tracker_preset,
-)
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DAVIS_ROOT = REPO_ROOT / "data" / "raw" / "davis2017" / "DAVIS"
@@ -365,7 +362,10 @@ def build_pipeline_config(
 ) -> PipelineConfig:
     kwargs = dict(pipeline_overrides)
     if tracker_overrides:
-        kwargs["tracker"] = open_vocab_tracker_preset(**tracker_overrides)
+        default_tracker = PipelineConfig.for_open_vocab(cam_id=cam_id).tracker
+        kwargs["tracker"] = UnifiedTrackerConfig(
+            **{**default_tracker.model_dump(), **tracker_overrides}
+        )
     kwargs["async_grounding"] = lag > 0
     kwargs["async_embedding"] = False
     return PipelineConfig.for_open_vocab(cam_id=cam_id, **kwargs)

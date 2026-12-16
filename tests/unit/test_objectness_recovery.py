@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import types
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,6 +15,7 @@ from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from pydantic import ValidationError
 
+from eval import davis_quality_common as common
 from eval.davis_quality_common import FixedLagGrounder
 from ov_analytics.adapters.owlv2 import Owlv2Adapter
 from ov_analytics.index.semantic_store import SemanticVideoIndex
@@ -26,6 +28,7 @@ from ov_analytics.schemas import (
     open_vocab_tracker_preset,
 )
 
+SELECTED_PATH = common.SPLIT_PATH.with_name("selected_recall.json")
 BOX = (100.0, 100.0, 220.0, 240.0)
 OTHER = (300.0, 60.0, 400.0, 200.0)
 ON = ObjectnessRecoveryConfig(enabled=True)
@@ -316,3 +319,27 @@ def test_pipeline_asks_the_grounder_for_the_score_floor_only_with_recovery(tmp_p
     _run(tmp_path / "on", on, enabled=True, lag=0, frames=3)
     assert set(off.thresholds) == {0.18}
     assert set(on.thresholds) == {0.10}
+
+
+def test_open_vocab_defaults_are_the_configuration_confirmed_on_the_held_out_test() -> None:
+    selected = json.loads(SELECTED_PATH.read_text(encoding="utf-8"))
+    config = PipelineConfig.for_open_vocab(cam_id="cam")
+    expected = PipelineConfig.for_open_vocab(
+        cam_id="cam",
+        **selected["pipeline"],
+        tracker=open_vocab_tracker_preset(**selected["tracker"]),
+    )
+    assert config == expected
+    assert config.objectness_recovery == ObjectnessRecoveryConfig(
+        enabled=True, spawn_relative_objectness=0.97
+    )
+    assert config.keyframe_interval == 3
+    assert config.tracker.min_consecutive_frames == 4
+
+
+def test_harness_tracker_overrides_apply_on_top_of_the_default_tracker() -> None:
+    config = common.build_pipeline_config(
+        "cam", lag=0, pipeline_overrides={}, tracker_overrides={"lost_track_buffer_frames": 9}
+    )
+    assert config.tracker.lost_track_buffer_frames == 9
+    assert config.tracker.min_consecutive_frames == 4

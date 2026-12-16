@@ -60,7 +60,9 @@ DEFAULT_PROMPTS = (
     "animal",
 )
 SCORE_THRESHOLD = 0.22
-_MANIFEST_VERSION = 1
+# Bump when the same settings would index different rows, so existing indexes are rebuilt.
+# 2: objectness recovery became a `for_open_vocab` default.
+_MANIFEST_VERSION = 2
 
 
 class IndexBusyError(RuntimeError):

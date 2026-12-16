@@ -898,6 +898,8 @@ def test_wave1_remaining_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     cfg = PipelineConfig.for_open_vocab(
         "cam-spy",
         keyframe_interval=2,
+        # With recovery on, the grounder is asked for the lower recovery score floor instead.
+        objectness_recovery={"enabled": False},
         motion_gate=MotionGateConfig(enabled=True, hold_frames=0, max_skip_frames=20),
     )
     index = SemanticVideoIndex(tmp_path / "spy.db", embedding_dim=768, gallery_backend="python")

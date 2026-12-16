@@ -417,7 +417,7 @@ class ObjectnessRecoveryConfig(_StrictModel):
     # Objectness a box needs to start a tentative track, absolute and as a fraction of the highest
     # objectness among the frame's admissible boxes.
     spawn_objectness: float = Field(default=0.20, ge=0.0, le=1.0)
-    spawn_relative_objectness: float = Field(default=0.95, ge=0.0, le=1.0)
+    spawn_relative_objectness: float = Field(default=0.97, ge=0.0, le=1.0)
 
 
 class PipelineConfig(_StrictModel):
@@ -503,7 +503,11 @@ class PipelineConfig(_StrictModel):
         """Build a PipelineConfig with open-vocab tracker, CMC, adaptive stride, and Re-ID."""
         defaults: dict[str, Any] = {
             "cam_id": cam_id,
-            "keyframe_interval": 5,
+            # Keyframe interval, objectness recovery and the four-hit confirmation were selected
+            # together on the DAVIS dev split and confirmed on held-out videos
+            # (eval/davis_quality/selected_recall.json, docs/benchmarks/recall_*.json).
+            "keyframe_interval": 3,
+            "objectness_recovery": ObjectnessRecoveryConfig(enabled=True),
             "enable_cmc": True,
             "adaptive_keyframe_stride": True,
             "enable_reid_recovery": True,
@@ -514,7 +518,7 @@ class PipelineConfig(_StrictModel):
             # Chosen on the DAVIS dev split (docs/benchmarks/quality_tracking_dev_*.json).
             # Only has an effect together with async_grounding=True.
             "async_object_motion": True,
-            "tracker": open_vocab_tracker_preset(),
+            "tracker": open_vocab_tracker_preset(min_consecutive_frames=4),
         }
         defaults.update(overrides)
         return cls(**defaults)

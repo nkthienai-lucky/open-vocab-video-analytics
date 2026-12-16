@@ -1011,7 +1011,6 @@ def main() -> None:
 
         cfg = PipelineConfig.for_open_vocab(
             cam_id="ov_demo_cam0",
-            keyframe_interval=5,
             max_crops_per_keyframe=6,
             async_grounding=not args.no_async_grounding,
             store_thumbnails=True,
