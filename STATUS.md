@@ -3,7 +3,7 @@
 > **Quy tắc bất biến:** Mọi ô trong **Benchmark Ledger** dưới đây **tuyệt đối không được điền số ước lượng**. Toàn bộ chỉ số khởi tạo là **`TBD`** và chỉ được cập nhật sau khi chạy script kiểm chứng thực tế trên phần cứng thật (`RTX 5060 8151 MiB sm_120` / `i7-10700`), kèm **Git SHA**, **Hardware Profile** và đường dẫn artifact JSON/Log tái lập.
 
 - **Issue Triage Gate (M0):** `0` open issues tại thời điểm khởi tạo repository (`nkthienai-lucky/open-vocab-video-analytics`).
-- **Base SDK Pin:** `cv-edge-sdk v0.2.1` (`a9a130eb16626375cec02a296781d4e774372668`).
+- **Base SDK Pin:** `cv-edge-sdk v0.6.1` (`efaccf3125a42ecddc149ddfd4ee8cc80e7f0dca`, theo `uv.lock`). Các dòng benchmark cũ bên dưới được đo trên pin tại thời điểm đo.
 
 ---
 
