@@ -804,3 +804,99 @@ def test_index_connection_recovers_from_a_real_commit_failure(tmp_path: Path) ->
             db.execute("INSERT INTO parent VALUES (1)")
         assert db.fetchall("SELECT id FROM parent") == [(1,)]
         assert db.fetchall("SELECT p FROM child") == []
+
+
+_STALLED_MJPEG_SERVER_SCRIPT = """
+import sys
+import threading
+import time
+from cv_edge_sdk.runtime.live_hub import LiveFrameHub
+from ov_analytics.adapters import SyntheticEmbeddingEncoder
+from ov_analytics.api import ServiceState, create_app
+from ov_analytics.api.server import run_server
+from ov_analytics.index.semantic_store import SemanticVideoIndex
+
+index = SemanticVideoIndex(sys.argv[2], gallery_backend="python")
+real_close = index.close
+
+def close():
+    real_close()
+    print("index-closed", flush=True)
+
+index.close = close
+hub = LiveFrameHub()
+
+def publish():
+    while True:
+        hub.publish({}, jpeg_bytes=b"x" * 400_000)
+        time.sleep(0.02)
+
+threading.Thread(target=publish, daemon=True).start()
+state = ServiceState(
+    cam_id="cam-sig",
+    index=index,
+    text_encoder=SyntheticEmbeddingEncoder(dim=768),
+    live_hub=hub,
+)
+run_server(create_app(state), host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
+"""
+
+
+def test_server_exits_on_sigterm_while_mjpeg_client_has_stopped_reading(tmp_path: Path) -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+
+    src_dir = Path(ov_analytics.__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(src_dir), "CUDA_VISIBLE_DEVICES": ""}
+    log_path = tmp_path / "server.log"
+    with log_path.open("w") as log:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _STALLED_MJPEG_SERVER_SCRIPT,
+                str(port),
+                str(tmp_path / "stalled.db"),
+            ],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    client: socket.socket | None = None
+    try:
+        deadline = time.monotonic() + 60.0  # imports only; generous for a loaded machine
+        while client is None:
+            assert proc.poll() is None, log_path.read_text()
+            assert time.monotonic() < deadline, "server did not start listening"
+            candidate = socket.socket()
+            # A small receive window, so a few unread frames are enough to block the server's send.
+            candidate.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            candidate.settimeout(10.0)
+            try:
+                candidate.connect(("127.0.0.1", port))
+                client = candidate
+            except ConnectionRefusedError:
+                candidate.close()
+                time.sleep(0.05)
+        client.sendall(b"GET /api/v1/live/mjpeg HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = client.recv(1)
+            assert chunk, f"connection closed before response headers: {head!r}"
+            head += chunk
+        assert head.startswith(b"HTTP/1.1 200")
+
+        time.sleep(3.0)  # stay connected without reading until the server's send blocks
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=20.0)
+        except subprocess.TimeoutExpired:
+            pytest.fail("server still alive 20s after SIGTERM with a non-reading MJPEG client")
+        assert "index-closed" in log_path.read_text(), "lifespan shutdown did not run"
+    finally:
+        if client is not None:
+            client.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10.0)

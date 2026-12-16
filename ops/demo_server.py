@@ -16,7 +16,6 @@ from typing import Annotated, Any
 
 import cv2
 import numpy as np
-import uvicorn
 from cv_edge_sdk.ingest.opencv_source import OpenCvVideoSource
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from cv_edge_sdk.runtime.live_hub import LiveFrameHub
@@ -31,6 +30,7 @@ from ov_analytics.adapters import (
     SmolVLM2Adapter,
 )
 from ov_analytics.api import RtspStreamManager, ServiceState, create_app
+from ov_analytics.api.server import run_server
 from ov_analytics.index import SemanticVideoIndex
 from ov_analytics.masks import decode_mask_rle
 from ov_analytics.pipeline import AsyncVlmWorker, HotPathFrameResult, HotPathPipeline
@@ -1230,7 +1230,7 @@ def main() -> None:
             }
 
         stream_mgr.start()
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        run_server(app, host=args.host, port=args.port)
     finally:
         if stream_mgr is not None:
             stream_mgr.stop()
