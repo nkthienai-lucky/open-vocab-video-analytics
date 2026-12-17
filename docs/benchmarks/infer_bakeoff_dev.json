@@ -1,0 +1,1761 @@
+{
+  "benchmark": "davis2017-trainval open-vocabulary detector bake-off, comparison",
+  "split": "dev",
+  "provenance": {
+    "harness": {
+      "sha": "46daf030c090ff2f19ed82264c96506492e5ab36",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "46daf030c090ff2f19ed82264c96506492e5ab36",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "selection_rule": "eval/davis_quality/selection_rule_infer.json, section C",
+  "reference": {
+    "detector": "owlv2_base_trt",
+    "threshold": 0.18,
+    "recall": 0.5192874175901249,
+    "precision": 0.39674204265352053,
+    "false_boxes_per_frame_absent_prompts": 0.08596073765615705
+  },
+  "p0": 0.39674204265352053,
+  "detectors": {
+    "owlv2_base_trt": {
+      "runtime": "TensorRT 10.16 FP16 vision engine (square 960), PyTorch BF16 heads",
+      "model": {
+        "model": "google/owlv2-base-patch16-ensemble",
+        "license": "Apache-2.0"
+      },
+      "latency_ground_ms": {
+        "p50": 25.07,
+        "p95": 46.84,
+        "mean": 28.78,
+        "calls": 3362,
+        "note": "one pass, detectors run one after another, not interleaved"
+      },
+      "memory_mb": {
+        "torch_peak_allocated": 171.3,
+        "device_in_use_increase": 508.0
+      },
+      "recall_at_p0": 0.5193,
+      "threshold_at_p0": 0.18,
+      "recall_at_precision": {
+        "0.3": 0.6674,
+        "0.4": 0.5141,
+        "0.5": 0.356,
+        "0.6": 0.3044,
+        "0.7": 0.2783
+      },
+      "max_recall_at_score_floor": 0.8049,
+      "curve": [
+        {
+          "threshold": 0.02,
+          "recall": 0.8048814700519007,
+          "precision": 0.08114835242539951,
+          "false_boxes_per_frame_absent_prompts": 6.3111243307555025
+        },
+        {
+          "threshold": 0.04,
+          "recall": 0.7894515359798008,
+          "precision": 0.107361553575857,
+          "false_boxes_per_frame_absent_prompts": 2.357822724568709
+        },
+        {
+          "threshold": 0.06,
+          "recall": 0.7785103100014027,
+          "precision": 0.13053295075027047,
+          "false_boxes_per_frame_absent_prompts": 1.1983938132064247
+        },
+        {
+          "threshold": 0.08,
+          "recall": 0.7646233693365129,
+          "precision": 0.15386135260246134,
+          "false_boxes_per_frame_absent_prompts": 0.6778703152885187
+        },
+        {
+          "threshold": 0.1,
+          "recall": 0.7512975171833357,
+          "precision": 0.18460053767146894,
+          "false_boxes_per_frame_absent_prompts": 0.42593694229625223
+        },
+        {
+          "threshold": 0.12,
+          "recall": 0.7296956094823959,
+          "precision": 0.2284685317756599,
+          "false_boxes_per_frame_absent_prompts": 0.27572873289708505
+        },
+        {
+          "threshold": 0.14,
+          "recall": 0.6824239023705989,
+          "precision": 0.28702064896755164,
+          "false_boxes_per_frame_absent_prompts": 0.18798334324806662
+        },
+        {
+          "threshold": 0.16,
+          "recall": 0.6150932809650722,
+          "precision": 0.34718923198733176,
+          "false_boxes_per_frame_absent_prompts": 0.12879238548483046
+        },
+        {
+          "threshold": 0.18,
+          "recall": 0.5192874175901249,
+          "precision": 0.39674204265352053,
+          "false_boxes_per_frame_absent_prompts": 0.08596073765615705
+        },
+        {
+          "threshold": 0.2,
+          "recall": 0.42362182634310563,
+          "precision": 0.43768115942028984,
+          "false_boxes_per_frame_absent_prompts": 0.06157049375371802
+        },
+        {
+          "threshold": 0.22,
+          "recall": 0.3746668536961706,
+          "precision": 0.4797054597701149,
+          "false_boxes_per_frame_absent_prompts": 0.041939321832242714
+        },
+        {
+          "threshold": 0.24,
+          "recall": 0.3443680740636835,
+          "precision": 0.5210101867572157,
+          "false_boxes_per_frame_absent_prompts": 0.027364663890541343
+        },
+        {
+          "threshold": 0.26,
+          "recall": 0.3255716089213073,
+          "precision": 0.5583353379841232,
+          "false_boxes_per_frame_absent_prompts": 0.019928613920285543
+        },
+        {
+          "threshold": 0.28,
+          "recall": 0.30901949782578203,
+          "precision": 0.5890374331550802,
+          "false_boxes_per_frame_absent_prompts": 0.015764425936942297
+        },
+        {
+          "threshold": 0.3,
+          "recall": 0.297376911207743,
+          "precision": 0.6246317030053035,
+          "false_boxes_per_frame_absent_prompts": 0.013979773944080905
+        },
+        {
+          "threshold": 0.32,
+          "recall": 0.288820311404124,
+          "precision": 0.6652665589660743,
+          "false_boxes_per_frame_absent_prompts": 0.012492563950029744
+        },
+        {
+          "threshold": 0.34,
+          "recall": 0.27759854116986954,
+          "precision": 0.7065333809353802,
+          "false_boxes_per_frame_absent_prompts": 0.011005353955978583
+        },
+        {
+          "threshold": 0.36,
+          "recall": 0.265535138168046,
+          "precision": 0.7464511041009464,
+          "false_boxes_per_frame_absent_prompts": 0.009815585960737656
+        },
+        {
+          "threshold": 0.38,
+          "recall": 0.25206901388694064,
+          "precision": 0.78232477144101,
+          "false_boxes_per_frame_absent_prompts": 0.007138607971445568
+        },
+        {
+          "threshold": 0.4,
+          "recall": 0.23102819469771357,
+          "precision": 0.8113300492610838,
+          "false_boxes_per_frame_absent_prompts": 0.006841165972635336
+        },
+        {
+          "threshold": 0.42,
+          "recall": 0.2067611165661383,
+          "precision": 0.8370244179443498,
+          "false_boxes_per_frame_absent_prompts": 0.005651397977394408
+        },
+        {
+          "threshold": 0.44,
+          "recall": 0.1799691401318558,
+          "precision": 0.8716032608695652,
+          "false_boxes_per_frame_absent_prompts": 0.003271861986912552
+        },
+        {
+          "threshold": 0.46,
+          "recall": 0.15626315051199327,
+          "precision": 0.9056910569105691,
+          "false_boxes_per_frame_absent_prompts": 0.002676977989292088
+        },
+        {
+          "threshold": 0.48,
+          "recall": 0.13073362322906437,
+          "precision": 0.9404641775983855,
+          "false_boxes_per_frame_absent_prompts": 0.001189767995240928
+        },
+        {
+          "threshold": 0.5,
+          "recall": 0.11656613830831813,
+          "precision": 0.9674039580908033,
+          "false_boxes_per_frame_absent_prompts": 0.001189767995240928
+        },
+        {
+          "threshold": 0.52,
+          "recall": 0.09566559124701922,
+          "precision": 0.9855491329479769,
+          "false_boxes_per_frame_absent_prompts": 0.000594883997620464
+        },
+        {
+          "threshold": 0.54,
+          "recall": 0.07574694908121757,
+          "precision": 0.994475138121547,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.56,
+          "recall": 0.06073783139290223,
+          "precision": 0.9976958525345622,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.58,
+          "recall": 0.046850890728012344,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.6,
+          "recall": 0.038574835180249685,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.62,
+          "recall": 0.03198204516762519,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.64,
+          "recall": 0.028615514097348856,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.66,
+          "recall": 0.02665170430635433,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.68,
+          "recall": 0.025950343666713425,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.7,
+          "recall": 0.024828166643287977,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.72,
+          "recall": 0.023565717491934354,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.74,
+          "recall": 0.0210408191892271,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.76,
+          "recall": 0.01697292747930986,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.78,
+          "recall": 0.011642586618038995,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.8,
+          "recall": 0.006452517884696311,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        }
+      ],
+      "at_threshold_at_p0": {
+        "recall": 0.5192874175901249,
+        "precision": 0.39674204265352053,
+        "false_boxes_per_frame_absent_prompts": 0.08596073765615705
+      }
+    },
+    "owlv2_base_pytorch": {
+      "runtime": "PyTorch BF16 eager",
+      "model": {
+        "model": "google/owlv2-base-patch16-ensemble",
+        "license": "Apache-2.0"
+      },
+      "latency_ground_ms": {
+        "p50": 40.96,
+        "p95": 63.09,
+        "mean": 44.8,
+        "calls": 3362,
+        "note": "one pass, detectors run one after another, not interleaved"
+      },
+      "memory_mb": {
+        "torch_peak_allocated": 415.3,
+        "device_in_use_increase": 480.0
+      },
+      "recall_at_p0": 0.5016,
+      "threshold_at_p0": 0.189,
+      "recall_at_precision": {
+        "0.3": 0.6673,
+        "0.4": 0.4963,
+        "0.5": 0.359,
+        "0.6": 0.3058,
+        "0.7": 0.2803
+      },
+      "max_recall_at_score_floor": 0.8031,
+      "curve": [
+        {
+          "threshold": 0.02,
+          "recall": 0.8030579323888344,
+          "precision": 0.07934088168854027,
+          "false_boxes_per_frame_absent_prompts": 6.768590124925639
+        },
+        {
+          "threshold": 0.04,
+          "recall": 0.7884696310843036,
+          "precision": 0.1044349070100143,
+          "false_boxes_per_frame_absent_prompts": 2.55175490779298
+        },
+        {
+          "threshold": 0.06,
+          "recall": 0.7762659559545518,
+          "precision": 0.1269120513702557,
+          "false_boxes_per_frame_absent_prompts": 1.30755502676978
+        },
+        {
+          "threshold": 0.08,
+          "recall": 0.7633609201851592,
+          "precision": 0.14908363696134563,
+          "false_boxes_per_frame_absent_prompts": 0.7433075550267698
+        },
+        {
+          "threshold": 0.1,
+          "recall": 0.7507364286716229,
+          "precision": 0.1770133950719365,
+          "false_boxes_per_frame_absent_prompts": 0.4711481261154075
+        },
+        {
+          "threshold": 0.12,
+          "recall": 0.7334829569364567,
+          "precision": 0.21525605137493825,
+          "false_boxes_per_frame_absent_prompts": 0.3042831647828673
+        },
+        {
+          "threshold": 0.14,
+          "recall": 0.6942067611165661,
+          "precision": 0.2678175225932139,
+          "false_boxes_per_frame_absent_prompts": 0.20196311719214752
+        },
+        {
+          "threshold": 0.16,
+          "recall": 0.6385187263290785,
+          "precision": 0.3292824074074074,
+          "false_boxes_per_frame_absent_prompts": 0.14277215942891136
+        },
+        {
+          "threshold": 0.18,
+          "recall": 0.5494459250946837,
+          "precision": 0.37710599788196786,
+          "false_boxes_per_frame_absent_prompts": 0.09815585960737656
+        },
+        {
+          "threshold": 0.2,
+          "recall": 0.45237761256838266,
+          "precision": 0.4191033138401559,
+          "false_boxes_per_frame_absent_prompts": 0.06989886972040452
+        },
+        {
+          "threshold": 0.22,
+          "recall": 0.39037733202412683,
+          "precision": 0.46198539176626824,
+          "false_boxes_per_frame_absent_prompts": 0.049672813801308745
+        },
+        {
+          "threshold": 0.24,
+          "recall": 0.3548884836582971,
+          "precision": 0.5051916932907349,
+          "false_boxes_per_frame_absent_prompts": 0.03539559785841761
+        },
+        {
+          "threshold": 0.26,
+          "recall": 0.33216439893393185,
+          "precision": 0.5403925148334094,
+          "false_boxes_per_frame_absent_prompts": 0.024985127900059488
+        },
+        {
+          "threshold": 0.28,
+          "recall": 0.3158928320942629,
+          "precision": 0.5711387268577226,
+          "false_boxes_per_frame_absent_prompts": 0.019631171921475312
+        },
+        {
+          "threshold": 0.3,
+          "recall": 0.30368915696451115,
+          "precision": 0.6071228266965788,
+          "false_boxes_per_frame_absent_prompts": 0.016954193932183226
+        },
+        {
+          "threshold": 0.32,
+          "recall": 0.2947117407771076,
+          "precision": 0.6452702702702703,
+          "false_boxes_per_frame_absent_prompts": 0.014574657941701367
+        },
+        {
+          "threshold": 0.34,
+          "recall": 0.28433160331042223,
+          "precision": 0.6873516446252967,
+          "false_boxes_per_frame_absent_prompts": 0.012195121951219513
+        },
+        {
+          "threshold": 0.36,
+          "recall": 0.27395146584373686,
+          "precision": 0.725482912332838,
+          "false_boxes_per_frame_absent_prompts": 0.009815585960737656
+        },
+        {
+          "threshold": 0.38,
+          "recall": 0.2620283349698415,
+          "precision": 0.7550525464834277,
+          "false_boxes_per_frame_absent_prompts": 0.008328375966686495
+        },
+        {
+          "threshold": 0.4,
+          "recall": 0.24589704025810072,
+          "precision": 0.7907081641858367,
+          "false_boxes_per_frame_absent_prompts": 0.006841165972635336
+        },
+        {
+          "threshold": 0.42,
+          "recall": 0.22611867022022725,
+          "precision": 0.8241308793456033,
+          "false_boxes_per_frame_absent_prompts": 0.006246281975014872
+        },
+        {
+          "threshold": 0.44,
+          "recall": 0.20213213634450836,
+          "precision": 0.8572278405710886,
+          "false_boxes_per_frame_absent_prompts": 0.00594883997620464
+        },
+        {
+          "threshold": 0.46,
+          "recall": 0.17477907139851312,
+          "precision": 0.8862019914651493,
+          "false_boxes_per_frame_absent_prompts": 0.00297441998810232
+        },
+        {
+          "threshold": 0.48,
+          "recall": 0.15065226539486604,
+          "precision": 0.910941475826972,
+          "false_boxes_per_frame_absent_prompts": 0.001189767995240928
+        },
+        {
+          "threshold": 0.5,
+          "recall": 0.133539065787628,
+          "precision": 0.9407114624505929,
+          "false_boxes_per_frame_absent_prompts": 0.000594883997620464
+        },
+        {
+          "threshold": 0.52,
+          "recall": 0.11039416467947819,
+          "precision": 0.9764267990074442,
+          "false_boxes_per_frame_absent_prompts": 0.000594883997620464
+        },
+        {
+          "threshold": 0.54,
+          "recall": 0.09103661102538925,
+          "precision": 0.9878234398782344,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.56,
+          "recall": 0.07224014588301304,
+          "precision": 0.9922928709055877,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.58,
+          "recall": 0.057792116706410435,
+          "precision": 0.9951690821256038,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.6,
+          "recall": 0.04628980221629962,
+          "precision": 0.9969788519637462,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.62,
+          "recall": 0.036611025389255154,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.64,
+          "recall": 0.03114041240005611,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.66,
+          "recall": 0.027773881329779773,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.68,
+          "recall": 0.02707252069013887,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.7,
+          "recall": 0.025810071538785243,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.72,
+          "recall": 0.024407350259503437,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.74,
+          "recall": 0.02258381259643709,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.76,
+          "recall": 0.019638097909945293,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.78,
+          "recall": 0.015710478327956235,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.8,
+          "recall": 0.010660681722541731,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        }
+      ],
+      "at_threshold_at_p0": {
+        "recall": 0.5016131294711741,
+        "precision": 0.3986622073578595,
+        "false_boxes_per_frame_absent_prompts": 0.08387864366448543
+      },
+      "recall_at_p0_delta_vs_reference": {
+        "delta": -0.017674288118950776,
+        "ci95": [
+          -0.025288069660522397,
+          0.009774298939638602
+        ],
+        "resamples": 10000,
+        "seed": 0
+      },
+      "rule": {
+        "point_delta_at_least_0.030": false,
+        "interval_above_zero": false,
+        "absent_prompts_ok": true,
+        "memory_ok": true
+      },
+      "winner": false
+    },
+    "owlv2_large_pytorch": {
+      "runtime": "PyTorch BF16 eager",
+      "model": {
+        "model": "google/owlv2-large-patch14-ensemble",
+        "revision": "95e26936e865f87db1742128404b3c035d47d89d",
+        "license": "Apache-2.0"
+      },
+      "latency_ground_ms": {
+        "p50": 167.69,
+        "p95": 271.27,
+        "mean": 183.41,
+        "calls": 3362,
+        "note": "one pass, detectors run one after another, not interleaved"
+      },
+      "memory_mb": {
+        "torch_peak_allocated": 1012.6,
+        "device_in_use_increase": 1110.0
+      },
+      "recall_at_p0": 0.3553,
+      "threshold_at_p0": 0.204,
+      "recall_at_precision": {
+        "0.3": 0.4792,
+        "0.4": 0.3553,
+        "0.5": 0.3005,
+        "0.6": 0.2904,
+        "0.7": 0.2846
+      },
+      "max_recall_at_score_floor": 0.7782,
+      "curve": [
+        {
+          "threshold": 0.02,
+          "recall": 0.7782297657455464,
+          "precision": 0.07721857254203318,
+          "false_boxes_per_frame_absent_prompts": 4.422367638310529
+        },
+        {
+          "threshold": 0.04,
+          "recall": 0.7644830972085846,
+          "precision": 0.1046708150879619,
+          "false_boxes_per_frame_absent_prompts": 1.4547888161808447
+        },
+        {
+          "threshold": 0.06,
+          "recall": 0.7519988778229766,
+          "precision": 0.12960858738486086,
+          "false_boxes_per_frame_absent_prompts": 0.6695419393218323
+        },
+        {
+          "threshold": 0.08,
+          "recall": 0.7379716650301585,
+          "precision": 0.15838275581780414,
+          "false_boxes_per_frame_absent_prompts": 0.3459250446162998
+        },
+        {
+          "threshold": 0.1,
+          "recall": 0.7073923411418152,
+          "precision": 0.1949663651125029,
+          "false_boxes_per_frame_absent_prompts": 0.19571683521713265
+        },
+        {
+          "threshold": 0.12,
+          "recall": 0.6385187263290785,
+          "precision": 0.23133607765411393,
+          "false_boxes_per_frame_absent_prompts": 0.11719214753123142
+        },
+        {
+          "threshold": 0.14,
+          "recall": 0.5436947678496282,
+          "precision": 0.26749482401656316,
+          "false_boxes_per_frame_absent_prompts": 0.06632956573468174
+        },
+        {
+          "threshold": 0.16,
+          "recall": 0.46416047131434984,
+          "precision": 0.3119343891402715,
+          "false_boxes_per_frame_absent_prompts": 0.037477691850089236
+        },
+        {
+          "threshold": 0.18,
+          "recall": 0.40538644971244214,
+          "precision": 0.35994519865487606,
+          "false_boxes_per_frame_absent_prompts": 0.01784651992861392
+        },
+        {
+          "threshold": 0.2,
+          "recall": 0.3593771917519989,
+          "precision": 0.3915036674816626,
+          "false_boxes_per_frame_absent_prompts": 0.012195121951219513
+        },
+        {
+          "threshold": 0.22,
+          "recall": 0.3388974610744845,
+          "precision": 0.4223776223776224,
+          "false_boxes_per_frame_absent_prompts": 0.008328375966686495
+        },
+        {
+          "threshold": 0.24,
+          "recall": 0.32318698274652824,
+          "precision": 0.4523856273316317,
+          "false_boxes_per_frame_absent_prompts": 0.006543723973825104
+        },
+        {
+          "threshold": 0.26,
+          "recall": 0.30789732080235654,
+          "precision": 0.4870201908142889,
+          "false_boxes_per_frame_absent_prompts": 0.00297441998810232
+        },
+        {
+          "threshold": 0.28,
+          "recall": 0.29695609482395846,
+          "precision": 0.5231035334815913,
+          "false_boxes_per_frame_absent_prompts": 0.002379535990481856
+        },
+        {
+          "threshold": 0.3,
+          "recall": 0.29274793098611307,
+          "precision": 0.568819841918779,
+          "false_boxes_per_frame_absent_prompts": 0.001784651992861392
+        },
+        {
+          "threshold": 0.32,
+          "recall": 0.2896619441716931,
+          "precision": 0.6151325588322908,
+          "false_boxes_per_frame_absent_prompts": 0.00148720999405116
+        },
+        {
+          "threshold": 0.34,
+          "recall": 0.2858745967176322,
+          "precision": 0.6755054690089493,
+          "false_boxes_per_frame_absent_prompts": 0.000892325996430696
+        },
+        {
+          "threshold": 0.36,
+          "recall": 0.28334969841492497,
+          "precision": 0.7421013960323292,
+          "false_boxes_per_frame_absent_prompts": 0.000297441998810232
+        },
+        {
+          "threshold": 0.38,
+          "recall": 0.27984289521672046,
+          "precision": 0.7907253269916765,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.4,
+          "recall": 0.27310983307616776,
+          "precision": 0.8334760273972602,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.42,
+          "recall": 0.2648337775284051,
+          "precision": 0.8761020881670534,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.44,
+          "recall": 0.2536120072941507,
+          "precision": 0.904,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.46,
+          "recall": 0.23846261747790715,
+          "precision": 0.9284543965046422,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.48,
+          "recall": 0.21714125403282367,
+          "precision": 0.9376135675348274,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.5,
+          "recall": 0.19245335951746387,
+          "precision": 0.9371584699453552,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.52,
+          "recall": 0.15429934072099874,
+          "precision": 0.9361702127659575,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.54,
+          "recall": 0.1328377051479871,
+          "precision": 0.9348469891411648,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.56,
+          "recall": 0.11404124000561089,
+          "precision": 0.9377162629757786,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.58,
+          "recall": 0.09664749614251648,
+          "precision": 0.9336043360433605,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.6,
+          "recall": 0.08009538504699117,
+          "precision": 0.9254457050243112,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.62,
+          "recall": 0.06620844438210127,
+          "precision": 0.9291338582677166,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.64,
+          "recall": 0.0544255856361341,
+          "precision": 0.9440389294403893,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.66,
+          "recall": 0.04502735306494599,
+          "precision": 0.9727272727272728,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.68,
+          "recall": 0.03801374666853696,
+          "precision": 0.9890510948905109,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.7,
+          "recall": 0.03142095665591247,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.72,
+          "recall": 0.025950343666713425,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.74,
+          "recall": 0.020339458549586197,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.76,
+          "recall": 0.014307757048674428,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.78,
+          "recall": 0.006452517884696311,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.8,
+          "recall": 0.00210408191892271,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        }
+      ],
+      "at_threshold_at_p0": {
+        "recall": 0.35530930004208167,
+        "precision": 0.40041100221308884,
+        "false_boxes_per_frame_absent_prompts": 0.010707911957168352
+      },
+      "recall_at_p0_delta_vs_reference": {
+        "delta": -0.1639781175480432,
+        "ci95": [
+          -0.25213197834556267,
+          -0.02618531453171681
+        ],
+        "resamples": 10000,
+        "seed": 0
+      },
+      "rule": {
+        "point_delta_at_least_0.030": false,
+        "interval_above_zero": false,
+        "absent_prompts_ok": true,
+        "memory_ok": true
+      },
+      "winner": false
+    },
+    "omdet_turbo_tiny": {
+      "runtime": "PyTorch FP32 weights, BF16 autocast, eager",
+      "model": {
+        "model": "omlab/omdet-turbo-swin-tiny-hf",
+        "revision": "0baefcd002897ce30b1f5e840591fe0e7b99d3fb",
+        "license": "Apache-2.0"
+      },
+      "latency_ground_ms": {
+        "p50": 107.33,
+        "p95": 176.81,
+        "mean": 118.12,
+        "calls": 3362,
+        "note": "one pass, detectors run one after another, not interleaved"
+      },
+      "memory_mb": {
+        "torch_peak_allocated": 562.2,
+        "device_in_use_increase": 702.0
+      },
+      "recall_at_p0": 0.7354,
+      "threshold_at_p0": 0.298,
+      "recall_at_precision": {
+        "0.3": 0.8017,
+        "0.4": 0.7346,
+        "0.5": 0.6516,
+        "0.6": 0.5903,
+        "0.7": 0.5333
+      },
+      "max_recall_at_score_floor": 0.9078,
+      "curve": [
+        {
+          "threshold": 0.02,
+          "recall": 0.9078412119511853,
+          "precision": 0.049610596676273995,
+          "false_boxes_per_frame_absent_prompts": 33.569898869720404
+        },
+        {
+          "threshold": 0.04,
+          "recall": 0.9072801234394726,
+          "precision": 0.05074254512932759,
+          "false_boxes_per_frame_absent_prompts": 18.911064842355742
+        },
+        {
+          "threshold": 0.06,
+          "recall": 0.902931687473699,
+          "precision": 0.05879290502895347,
+          "false_boxes_per_frame_absent_prompts": 11.170731707317072
+        },
+        {
+          "threshold": 0.08,
+          "recall": 0.8966194417169309,
+          "precision": 0.07095048340011766,
+          "false_boxes_per_frame_absent_prompts": 7.559488399762047
+        },
+        {
+          "threshold": 0.1,
+          "recall": 0.8894655631925936,
+          "precision": 0.0873259609160894,
+          "false_boxes_per_frame_absent_prompts": 5.43575252825699
+        },
+        {
+          "threshold": 0.12,
+          "recall": 0.88357413381961,
+          "precision": 0.10602949097764611,
+          "false_boxes_per_frame_absent_prompts": 4.180249851279001
+        },
+        {
+          "threshold": 0.14,
+          "recall": 0.8738953569925656,
+          "precision": 0.13111648952962224,
+          "false_boxes_per_frame_absent_prompts": 3.315288518738846
+        },
+        {
+          "threshold": 0.16,
+          "recall": 0.8651984850610184,
+          "precision": 0.1589158271713086,
+          "false_boxes_per_frame_absent_prompts": 2.7287328970850684
+        },
+        {
+          "threshold": 0.18,
+          "recall": 0.8570627016411839,
+          "precision": 0.19195124249945023,
+          "false_boxes_per_frame_absent_prompts": 2.262046400951814
+        },
+        {
+          "threshold": 0.2,
+          "recall": 0.8459812035348576,
+          "precision": 0.22352766761795337,
+          "false_boxes_per_frame_absent_prompts": 1.9521118381915525
+        },
+        {
+          "threshold": 0.22,
+          "recall": 0.8269041941366251,
+          "precision": 0.25890465106065264,
+          "false_boxes_per_frame_absent_prompts": 1.6745984533016063
+        },
+        {
+          "threshold": 0.24,
+          "recall": 0.8076869126104643,
+          "precision": 0.2918546302397486,
+          "false_boxes_per_frame_absent_prompts": 1.4494348602022606
+        },
+        {
+          "threshold": 0.26,
+          "recall": 0.7831392902230326,
+          "precision": 0.3286244040261346,
+          "false_boxes_per_frame_absent_prompts": 1.2516359309934564
+        },
+        {
+          "threshold": 0.28,
+          "recall": 0.7583111235797447,
+          "precision": 0.3637709440818249,
+          "false_boxes_per_frame_absent_prompts": 1.0716835217132659
+        },
+        {
+          "threshold": 0.3,
+          "recall": 0.7346051339598821,
+          "precision": 0.40001527650473573,
+          "false_boxes_per_frame_absent_prompts": 0.9223676383105295
+        },
+        {
+          "threshold": 0.32,
+          "recall": 0.7031841773039696,
+          "precision": 0.43421394543092245,
+          "false_boxes_per_frame_absent_prompts": 0.8087447947650208
+        },
+        {
+          "threshold": 0.34,
+          "recall": 0.6724645812876981,
+          "precision": 0.47217571161233135,
+          "false_boxes_per_frame_absent_prompts": 0.6939321832242713
+        },
+        {
+          "threshold": 0.36,
+          "recall": 0.6465142376209847,
+          "precision": 0.5082147976623663,
+          "false_boxes_per_frame_absent_prompts": 0.6023200475907198
+        },
+        {
+          "threshold": 0.38,
+          "recall": 0.624210969280404,
+          "precision": 0.5419559127999025,
+          "false_boxes_per_frame_absent_prompts": 0.5101130279595479
+        },
+        {
+          "threshold": 0.4,
+          "recall": 0.6023285173236078,
+          "precision": 0.578472315775293,
+          "false_boxes_per_frame_absent_prompts": 0.42593694229625223
+        },
+        {
+          "threshold": 0.42,
+          "recall": 0.5829709636695188,
+          "precision": 0.6168002374591867,
+          "false_boxes_per_frame_absent_prompts": 0.351279000594884
+        },
+        {
+          "threshold": 0.44,
+          "recall": 0.5633328657595735,
+          "precision": 0.650153796341266,
+          "false_boxes_per_frame_absent_prompts": 0.2843545508625818
+        },
+        {
+          "threshold": 0.46,
+          "recall": 0.544255856361341,
+          "precision": 0.6843033509700176,
+          "false_boxes_per_frame_absent_prompts": 0.23051754907792982
+        },
+        {
+          "threshold": 0.48,
+          "recall": 0.5265815682423902,
+          "precision": 0.7145032356299962,
+          "false_boxes_per_frame_absent_prompts": 0.18828078524687686
+        },
+        {
+          "threshold": 0.5,
+          "recall": 0.5094683686351522,
+          "precision": 0.743196234908942,
+          "false_boxes_per_frame_absent_prompts": 0.16032123735871506
+        },
+        {
+          "threshold": 0.52,
+          "recall": 0.48562210688736146,
+          "precision": 0.7734584450402144,
+          "false_boxes_per_frame_absent_prompts": 0.1293872694824509
+        },
+        {
+          "threshold": 0.54,
+          "recall": 0.46710618600084164,
+          "precision": 0.7987526984888462,
+          "false_boxes_per_frame_absent_prompts": 0.10707911957168352
+        },
+        {
+          "threshold": 0.56,
+          "recall": 0.4478889044746809,
+          "precision": 0.8242127000516263,
+          "false_boxes_per_frame_absent_prompts": 0.08477096966091612
+        },
+        {
+          "threshold": 0.58,
+          "recall": 0.429372983588161,
+          "precision": 0.8502777777777778,
+          "false_boxes_per_frame_absent_prompts": 0.06276026174895895
+        },
+        {
+          "threshold": 0.6,
+          "recall": 0.41155842334128206,
+          "precision": 0.8701067615658363,
+          "false_boxes_per_frame_absent_prompts": 0.04253420582986318
+        },
+        {
+          "threshold": 0.62,
+          "recall": 0.3913592369196241,
+          "precision": 0.8840304182509505,
+          "false_boxes_per_frame_absent_prompts": 0.02944675788221297
+        },
+        {
+          "threshold": 0.64,
+          "recall": 0.36807406368354606,
+          "precision": 0.8983224922971585,
+          "false_boxes_per_frame_absent_prompts": 0.018441403926234383
+        },
+        {
+          "threshold": 0.66,
+          "recall": 0.34015991022583814,
+          "precision": 0.9106271122793842,
+          "false_boxes_per_frame_absent_prompts": 0.009815585960737656
+        },
+        {
+          "threshold": 0.68,
+          "recall": 0.30719596016271566,
+          "precision": 0.924831081081081,
+          "false_boxes_per_frame_absent_prompts": 0.005353955978584176
+        },
+        {
+          "threshold": 0.7,
+          "recall": 0.2770374526581568,
+          "precision": 0.9355755566082425,
+          "false_boxes_per_frame_absent_prompts": 0.00148720999405116
+        },
+        {
+          "threshold": 0.72,
+          "recall": 0.24253050918782437,
+          "precision": 0.9376355748373102,
+          "false_boxes_per_frame_absent_prompts": 0.000297441998810232
+        },
+        {
+          "threshold": 0.74,
+          "recall": 0.2015710478327956,
+          "precision": 0.9472643375082399,
+          "false_boxes_per_frame_absent_prompts": 0.000297441998810232
+        },
+        {
+          "threshold": 0.76,
+          "recall": 0.15275634731378876,
+          "precision": 0.9453125,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.78,
+          "recall": 0.10983307616776547,
+          "precision": 0.9343675417661098,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.8,
+          "recall": 0.06887361481273671,
+          "precision": 0.9424184261036468,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        }
+      ],
+      "at_threshold_at_p0": {
+        "recall": 0.7354467667274512,
+        "precision": 0.3972571601757842,
+        "false_boxes_per_frame_absent_prompts": 0.9306960142772159
+      },
+      "recall_at_p0_delta_vs_reference": {
+        "delta": 0.21615934913732637,
+        "ci95": [
+          0.01798276700636449,
+          0.4811788193851315
+        ],
+        "resamples": 10000,
+        "seed": 0
+      },
+      "rule": {
+        "point_delta_at_least_0.030": true,
+        "interval_above_zero": true,
+        "absent_prompts_ok": false,
+        "memory_ok": true
+      },
+      "winner": false
+    },
+    "mm_grounding_dino_tiny": {
+      "runtime": "PyTorch FP32 weights, BF16 autocast, eager",
+      "model": {
+        "model": "openmmlab-community/mm_grounding_dino_tiny_o365v1_goldg_v3det",
+        "revision": "ef2053aa1e0cc9d9cee1df31ca919ee9aae4fc8e",
+        "license": "Apache-2.0"
+      },
+      "latency_ground_ms": {
+        "p50": 263.45,
+        "p95": 407.08,
+        "mean": 293.29,
+        "calls": 3362,
+        "note": "one pass, detectors run one after another, not interleaved"
+      },
+      "memory_mb": {
+        "torch_peak_allocated": 1978.2,
+        "device_in_use_increase": 5766.0
+      },
+      "recall_at_p0": 0.6561,
+      "threshold_at_p0": 0.355,
+      "recall_at_precision": {
+        "0.3": 0.7082,
+        "0.4": 0.6485,
+        "0.5": 0.5788,
+        "0.6": 0.4863,
+        "0.7": 0.3208
+      },
+      "max_recall_at_score_floor": 0.8444,
+      "curve": [
+        {
+          "threshold": 0.02,
+          "recall": 0.8444382101276476,
+          "precision": 0.044765020820939916,
+          "false_boxes_per_frame_absent_prompts": 40.0
+        },
+        {
+          "threshold": 0.04,
+          "recall": 0.8444382101276476,
+          "precision": 0.044765020820939916,
+          "false_boxes_per_frame_absent_prompts": 40.0
+        },
+        {
+          "threshold": 0.06,
+          "recall": 0.8444382101276476,
+          "precision": 0.044765020820939916,
+          "false_boxes_per_frame_absent_prompts": 40.0
+        },
+        {
+          "threshold": 0.08,
+          "recall": 0.8444382101276476,
+          "precision": 0.04480300075912061,
+          "false_boxes_per_frame_absent_prompts": 39.98423557406306
+        },
+        {
+          "threshold": 0.1,
+          "recall": 0.8441576658717913,
+          "precision": 0.04593752862508015,
+          "false_boxes_per_frame_absent_prompts": 39.46995835812017
+        },
+        {
+          "threshold": 0.12,
+          "recall": 0.8417730396970122,
+          "precision": 0.051743464164999656,
+          "false_boxes_per_frame_absent_prompts": 34.121058893515766
+        },
+        {
+          "threshold": 0.14,
+          "recall": 0.836162154579885,
+          "precision": 0.06430490080799145,
+          "false_boxes_per_frame_absent_prompts": 21.481856038072575
+        },
+        {
+          "threshold": 0.16,
+          "recall": 0.8262028334969842,
+          "precision": 0.0815540970895295,
+          "false_boxes_per_frame_absent_prompts": 12.76799524092802
+        },
+        {
+          "threshold": 0.18,
+          "recall": 0.8163837845420115,
+          "precision": 0.10322260255750847,
+          "false_boxes_per_frame_absent_prompts": 8.136525877453897
+        },
+        {
+          "threshold": 0.2,
+          "recall": 0.8054425585636135,
+          "precision": 0.12817822622050584,
+          "false_boxes_per_frame_absent_prompts": 5.65377751338489
+        },
+        {
+          "threshold": 0.22,
+          "recall": 0.7912750736428672,
+          "precision": 0.15329220902741922,
+          "false_boxes_per_frame_absent_prompts": 4.260856632956574
+        },
+        {
+          "threshold": 0.24,
+          "recall": 0.7727591527563473,
+          "precision": 0.18425981671014782,
+          "false_boxes_per_frame_absent_prompts": 3.1799524092801903
+        },
+        {
+          "threshold": 0.26,
+          "recall": 0.7538224154860429,
+          "precision": 0.21289913636003485,
+          "false_boxes_per_frame_absent_prompts": 2.4696609161213563
+        },
+        {
+          "threshold": 0.28,
+          "recall": 0.7381119371580867,
+          "precision": 0.24356600629513053,
+          "false_boxes_per_frame_absent_prompts": 1.9324806662700773
+        },
+        {
+          "threshold": 0.3,
+          "recall": 0.7195960162715669,
+          "precision": 0.2775373295823415,
+          "false_boxes_per_frame_absent_prompts": 1.4637120761451516
+        },
+        {
+          "threshold": 0.32,
+          "recall": 0.6985551970823397,
+          "precision": 0.31806859551638245,
+          "false_boxes_per_frame_absent_prompts": 1.1070791195716836
+        },
+        {
+          "threshold": 0.34,
+          "recall": 0.6744283910786927,
+          "precision": 0.36366386808864687,
+          "false_boxes_per_frame_absent_prompts": 0.8530636525877454
+        },
+        {
+          "threshold": 0.36,
+          "recall": 0.6484780474119792,
+          "precision": 0.4124732334047109,
+          "false_boxes_per_frame_absent_prompts": 0.6632956573468174
+        },
+        {
+          "threshold": 0.38,
+          "recall": 0.6096226679758732,
+          "precision": 0.48027406343242346,
+          "false_boxes_per_frame_absent_prompts": 0.4592504461629982
+        },
+        {
+          "threshold": 0.4,
+          "recall": 0.5648758591667835,
+          "precision": 0.5337309476474487,
+          "false_boxes_per_frame_absent_prompts": 0.3197501487209994
+        },
+        {
+          "threshold": 0.42,
+          "recall": 0.5272829288820311,
+          "precision": 0.5705828779599271,
+          "false_boxes_per_frame_absent_prompts": 0.23527662105889352
+        },
+        {
+          "threshold": 0.44,
+          "recall": 0.46051339598821717,
+          "precision": 0.6363636363636364,
+          "false_boxes_per_frame_absent_prompts": 0.12790005948839978
+        },
+        {
+          "threshold": 0.46,
+          "recall": 0.4205358395286857,
+          "precision": 0.6675573368960143,
+          "false_boxes_per_frame_absent_prompts": 0.09280190362879238
+        },
+        {
+          "threshold": 0.48,
+          "recall": 0.3550287557862253,
+          "precision": 0.6993644653219121,
+          "false_boxes_per_frame_absent_prompts": 0.04878048780487805
+        },
+        {
+          "threshold": 0.5,
+          "recall": 0.303548884836583,
+          "precision": 0.7165562913907285,
+          "false_boxes_per_frame_absent_prompts": 0.03331350386674598
+        },
+        {
+          "threshold": 0.52,
+          "recall": 0.22611867022022725,
+          "precision": 0.7330604820372897,
+          "false_boxes_per_frame_absent_prompts": 0.016954193932183226
+        },
+        {
+          "threshold": 0.54,
+          "recall": 0.17534015991022583,
+          "precision": 0.7348618459729571,
+          "false_boxes_per_frame_absent_prompts": 0.006841165972635336
+        },
+        {
+          "threshold": 0.56,
+          "recall": 0.14083321643989338,
+          "precision": 0.737151248164464,
+          "false_boxes_per_frame_absent_prompts": 0.003271861986912552
+        },
+        {
+          "threshold": 0.58,
+          "recall": 0.09748912891008557,
+          "precision": 0.7370095440084835,
+          "false_boxes_per_frame_absent_prompts": 0.000892325996430696
+        },
+        {
+          "threshold": 0.6,
+          "recall": 0.0820591948379857,
+          "precision": 0.7442748091603053,
+          "false_boxes_per_frame_absent_prompts": 0.000594883997620464
+        },
+        {
+          "threshold": 0.62,
+          "recall": 0.0624210969280404,
+          "precision": 0.7453936348408711,
+          "false_boxes_per_frame_absent_prompts": 0.000297441998810232
+        },
+        {
+          "threshold": 0.64,
+          "recall": 0.045448169448730535,
+          "precision": 0.7448275862068966,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.66,
+          "recall": 0.03745265815682424,
+          "precision": 0.7784256559766763,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.68,
+          "recall": 0.026511432178426147,
+          "precision": 0.7651821862348178,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.7,
+          "recall": 0.021321363445083463,
+          "precision": 0.7638190954773869,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.72,
+          "recall": 0.017253471735166222,
+          "precision": 0.7987012987012987,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.74,
+          "recall": 0.01472857343245897,
+          "precision": 0.8203125,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.76,
+          "recall": 0.011642586618038995,
+          "precision": 0.8645833333333334,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.78,
+          "recall": 0.007434422780193576,
+          "precision": 0.9636363636363636,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.8,
+          "recall": 0.005470612989199046,
+          "precision": 0.975,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        }
+      ],
+      "at_threshold_at_p0": {
+        "recall": 0.656052742320101,
+        "precision": 0.39865325605182406,
+        "false_boxes_per_frame_absent_prompts": 0.7108863771564545
+      },
+      "recall_at_p0_delta_vs_reference": {
+        "delta": 0.13676532472997616,
+        "ci95": [
+          -0.08152418159303278,
+          0.41351191874411114
+        ],
+        "resamples": 10000,
+        "seed": 0
+      },
+      "rule": {
+        "point_delta_at_least_0.030": true,
+        "interval_above_zero": false,
+        "absent_prompts_ok": false,
+        "memory_ok": true
+      },
+      "winner": false
+    },
+    "llmdet_tiny": {
+      "runtime": "PyTorch FP32 weights, BF16 autocast, eager",
+      "model": {
+        "model": "iSEE-Laboratory/llmdet_tiny",
+        "revision": "d05199165a19320a9236396e20fca0a5e065189c",
+        "license": "Apache-2.0"
+      },
+      "latency_ground_ms": {
+        "p50": 243.79,
+        "p95": 270.5,
+        "mean": 245.6,
+        "calls": 3362,
+        "note": "one pass, detectors run one after another, not interleaved"
+      },
+      "memory_mb": {
+        "torch_peak_allocated": 1978.2,
+        "device_in_use_increase": 2984.0
+      },
+      "recall_at_p0": 0.6089,
+      "threshold_at_p0": 0.373,
+      "recall_at_precision": {
+        "0.3": 0.7058,
+        "0.4": 0.605,
+        "0.5": 0.5043,
+        "0.6": 0.4036,
+        "0.7": 0.0206
+      },
+      "max_recall_at_score_floor": 0.869,
+      "curve": [
+        {
+          "threshold": 0.02,
+          "recall": 0.8689858325150792,
+          "precision": 0.046066329565734684,
+          "false_boxes_per_frame_absent_prompts": 40.0
+        },
+        {
+          "threshold": 0.04,
+          "recall": 0.8689858325150792,
+          "precision": 0.046066329565734684,
+          "false_boxes_per_frame_absent_prompts": 39.99881023200476
+        },
+        {
+          "threshold": 0.06,
+          "recall": 0.8689858325150792,
+          "precision": 0.04606941273583152,
+          "false_boxes_per_frame_absent_prompts": 39.99643069601428
+        },
+        {
+          "threshold": 0.08,
+          "recall": 0.8689858325150792,
+          "precision": 0.046082777910021425,
+          "false_boxes_per_frame_absent_prompts": 39.94199881023201
+        },
+        {
+          "threshold": 0.1,
+          "recall": 0.8688455603871511,
+          "precision": 0.046393181086202634,
+          "false_boxes_per_frame_absent_prompts": 38.99881023200476
+        },
+        {
+          "threshold": 0.12,
+          "recall": 0.8678636554916538,
+          "precision": 0.049008657905784875,
+          "false_boxes_per_frame_absent_prompts": 35.64753123140987
+        },
+        {
+          "threshold": 0.14,
+          "recall": 0.8661803899565157,
+          "precision": 0.05866927630141281,
+          "false_boxes_per_frame_absent_prompts": 29.710886377156456
+        },
+        {
+          "threshold": 0.16,
+          "recall": 0.8622527703745266,
+          "precision": 0.07620877758492438,
+          "false_boxes_per_frame_absent_prompts": 22.483045806067818
+        },
+        {
+          "threshold": 0.18,
+          "recall": 0.8570627016411839,
+          "precision": 0.09837226900227013,
+          "false_boxes_per_frame_absent_prompts": 15.65288518738846
+        },
+        {
+          "threshold": 0.2,
+          "recall": 0.8525739935474821,
+          "precision": 0.12445991604382103,
+          "false_boxes_per_frame_absent_prompts": 10.851576442593695
+        },
+        {
+          "threshold": 0.22,
+          "recall": 0.8454201150231448,
+          "precision": 0.15137510988320985,
+          "false_boxes_per_frame_absent_prompts": 8.010410469958359
+        },
+        {
+          "threshold": 0.24,
+          "recall": 0.8311123579744705,
+          "precision": 0.18235257909639296,
+          "false_boxes_per_frame_absent_prompts": 5.89708506841166
+        },
+        {
+          "threshold": 0.26,
+          "recall": 0.811333987936597,
+          "precision": 0.2085752407053478,
+          "false_boxes_per_frame_absent_prompts": 4.626115407495538
+        },
+        {
+          "threshold": 0.28,
+          "recall": 0.7820171131996072,
+          "precision": 0.23348829417431,
+          "false_boxes_per_frame_absent_prompts": 3.7034503271861987
+        },
+        {
+          "threshold": 0.3,
+          "recall": 0.7521391499509048,
+          "precision": 0.26194430874450414,
+          "false_boxes_per_frame_absent_prompts": 2.9779892920880426
+        },
+        {
+          "threshold": 0.32,
+          "recall": 0.7159489409454342,
+          "precision": 0.2930638493339458,
+          "false_boxes_per_frame_absent_prompts": 2.3816180844735277
+        },
+        {
+          "threshold": 0.34,
+          "recall": 0.6761116566138309,
+          "precision": 0.32975302729698297,
+          "false_boxes_per_frame_absent_prompts": 1.9428911362284353
+        },
+        {
+          "threshold": 0.36,
+          "recall": 0.6341702903633049,
+          "precision": 0.3715483234714004,
+          "false_boxes_per_frame_absent_prompts": 1.5734681737061273
+        },
+        {
+          "threshold": 0.38,
+          "recall": 0.5930705568803478,
+          "precision": 0.4141443824076795,
+          "false_boxes_per_frame_absent_prompts": 1.287328970850684
+        },
+        {
+          "threshold": 0.4,
+          "recall": 0.5386449712442137,
+          "precision": 0.4722085587801279,
+          "false_boxes_per_frame_absent_prompts": 0.9803688280785247
+        },
+        {
+          "threshold": 0.42,
+          "recall": 0.5042782999018095,
+          "precision": 0.5140120102945381,
+          "false_boxes_per_frame_absent_prompts": 0.8239143367043427
+        },
+        {
+          "threshold": 0.44,
+          "recall": 0.44816944873053727,
+          "precision": 0.5681009957325747,
+          "false_boxes_per_frame_absent_prompts": 0.6698393813206425
+        },
+        {
+          "threshold": 0.46,
+          "recall": 0.4035629120493758,
+          "precision": 0.6083738633960668,
+          "false_boxes_per_frame_absent_prompts": 0.5776323616894705
+        },
+        {
+          "threshold": 0.48,
+          "recall": 0.32515079253752277,
+          "precision": 0.6424611973392461,
+          "false_boxes_per_frame_absent_prompts": 0.4646044021415824
+        },
+        {
+          "threshold": 0.5,
+          "recall": 0.2829288820311404,
+          "precision": 0.6512754278333871,
+          "false_boxes_per_frame_absent_prompts": 0.4080904223676383
+        },
+        {
+          "threshold": 0.52,
+          "recall": 0.21363445083461916,
+          "precision": 0.6550537634408602,
+          "false_boxes_per_frame_absent_prompts": 0.3262938726948245
+        },
+        {
+          "threshold": 0.54,
+          "recall": 0.15261607518586057,
+          "precision": 0.651497005988024,
+          "false_boxes_per_frame_absent_prompts": 0.23527662105889352
+        },
+        {
+          "threshold": 0.56,
+          "recall": 0.1241408332164399,
+          "precision": 0.6427015250544662,
+          "false_boxes_per_frame_absent_prompts": 0.19214753123140987
+        },
+        {
+          "threshold": 0.58,
+          "recall": 0.09300042081638378,
+          "precision": 0.6231203007518797,
+          "false_boxes_per_frame_absent_prompts": 0.14485425342058297
+        },
+        {
+          "threshold": 0.6,
+          "recall": 0.07448449992986393,
+          "precision": 0.6110471806674338,
+          "false_boxes_per_frame_absent_prompts": 0.11094586555621654
+        },
+        {
+          "threshold": 0.62,
+          "recall": 0.05414504138027774,
+          "precision": 0.6088328075709779,
+          "false_boxes_per_frame_absent_prompts": 0.05919095776323617
+        },
+        {
+          "threshold": 0.64,
+          "recall": 0.04306354327395147,
+          "precision": 0.614,
+          "false_boxes_per_frame_absent_prompts": 0.031231409875074362
+        },
+        {
+          "threshold": 0.66,
+          "recall": 0.030579323888343387,
+          "precision": 0.6193181818181818,
+          "false_boxes_per_frame_absent_prompts": 0.01189767995240928
+        },
+        {
+          "threshold": 0.68,
+          "recall": 0.02300462898022163,
+          "precision": 0.6748971193415638,
+          "false_boxes_per_frame_absent_prompts": 0.006246281975014872
+        },
+        {
+          "threshold": 0.7,
+          "recall": 0.01697292747930986,
+          "precision": 0.7076023391812866,
+          "false_boxes_per_frame_absent_prompts": 0.000594883997620464
+        },
+        {
+          "threshold": 0.72,
+          "recall": 0.011221770234254453,
+          "precision": 0.7079646017699115,
+          "false_boxes_per_frame_absent_prompts": 0.000297441998810232
+        },
+        {
+          "threshold": 0.74,
+          "recall": 0.0070136063964090336,
+          "precision": 0.7936507936507936,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.76,
+          "recall": 0.005610885117127227,
+          "precision": 0.8695652173913043,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.78,
+          "recall": 0.00420816383784542,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        },
+        {
+          "threshold": 0.8,
+          "recall": 0.0015429934072099874,
+          "precision": 1.0,
+          "false_boxes_per_frame_absent_prompts": 0.0
+        }
+      ],
+      "at_threshold_at_p0": {
+        "recall": 0.6089213073362323,
+        "precision": 0.398329968801615,
+        "false_boxes_per_frame_absent_prompts": 1.3935157644259368
+      },
+      "recall_at_p0_delta_vs_reference": {
+        "delta": 0.08963388974610742,
+        "ci95": [
+          -0.15749403035363746,
+          0.3874609798603488
+        ],
+        "resamples": 10000,
+        "seed": 0
+      },
+      "rule": {
+        "point_delta_at_least_0.030": true,
+        "interval_above_zero": false,
+        "absent_prompts_ok": false,
+        "memory_ok": true
+      },
+      "winner": false
+    }
+  }
+}
