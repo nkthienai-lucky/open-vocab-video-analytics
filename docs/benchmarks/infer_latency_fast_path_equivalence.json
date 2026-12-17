@@ -1,0 +1,99 @@
+{
+  "benchmark": "Owlv2Adapter.ground() latency, interleaved arms",
+  "provenance": {
+    "harness": {
+      "sha": "bf783ba4c69d589c554c145367049e6814e6347e",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "bf783ba4c69d589c554c145367049e6814e6347e",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "torch": "2.11.0+cu128"
+  },
+  "protocol": {
+    "frames": 3362,
+    "videos": "50 dev videos of split_recall.json, evenly spaced frames",
+    "prompts": 15,
+    "score_threshold": 0.18,
+    "repeats": 3,
+    "summary": "median over repeats",
+    "arms": {
+      "unoptimized": {
+        "engine": "owlv2_vision_fp16.engine"
+      },
+      "fast_path": {
+        "engine": "owlv2_vision_fp16.engine",
+        "adapter": {
+          "fast_path": true
+        }
+      }
+    }
+  },
+  "summary": {
+    "unoptimized": {
+      "p50_ms": 23.512,
+      "p95_ms": 24.281,
+      "mean_ms": 23.547
+    },
+    "fast_path": {
+      "p50_ms": 21.624,
+      "p95_ms": 22.164,
+      "mean_ms": 21.678
+    }
+  },
+  "runs": {
+    "unoptimized": [
+      {
+        "p50_ms": 23.434,
+        "p95_ms": 24.188,
+        "mean_ms": 23.461
+      },
+      {
+        "p50_ms": 23.512,
+        "p95_ms": 24.29,
+        "mean_ms": 23.547
+      },
+      {
+        "p50_ms": 23.533,
+        "p95_ms": 24.281,
+        "mean_ms": 23.568
+      }
+    ],
+    "fast_path": [
+      {
+        "p50_ms": 21.556,
+        "p95_ms": 22.073,
+        "mean_ms": 21.598
+      },
+      {
+        "p50_ms": 21.624,
+        "p95_ms": 22.164,
+        "mean_ms": 21.678
+      },
+      {
+        "p50_ms": 21.653,
+        "p95_ms": 22.182,
+        "mean_ms": 21.71
+      }
+    ]
+  },
+  "outputs_vs_first_arm": {
+    "fast_path": {
+      "frames": 3362,
+      "frames_bitwise_identical": 3362,
+      "frames_with_same_labels_in_same_order": 3362,
+      "max_abs_score_diff_on_those_frames": 0.0,
+      "max_abs_box_diff_px_on_those_frames": 0.0,
+      "detections": {
+        "reference": 9331,
+        "arm": 9331
+      }
+    }
+  }
+}
