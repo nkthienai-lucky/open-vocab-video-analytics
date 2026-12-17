@@ -146,7 +146,8 @@ def run(args: argparse.Namespace) -> None:
     vocabulary = tuple(common.load_queries()["index_vocabulary"])
     if missing:
         # One cache per shard: SQLite files are not shared between concurrent writers.
-        tag = "" if args.shard is None else "." + args.shard.replace("/", "of")
+        shard = "" if args.shard is None else "." + args.shard.replace("/", "of")
+        tag = f".{args.arm}.{mode}.{args.split}{shard}"
         cache_dir = args.checkpoint_root or common.CACHE_DIR
         grounder = common.CachedGrounder(
             kwargs={"cpu_edge_arm": args.arm, "model": fingerprint, "score_map": anchors},
