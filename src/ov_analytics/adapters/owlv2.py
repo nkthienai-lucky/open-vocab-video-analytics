@@ -465,7 +465,7 @@ class Owlv2Adapter:
         use_fast_preprocess: bool = True,
         strip_leading_article: bool = False,
         compute_objectness: bool = False,
-        fast_path: bool = False,
+        fast_path: bool = True,
         box_precision: Literal["model", "fp32"] = "model",
     ) -> None:
         if (

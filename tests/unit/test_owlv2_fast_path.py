@@ -137,4 +137,4 @@ def test_out_of_memory_is_not_mistaken_for_a_capture_failure(
 
 def test_fp32_boxes_need_the_fast_path() -> None:
     with pytest.raises(ValueError, match="fast path only"):
-        Owlv2Adapter(box_precision="fp32")
+        Owlv2Adapter(box_precision="fp32", fast_path=False)
