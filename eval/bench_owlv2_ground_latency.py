@@ -3,7 +3,7 @@
 Every arm sees the same preloaded DAVIS dev frames. Arms are interleaved frame by frame and their
 order rotates, so clock and thermal drift hit all of them alike. Outputs of the first repeat are
 compared against the first arm: same detections in the same order, and if so how far apart their
-scores and boxes are.
+scores and boxes are. An arm with `"rev"` runs `adapters/owlv2.py` as committed at that revision.
 
     PYTHONPATH=src:. python -m eval.bench_owlv2_ground_latency --out <new.json> \
         --arm base='{"engine": "owlv2_vision_fp16.engine"}' \
@@ -78,7 +78,9 @@ def compare_outputs(
 
 def build_adapter(spec: dict[str, Any]) -> Any:
     runner = owlv2.open_owlv2_vision_runner(MODELS / str(spec["engine"]))
-    adapter = owlv2.Owlv2Adapter(vision_runner=runner, **dict(spec.get("adapter", {})))
+    revision = spec.get("rev")
+    module: Any = owlv2 if revision is None else common.owlv2_module_at(str(revision))
+    adapter = module.Owlv2Adapter(vision_runner=runner, **dict(spec.get("adapter", {})))
     adapter.load()
     return adapter
 
