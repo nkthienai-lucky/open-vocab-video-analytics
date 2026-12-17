@@ -1,0 +1,275 @@
+{
+  "description": "Training images of the CPU edge student. No other image is used to train it or to calibrate its quantisation.",
+  "images": {
+    "source": "COCO 2017 train split, http://images.cocodataset.org/train2017/",
+    "licence_filter": {
+      "4": "Attribution License (CC BY 2.0)",
+      "5": "Attribution-ShareAlike License (CC BY-SA 2.0)",
+      "7": "No known copyright restrictions",
+      "8": "United States Government Work"
+    },
+    "count_by_licence_before_duplicate_check": {
+      "Attribution License (CC BY 2.0)": 19470,
+      "No known copyright restrictions": 465,
+      "Attribution-ShareAlike License (CC BY-SA 2.0)": 10901
+    },
+    "count": 30784,
+    "ids_file": "manifest_image_ids.txt",
+    "ids_sha256": "2a5af99fe5dc4c17121ee4755784de55f592f51619359cd8a4f7df326b4a7099"
+  },
+  "annotations": [
+    {
+      "name": "COCO 2017 instances (train)",
+      "url": "http://images.cocodataset.org/annotations/annotations_trainval2017.zip",
+      "licence": "CC BY 4.0",
+      "file": "instances_train2017.json",
+      "sha256": "610fce4944abdeb15354cc765333805529359d12d88f2f711393ca586901d01d"
+    },
+    {
+      "name": "LVIS v1 (train)",
+      "url": "https://dl.fbaipublicfiles.com/LVIS/lvis_v1_train.json.zip",
+      "licence": "CC BY 4.0",
+      "file": "lvis_v1_train.json",
+      "sha256": "3741bead824ff960d4f3780a33988588289a58fa3505ee8a6fb7d6a7b1629487"
+    }
+  ],
+  "exclusion": {
+    "rule": "no DAVIS frame and no near-duplicate of one, from any of the DAVIS-2017 trainval sequences (dev, test and excluded of split_recall.json)",
+    "method": "64-bit difference hash (9x8 grayscale, INTER_AREA) of every candidate image against every DAVIS frame; an image is dropped if the smallest Hamming distance is <= 6",
+    "davis_frames_compared": 6208,
+    "davis_sequences_compared": 90,
+    "max_duplicate_hamming": 6,
+    "dropped": [
+      {
+        "image_id": 30589,
+        "min_hamming": 3
+      },
+      {
+        "image_id": 38798,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 55119,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 58965,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 78200,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 81406,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 102460,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 121649,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 129310,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 136780,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 141996,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 159971,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 166504,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 167692,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 182243,
+        "min_hamming": 3
+      },
+      {
+        "image_id": 195974,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 205693,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 215174,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 221317,
+        "min_hamming": 4
+      },
+      {
+        "image_id": 234378,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 249791,
+        "min_hamming": 4
+      },
+      {
+        "image_id": 266655,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 280271,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 280988,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 292009,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 302579,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 313803,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 314996,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 341718,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 352850,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 357471,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 366812,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 369482,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 379567,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 400264,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 404546,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 423187,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 430522,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 430529,
+        "min_hamming": 4
+      },
+      {
+        "image_id": 440286,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 440675,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 464605,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 470960,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 474568,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 475674,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 482062,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 520736,
+        "min_hamming": 4
+      },
+      {
+        "image_id": 521482,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 543480,
+        "min_hamming": 5
+      },
+      {
+        "image_id": 561369,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 566979,
+        "min_hamming": 6
+      },
+      {
+        "image_id": 568417,
+        "min_hamming": 5
+      }
+    ],
+    "min_hamming_histogram": {
+      "3": 2,
+      "4": 4,
+      "5": 12,
+      "6": 34,
+      "7": 93,
+      "8": 166,
+      "9": 324,
+      "10": 479,
+      "11": 834,
+      "12": 1291,
+      "13": 2045,
+      "14": 3041,
+      "15": 4120,
+      "16": 5238,
+      "17": 5471,
+      "18": 4459,
+      "19": 2397,
+      "20": 719,
+      "21": 101,
+      "22": 6
+    }
+  }
+}
