@@ -1,0 +1,203 @@
+{
+  "benchmark": "CPU edge paced stream through HotPathPipeline",
+  "provenance": {
+    "harness": {
+      "sha": "1bab87db5f541059cf349046481e4dbc4c540920",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "1bab87db5f541059cf349046481e4dbc4c540920",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "cpu": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz",
+    "logical_cpus": 16,
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "load_average_before": 0.98,
+    "CUDA_VISIBLE_DEVICES": ""
+  },
+  "protocol": {
+    "frames": "dev videos in name order, concatenated, 1800 frames, preloaded",
+    "offered_fps": 30.0,
+    "pipeline": "PipelineConfig.for_cpu_edge, rust tracker",
+    "motion_gate": "disabled (capacity)",
+    "embedding": "async, SigLIP 2 vision on OpenVINO CPU FP32",
+    "prompts": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "detections_per_second": "detector results applied to the tracker / wall seconds",
+    "repeats": 3,
+    "summary": "median over repeats"
+  },
+  "arms": {
+    "owlvit768_shipped": {
+      "description": "owlvit-base-patch32 768x768 OpenVINO FP32, prompts as the pipeline passes them",
+      "model_fingerprint": "14c43d8d5fd6b523918e4b6e0a3f9f4cb6aab6759c15e65ca11bfae585139331",
+      "inference_threads": 8,
+      "score_map": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.144,
+          0.18
+        ],
+        [
+          0.297,
+          0.3
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "stream_fps_processed": 30.0,
+      "detections_per_second": 2.37,
+      "detection_age_frames_p50": 13.0,
+      "detection_age_frames_p95": 21.0,
+      "frame_compute_ms_p50": 5.13,
+      "frame_compute_ms_p95": 15.28,
+      "repeats": [
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 149,
+          "detections_per_second": 2.48,
+          "detection_age_frames_p50": 13.0,
+          "detection_age_frames_p95": 21.0,
+          "frame_compute_ms_p50": 5.02,
+          "frame_compute_ms_p95": 16.06,
+          "frame_lateness_ms_p95": 0.16,
+          "embeddings_indexed": 122,
+          "embed_jobs_dropped": 0,
+          "embed_queue_drained": true
+        },
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 142,
+          "detections_per_second": 2.37,
+          "detection_age_frames_p50": 13.0,
+          "detection_age_frames_p95": 20.94999999999999,
+          "frame_compute_ms_p50": 5.2,
+          "frame_compute_ms_p95": 15.28,
+          "frame_lateness_ms_p95": 0.16,
+          "embeddings_indexed": 119,
+          "embed_jobs_dropped": 0,
+          "embed_queue_drained": true
+        },
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 140,
+          "detections_per_second": 2.33,
+          "detection_age_frames_p50": 13.5,
+          "detection_age_frames_p95": 21.0,
+          "frame_compute_ms_p50": 5.13,
+          "frame_compute_ms_p95": 15.12,
+          "frame_lateness_ms_p95": 0.16,
+          "embeddings_indexed": 118,
+          "embed_jobs_dropped": 0,
+          "embed_queue_drained": true
+        }
+      ]
+    },
+    "dfine_n_text_512": {
+      "description": "text-conditioned D-FINE-N student (dfine_n_text) 512x512 OpenVINO FP32",
+      "model_fingerprint": "5b8f577a575456d6db38156175083cf4abc4a79ddcef9b4857746d3a790c2eb0",
+      "inference_threads": 8,
+      "score_map": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.541,
+          0.18
+        ],
+        [
+          0.802,
+          0.3
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "stream_fps_processed": 30.0,
+      "detections_per_second": 13.43,
+      "detection_age_frames_p50": 2.0,
+      "detection_age_frames_p95": 5.0,
+      "frame_compute_ms_p50": 6.09,
+      "frame_compute_ms_p95": 29.2,
+      "repeats": [
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 803,
+          "detections_per_second": 13.38,
+          "detection_age_frames_p50": 2.0,
+          "detection_age_frames_p95": 5.0,
+          "frame_compute_ms_p50": 5.75,
+          "frame_compute_ms_p95": 29.2,
+          "frame_lateness_ms_p95": 0.36,
+          "embeddings_indexed": 284,
+          "embed_jobs_dropped": 157,
+          "embed_queue_drained": true
+        },
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 806,
+          "detections_per_second": 13.43,
+          "detection_age_frames_p50": 2.0,
+          "detection_age_frames_p95": 5.0,
+          "frame_compute_ms_p50": 6.49,
+          "frame_compute_ms_p95": 30.0,
+          "frame_lateness_ms_p95": 0.34,
+          "embeddings_indexed": 284,
+          "embed_jobs_dropped": 150,
+          "embed_queue_drained": true
+        },
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 817,
+          "detections_per_second": 13.62,
+          "detection_age_frames_p50": 2.0,
+          "detection_age_frames_p95": 5.0,
+          "frame_compute_ms_p50": 6.09,
+          "frame_compute_ms_p95": 26.97,
+          "frame_lateness_ms_p95": 0.25,
+          "embeddings_indexed": 283,
+          "embed_jobs_dropped": 163,
+          "embed_queue_drained": true
+        }
+      ]
+    }
+  }
+}
