@@ -1,0 +1,724 @@
+{
+  "benchmark": "davis2017-trainval CPU edge tracking, fixed detection lag",
+  "arm": "dfine_n_text_512",
+  "description": "text-conditioned D-FINE-N student (dfine_n_text) 512x512 OpenVINO FP32",
+  "model_fingerprint": "5b8f577a575456d6db38156175083cf4abc4a79ddcef9b4857746d3a790c2eb0",
+  "split": "test",
+  "provenance": {
+    "harness": {
+      "sha": "30931980704a6d333dc97e0b3199dc78b8d07097",
+      "dirty": true
+    },
+    "ov_analytics": {
+      "sha": "30931980704a6d333dc97e0b3199dc78b8d07097",
+      "dirty": true
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "vocabulary": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab, sync embedding",
+    "overrides": {
+      "keyframe_interval": 2
+    },
+    "score_map": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.541,
+        0.18
+      ],
+      [
+        0.802,
+        0.3
+      ],
+      [
+        1.0,
+        1.0
+      ]
+    ],
+    "lag": "L=0 sync grounding; L>0 async path, detections delivered L frames late",
+    "matching": "class-agnostic CLEAR MOT matching at IoU >= 0.5",
+    "ci": "95% percentile bootstrap, 10000 resamples of sequences, seed 0",
+    "execution": "not timed; videos may be sharded over processes"
+  },
+  "lags": {
+    "0": {
+      "sequences": 28,
+      "frames": 1962,
+      "gt_boxes": 4841,
+      "true_positives": 2757,
+      "false_positives": 624,
+      "id_switches": 16,
+      "recall": {
+        "value": 0.5695,
+        "ci95": [
+          0.5055,
+          0.6383
+        ]
+      },
+      "precision": {
+        "value": 0.8154,
+        "ci95": [
+          0.7091,
+          0.9188
+        ]
+      },
+      "f1": {
+        "value": 0.6706,
+        "ci95": [
+          0.6142,
+          0.7241
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.318,
+        "ci95": [
+          0.1147,
+          0.5774
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 3.3051,
+        "ci95": [
+          1.5855,
+          4.9979
+        ]
+      },
+      "mota": {
+        "value": 0.4373,
+        "ci95": [
+          0.3275,
+          0.5267
+        ]
+      },
+      "per_sequence": {
+        "boxing-fisheye": {
+          "frames": 87,
+          "gt": 261,
+          "tp": 192,
+          "fp": 12,
+          "id_switches": 2
+        },
+        "cat-girl": {
+          "frames": 89,
+          "gt": 178,
+          "tp": 89,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "color-run": {
+          "frames": 84,
+          "gt": 217,
+          "tp": 81,
+          "fp": 41,
+          "id_switches": 1
+        },
+        "crossing": {
+          "frames": 52,
+          "gt": 156,
+          "tp": 104,
+          "fp": 44,
+          "id_switches": 0
+        },
+        "disc-jockey": {
+          "frames": 76,
+          "gt": 223,
+          "tp": 75,
+          "fp": 1,
+          "id_switches": 0
+        },
+        "drone": {
+          "frames": 91,
+          "gt": 298,
+          "tp": 106,
+          "fp": 2,
+          "id_switches": 2
+        },
+        "flamingo": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 62,
+          "fp": 94,
+          "id_switches": 0
+        },
+        "hike": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 80,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "kid-football": {
+          "frames": 68,
+          "gt": 130,
+          "tp": 68,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "lady-running": {
+          "frames": 65,
+          "gt": 112,
+          "tp": 65,
+          "fp": 185,
+          "id_switches": 0
+        },
+        "lindy-hop": {
+          "frames": 73,
+          "gt": 567,
+          "tp": 387,
+          "fp": 126,
+          "id_switches": 3
+        },
+        "longboard": {
+          "frames": 52,
+          "gt": 222,
+          "tp": 118,
+          "fp": 2,
+          "id_switches": 0
+        },
+        "lucia": {
+          "frames": 70,
+          "gt": 70,
+          "tp": 70,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "mallard-fly": {
+          "frames": 70,
+          "gt": 70,
+          "tp": 54,
+          "fp": 4,
+          "id_switches": 0
+        },
+        "mallard-water": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 79,
+          "fp": 1,
+          "id_switches": 0
+        },
+        "night-race": {
+          "frames": 46,
+          "gt": 83,
+          "tp": 64,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "rallye": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 4,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "rollerblade": {
+          "frames": 35,
+          "gt": 35,
+          "tp": 35,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "schoolgirls": {
+          "frames": 80,
+          "gt": 560,
+          "tp": 278,
+          "fp": 14,
+          "id_switches": 2
+        },
+        "skate-park": {
+          "frames": 80,
+          "gt": 147,
+          "tp": 71,
+          "fp": 59,
+          "id_switches": 0
+        },
+        "snowboard": {
+          "frames": 66,
+          "gt": 132,
+          "tp": 66,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "stroller": {
+          "frames": 91,
+          "gt": 182,
+          "tp": 91,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "stunt": {
+          "frames": 71,
+          "gt": 142,
+          "tp": 70,
+          "fp": 1,
+          "id_switches": 0
+        },
+        "swing": {
+          "frames": 60,
+          "gt": 180,
+          "tp": 60,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "tennis": {
+          "frames": 70,
+          "gt": 152,
+          "tp": 70,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "tuk-tuk": {
+          "frames": 59,
+          "gt": 177,
+          "tp": 155,
+          "fp": 37,
+          "id_switches": 2
+        },
+        "upside-down": {
+          "frames": 65,
+          "gt": 130,
+          "tp": 76,
+          "fp": 0,
+          "id_switches": 3
+        },
+        "walking": {
+          "frames": 72,
+          "gt": 127,
+          "tp": 87,
+          "fp": 1,
+          "id_switches": 1
+        }
+      }
+    },
+    "1": {
+      "sequences": 28,
+      "frames": 1962,
+      "gt_boxes": 4841,
+      "true_positives": 2727,
+      "false_positives": 639,
+      "id_switches": 12,
+      "recall": {
+        "value": 0.5633,
+        "ci95": [
+          0.4992,
+          0.6312
+        ]
+      },
+      "precision": {
+        "value": 0.8102,
+        "ci95": [
+          0.7065,
+          0.9097
+        ]
+      },
+      "f1": {
+        "value": 0.6646,
+        "ci95": [
+          0.6071,
+          0.7181
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.3257,
+        "ci95": [
+          0.1276,
+          0.576
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 2.4788,
+        "ci95": [
+          1.1402,
+          3.669
+        ]
+      },
+      "mota": {
+        "value": 0.4288,
+        "ci95": [
+          0.317,
+          0.5168
+        ]
+      },
+      "per_sequence": {
+        "boxing-fisheye": {
+          "frames": 87,
+          "gt": 261,
+          "tp": 192,
+          "fp": 13,
+          "id_switches": 2
+        },
+        "cat-girl": {
+          "frames": 89,
+          "gt": 178,
+          "tp": 89,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "color-run": {
+          "frames": 84,
+          "gt": 217,
+          "tp": 78,
+          "fp": 45,
+          "id_switches": 1
+        },
+        "crossing": {
+          "frames": 52,
+          "gt": 156,
+          "tp": 104,
+          "fp": 42,
+          "id_switches": 0
+        },
+        "disc-jockey": {
+          "frames": 76,
+          "gt": 223,
+          "tp": 75,
+          "fp": 1,
+          "id_switches": 0
+        },
+        "drone": {
+          "frames": 91,
+          "gt": 298,
+          "tp": 104,
+          "fp": 10,
+          "id_switches": 2
+        },
+        "flamingo": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 61,
+          "fp": 93,
+          "id_switches": 0
+        },
+        "hike": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 80,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "kid-football": {
+          "frames": 68,
+          "gt": 130,
+          "tp": 68,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "lady-running": {
+          "frames": 65,
+          "gt": 112,
+          "tp": 65,
+          "fp": 179,
+          "id_switches": 0
+        },
+        "lindy-hop": {
+          "frames": 73,
+          "gt": 567,
+          "tp": 384,
+          "fp": 124,
+          "id_switches": 2
+        },
+        "longboard": {
+          "frames": 52,
+          "gt": 222,
+          "tp": 117,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "lucia": {
+          "frames": 70,
+          "gt": 70,
+          "tp": 70,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "mallard-fly": {
+          "frames": 70,
+          "gt": 70,
+          "tp": 40,
+          "fp": 19,
+          "id_switches": 0
+        },
+        "mallard-water": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 78,
+          "fp": 2,
+          "id_switches": 0
+        },
+        "night-race": {
+          "frames": 46,
+          "gt": 83,
+          "tp": 65,
+          "fp": 1,
+          "id_switches": 0
+        },
+        "rallye": {
+          "frames": 50,
+          "gt": 50,
+          "tp": 4,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "rollerblade": {
+          "frames": 35,
+          "gt": 35,
+          "tp": 35,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "schoolgirls": {
+          "frames": 80,
+          "gt": 560,
+          "tp": 279,
+          "fp": 14,
+          "id_switches": 2
+        },
+        "skate-park": {
+          "frames": 80,
+          "gt": 147,
+          "tp": 68,
+          "fp": 60,
+          "id_switches": 0
+        },
+        "snowboard": {
+          "frames": 66,
+          "gt": 132,
+          "tp": 66,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "stroller": {
+          "frames": 91,
+          "gt": 182,
+          "tp": 91,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "stunt": {
+          "frames": 71,
+          "gt": 142,
+          "tp": 69,
+          "fp": 2,
+          "id_switches": 0
+        },
+        "swing": {
+          "frames": 60,
+          "gt": 180,
+          "tp": 60,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "tennis": {
+          "frames": 70,
+          "gt": 152,
+          "tp": 70,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "tuk-tuk": {
+          "frames": 59,
+          "gt": 177,
+          "tp": 153,
+          "fp": 32,
+          "id_switches": 2
+        },
+        "upside-down": {
+          "frames": 65,
+          "gt": 130,
+          "tp": 77,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "walking": {
+          "frames": 72,
+          "gt": 127,
+          "tp": 85,
+          "fp": 2,
+          "id_switches": 1
+        }
+      }
+    }
+  },
+  "absent_prompts": {
+    "vocabulary": [
+      "an elephant",
+      "a giraffe",
+      "a zebra",
+      "a penguin",
+      "a piano",
+      "a violin",
+      "a refrigerator",
+      "a microwave oven",
+      "a pizza",
+      "a submarine"
+    ],
+    "lag": 0,
+    "frames": 1962,
+    "false_boxes": 0,
+    "false_boxes_per_frame": 0.0,
+    "false_tracks": 0,
+    "videos_with_a_false_track": 0,
+    "per_sequence": {
+      "boxing-fisheye": {
+        "frames": 87,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "cat-girl": {
+        "frames": 89,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "color-run": {
+        "frames": 84,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "crossing": {
+        "frames": 52,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "disc-jockey": {
+        "frames": 76,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "drone": {
+        "frames": 91,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "flamingo": {
+        "frames": 80,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "hike": {
+        "frames": 80,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "kid-football": {
+        "frames": 68,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "lady-running": {
+        "frames": 65,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "lindy-hop": {
+        "frames": 73,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "longboard": {
+        "frames": 52,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "lucia": {
+        "frames": 70,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "mallard-fly": {
+        "frames": 70,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "mallard-water": {
+        "frames": 80,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "night-race": {
+        "frames": 46,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "rallye": {
+        "frames": 50,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "rollerblade": {
+        "frames": 35,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "schoolgirls": {
+        "frames": 80,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "skate-park": {
+        "frames": 80,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "snowboard": {
+        "frames": 66,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "stroller": {
+        "frames": 91,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "stunt": {
+        "frames": 71,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "swing": {
+        "frames": 60,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "tennis": {
+        "frames": 70,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "tuk-tuk": {
+        "frames": 59,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "upside-down": {
+        "frames": 65,
+        "boxes": 0,
+        "tracks": 0
+      },
+      "walking": {
+        "frames": 72,
+        "boxes": 0,
+        "tracks": 0
+      }
+    }
+  }
+}
