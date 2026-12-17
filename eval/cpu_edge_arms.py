@@ -15,7 +15,10 @@ from typing import Any
 import numpy as np
 
 from eval import davis_quality_common as common
-from ov_analytics.adapters.edge_grounder import EdgeOpenVocabAdapter
+from ov_analytics.adapters.edge_grounder import (
+    CompiledPromptCpuGrounder,
+    EdgeOpenVocabAdapter,
+)
 from ov_analytics.runtime import OpenVinoMultiTensorRunner
 from ov_analytics.schemas import OpenVocabDetection
 
@@ -138,6 +141,32 @@ _ARMS: dict[str, Callable[[], Arm]] = {
         CARD,
     ),
 }
+
+
+def _omdet_arm(description: str, suffix: str) -> Arm:
+    root = EXPORTS / "omdet640"
+    metas = sorted(p for p in root.glob("*.json") if not p.name.endswith(".meta.json"))
+    files = tuple(
+        f
+        for meta in metas
+        for f in (
+            meta.with_name(f"{meta.stem}{suffix}.xml"),
+            meta.with_name(f"{meta.stem}{suffix}.bin"),
+        )
+    )
+
+    def build(threads: int) -> Any:
+        return CompiledPromptCpuGrounder(root, num_threads=threads, suffix=suffix)
+
+    return Arm(description, files, build)
+
+
+_ARMS["omdet640_fp32"] = lambda: _omdet_arm(
+    "OmDet-Turbo Swin-T 640x640 OpenVINO FP32, prompt set compiled into the graph", ""
+)
+_ARMS["omdet640_int8"] = lambda: _omdet_arm(
+    "OmDet-Turbo Swin-T 640x640 OpenVINO INT8 PTQ, prompt set compiled into the graph", "_int8"
+)
 
 
 def register(name: str, factory: Callable[[], Arm]) -> None:
