@@ -287,3 +287,101 @@ These are unpaced single-stream numbers, measured before the raw-score fix. No p
 > **How to read it.** DAVIS annotates foreground objects only, so precision is a lower bound, and the rule "only the most object-like low-score box may start a track" suits videos with a few salient objects; crowded test videos gained little (`schoolgirls` `+0.01` recall, `longboard` `0.00`). Accuracy was measured with OWLv2 in PyTorch BF16; the TensorRT engine was used for latency only. The test videos are harder than dev (baseline recall `0.084` vs `0.291`), so absolute levels do not transfer between the two. Twelve trainval videos whose main objects are outside the 15-prompt vocabulary are in neither split. The mechanism was found by exploring the dev videos; only the held-out numbers are unbiased for it.
 
 Reproduce: `PYTHONPATH=src:. python -m eval.bench_davis_tracking --split test --split-file eval/davis_quality/split_recall.json --lags 0 3 --out <new.json>` runs the default profile; add `--profile search` for the search profile.
+
+### 2.12. OWLv2 inference latency on TensorRT, and a detector bake-off
+
+`RTX 5060` + `i7-10700`, WSL2, clean trees (every artifact records its Git SHA). Split: the `50` dev / `28` test videos of §2.11. [Selection rule](./eval/davis_quality/selection_rule_infer.json) committed before any candidate engine or detector was run on dev (`6371e60`); [selected arms](./eval/davis_quality/selected_infer.json) committed before the test run (`5947a2d`); each arm was run on test once.
+
+**Where the time goes, before any change** (`0610b61`, [artifact](./docs/benchmarks/infer_profile_baseline.json); `300` frames, `15` prompts, FP16 engine, square `960x960`). Stage times come from a second pass that synchronises the device around each stage.
+
+| Stage of `ground()` | p50 | p95 |
+|---|---|---|
+| Vision engine incl. box head | `20.05 ms` | `20.23 ms` |
+| HuggingFace post-processor | `0.79 ms` | `0.95 ms` |
+| Class head | `0.68 ms` | `0.84 ms` |
+| H2D + resize + pad + normalise (GPU) | `0.60 ms` | `0.66 ms` |
+| Objectness head | `0.50 ms` | `0.54 ms` |
+| Device-to-host copy + detection objects | `0.22 ms` | `0.28 ms` |
+| NMS | `0.12 ms` | `0.32 ms` |
+| Text embeddings (cached) | `0.02 ms` | `0.03 ms` |
+| Unattributed | `0.41 ms` | `0.57 ms` |
+| **Total, synchronised / as called** | **`23.42` / `23.00 ms`** | `24.10` / `23.76 ms` |
+
+The engine alone takes `20.45 ms` p50 by CUDA events, and one call contains `12` implicit torch synchronisation points. JPEG decoding happens before `ground()` (`6.92 ms` p50 in this run).
+
+**What changed.**
+
+1. The objectness head runs only if a pipeline with objectness recovery asked for it. `ground()` p50 `23.58 -> 23.01 ms` (600 frames, 5 interleaved repeats), boxes, scores and labels bitwise equal on all 600 frames (`fe11c3f`, [artifact](./docs/benchmarks/infer_latency_objectness.json)).
+2. **New default on a TensorRT engine:** engine, class head and box decoding run back to back and come back in one device-to-host copy. Bitwise equal to the previous path on all `3362` dev frames. No engine, no CUDA or a failure in this path means the previous path is used.
+3. **Opt-in `cuda_graph=True`:** the same work as a CUDA graph, also bitwise equal. Not a default: see the thread test below.
+4. **Opt-in variable-height engine** (`python -m eval.build_owlv2_rect_engines`, then `engine=owlv2_vision_rect_fp16.engine`, `rect_margin_rows=8`): OWLv2 pads a landscape frame with gray to a square, which for `854x480` is `26` of `60` patch rows. This engine is given the image rows plus `8` rows of padding. **Outputs change.**
+5. **Opt-in `box_precision="fp32"`:** boxes are otherwise decoded in BF16. No measurable effect on tracking accuracy.
+
+**Latency on the shipped code**, interleaved frame by frame, all `3362` dev frames, median of `3` repeats (`866dc3f`, [square](./docs/benchmarks/infer_latency_final_square.json), [variable-height](./docs/benchmarks/infer_latency_final_rect8.json)). The two groups are separate runs.
+
+| `ground()`, 15 prompts | p50 | p95 | Mean | Outputs |
+|---|---|---|---|---|
+| Square FP16, before | `23.96 ms` | `24.74 ms` | `24.01 ms` | reference |
+| Square FP16, **default now** | **`22.29 ms`** | `22.82 ms` | `22.33 ms` | bitwise equal, `3362/3362` frames |
+| Square FP16, `cuda_graph` | `21.85 ms` | `22.38 ms` | `21.89 ms` | bitwise equal, `3362/3362` frames |
+| Variable-height, previous host path | `16.25 ms` | `17.83 ms` | `16.43 ms` | changed by the engine |
+| Variable-height, default host path | **`14.52 ms`** | `15.72 ms` | `14.64 ms` | bitwise equal to the row above |
+| Variable-height, `cuda_graph` | `14.06 ms` | `15.13 ms` | `14.17 ms` | bitwise equal to the row above |
+
+The `< 15 ms` p50 target is reached only with the opt-in engine. On the square engine the vision engine alone is over `20 ms`.
+
+**Hot path**, `HotPathPipeline`, default profile, the `955`-frame protocol of §2.11, synchronous grounding and embedding, median of `3` repeats (`866dc3f`, [artifact](./docs/benchmarks/infer_latency_hot_path_final.json)):
+
+| Grounder | `ground()` p50 in the pipeline | ms/frame p50 | ms/frame p95 | ms/frame mean | FPS |
+|---|---|---|---|---|---|
+| Square, before | `23.78` | `5.56` | `32.98` | `11.94` | `83.8` |
+| Square, default now | `22.00` | `5.53` | `31.18` | `11.46` | `87.2` |
+| Variable-height | `14.42` | `5.55` | `23.23` | `9.47` | `105.6` |
+| Variable-height, `cuda_graph` | `13.88` | `5.53` | `22.65` | `9.30` | `107.6` |
+
+Grounding runs on `26%` of frames, so the p50 frame does not move.
+
+**Why CUDA graphs are opt-in.** A graph is captured lazily on the first frame of a new shape or prompt count. With a second thread running PyTorch SigLIP 2 and calling `torch.cuda.synchronize()`, that thread raised `cudaErrorStreamCaptureUnsupported` within `8 s`. The default path ran `60 s` next to the same thread (`1172` calls, `293` per-shape setups) and `60 s` next to SigLIP 2 on TensorRT with no error in either thread and no differing output (`9d5be92`, [artifact](./docs/benchmarks/infer_fast_path_threads.json)).
+
+**OWLv2 variants on dev** (`50` videos, default profile, synchronous; deltas against the square FP16 engine at recall `0.280`, precision `0.628`, `0.028` false boxes/frame under absent-class prompts; paired bootstrap over videos). Latency is from the selection runs, which used the CUDA-graph path ([run 1](./docs/benchmarks/infer_latency_dev_variants.json), [run 2 for margin 8](./docs/benchmarks/infer_latency_dev_rect8.json)); accuracy artifacts `docs/benchmarks/infer_tracking_dev_*.json`, `infer_absent_dev_*.json`.
+
+| Variant | p50 | Recall delta [95% CI] | Precision delta [95% CI] | Absent false boxes/frame | Rule |
+|---|---|---|---|---|---|
+| Square, FP32 boxes | `21.65` | `+0.001` [`-0.002`, `+0.003`] | `+0.001` [`-0.003`, `+0.008`] | `0.028` | **selected** |
+| Margin 0 | `10.82` | `+0.003` [`-0.006`, `+0.014`] | `-0.005` [`-0.0305`, `+0.013`] | not run | fails: precision interval below `-0.030` |
+| Margin 0, FP32 boxes | `10.75` | `+0.003` [`-0.007`, `+0.014`] | `-0.004` [`-0.0301`, `+0.013`] | not run | fails: precision interval below `-0.030` |
+| Margin 4 | `12.56` | `-0.002` [`-0.005`, `+0.002`] | `-0.002` [`-0.028`, `+0.014`] | `0.037` | fails: absent limit `0.033` |
+| Margin 8 | `13.80` | `+0.002` [`-0.001`, `+0.006`] | `+0.003` [`-0.010`, `+0.015`] | `0.035` | fails: absent limit `0.033` |
+| Margin 0, INT8 MLP | `9.00` | **`-0.030`** [`-0.051`, `-0.013`] | `+0.087` [`+0.034`, `+0.151`] | not run | fails: recall |
+| Margin 0, FP8 MLP | `9.83` | **`-0.026`** [`-0.043`, `-0.011`] | `+0.033` [`-0.027`, `+0.116`] | not run | fails: recall |
+
+Margin 8 was added after the other margins had been scored on dev, under the unchanged rule. INT8 and FP8 were calibrated on 24 dev frames (in-sample). No variant under 15 ms passed the whole rule, so none is a selected configuration.
+
+**Held-out test**, `28` videos, `1962` frames, once per arm (`5947a2d`; artifacts `docs/benchmarks/infer_tracking_test_*.json`, `infer_absent_test_*.json`). Margin 8 was declared before the run as a report-only arm that could not become selected or a default.
+
+| | Square FP16 | Margin 8, `L=0` delta [95% CI] | FP32 boxes (selected), `L=0` delta [95% CI] |
+|---|---|---|---|
+| Recall, `L=0` | `0.078` | `+0.006` [`-0.001`, `+0.018`] | `-0.000` [`-0.001`, `+0.000`] |
+| Precision, `L=0` | `0.400` | `+0.020` [`-0.010`, `+0.061`] | `-0.000` [`-0.005`, `+0.005`] |
+| F1, `L=0` | `0.130` | `+0.010` [`-0.000`, `+0.027`] | `-0.001` [`-0.002`, `+0.000`] |
+| Recall, `L=3` | `0.066` | `+0.004` [`-0.001`, `+0.015`] | `-0.000` [`-0.001`, `+0.001`] |
+| Precision, `L=3` | `0.367` | `+0.017` [`-0.014`, `+0.055`] | `-0.010` [`-0.037`, `+0.002`] |
+| F1, `L=3` | `0.111` | `+0.006` [`-0.001`, `+0.023`] | `-0.001` [`-0.003`, `+0.001`] |
+| Absent-class false boxes/frame (tracks) | `0.0087` (`1`) | `0.0082` (`2`) | `0.0087` (`1`) |
+
+On held-out videos margin 8 shows no accuracy loss that these intervals can see, and the absent-class increase seen on dev did not repeat in boxes (one more track). The selected FP32-box variant is a null result.
+
+**Detector bake-off**, dev split, `3362` frames, same 15 prompts, same NMS, class-agnostic matching at IoU `0.5` without the tracker (`5b07e17`, [comparison](./docs/benchmarks/infer_bakeoff_dev.json), per-detector runs and operating curves in `docs/benchmarks/infer_bakeoff_dev_*.json`). `P0 = 0.397` is the precision of OWLv2-base at its pipeline threshold `0.18`. Every model is Apache-2.0 at the revision recorded in its artifact. Latency is one non-interleaved pass on the stated runtime; TensorRT and PyTorch rows are not like for like. Device memory is the increase in device-wide memory in use, including allocator caches.
+
+| Detector | Runtime | Recall @ `P0` | Delta vs reference [95% CI] | Absent false boxes/frame at that threshold | `ground()` p50 / p95 ms | Device MiB | Rule |
+|---|---|---|---|---|---|---|---|
+| OWLv2-base (reference) | TRT FP16 | `0.519` | reference | `0.086` | `25.1` / `46.8` | `508` | reference |
+| OWLv2-base | PyTorch BF16 | `0.502` | `-0.018` [`-0.025`, `+0.010`] | `0.084` | `41.0` / `63.1` | `480` | no gain |
+| OWLv2-large-patch14 | PyTorch BF16 | `0.355` | `-0.164` [`-0.252`, `-0.026`] | `0.011` | `167.7` / `271.3` | `1110` | worse |
+| OmDet-Turbo Swin-T | PyTorch BF16 autocast | **`0.735`** | **`+0.216`** [`+0.018`, `+0.481`] | **`0.931`** | `107.3` / `176.8` | `702` | fails: absent |
+| MM-Grounding-DINO tiny | PyTorch BF16 autocast | `0.656` | `+0.137` [`-0.082`, `+0.414`] | `0.711` | `263.5` / `407.1` | `5766` | fails: interval, absent |
+| LLMDet tiny | PyTorch BF16 autocast | `0.609` | `+0.090` [`-0.157`, `+0.387`] | `1.394` | `243.8` / `270.5` | `2984` | fails: interval, absent |
+
+No candidate passed, so nothing was integrated into the pipeline and nothing from the bake-off was run on test. The three closed-set-style detectors find more DAVIS foreground objects at matched precision, and also put a box on something when asked for an elephant: at the matched threshold they emit `8x` to `16x` the reference's false boxes under absent-class prompts.
+
+> **Not measured.** TensorRT builds of the non-OWLv2 detectors; input resolutions or prompt formats other than each model's published default; the variable-height engine on portrait video (it falls back to all 60 rows) or on aspect ratios other than those in DAVIS 480p (`48` of the `50` dev videos are `854x480`); batched (`ground_batch`) calls on the new paths; multi-stream or paced runs; the search profile on the new paths; any GPU other than the RTX 5060.
