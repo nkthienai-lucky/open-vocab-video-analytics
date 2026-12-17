@@ -91,3 +91,45 @@ def test_no_manifest_image_matches_the_davis_frames_on_disk() -> None:
     sample = IDS[:: max(1, len(IDS) // 300)]
     hashes = np.asarray([prepare.dhash(images / f"{i:012d}.jpg") for i in sample], dtype=np.uint64)
     assert int(prepare.min_hamming(hashes, reference).min()) > prepare.MAX_DUPLICATE_HAMMING
+
+
+def _vocabulary() -> dict[str, Any]:
+    namespace: dict[str, Any] = {}
+    exec((TRAINING / "vocabulary.py").read_text(encoding="utf-8"), namespace)
+    return namespace
+
+
+def test_unseen_names_are_not_training_names() -> None:
+    vocabulary = _vocabulary()
+    assert set(vocabulary["UNSEEN"]).isdisjoint(vocabulary["TRAIN_NAMES"])
+    assert MANIFEST["supervision"]["names"]["unseen"] == vocabulary["UNSEEN"]
+
+
+def test_supervision_is_recorded_with_its_sources() -> None:
+    supervision = MANIFEST["supervision"]
+    boxes = supervision["boxes"]
+    assert boxes["coco_human"] > 0 and boxes["lvis_human"] > 0 and boxes["teacher_kept"] > 0
+    names = supervision["names"]
+    teacher_only = len(names["distilled_teacher_only"])
+    assert names["distilled_with_lvis_human_boxes"] + teacher_only == names["distilled"]
+
+
+def test_no_lvis_category_of_an_unseen_name_can_be_mapped_to_a_trained_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(TRAINING))
+    spec = importlib.util.spec_from_file_location("cpu_edge_merge", TRAINING / "merge_labels.py")
+    assert spec is not None and spec.loader is not None
+    merge = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(merge)
+    categories = [
+        {"id": 1, "name": "deer", "synonyms": ["deer"]},
+        {"id": 2, "name": "hog", "synonyms": ["hog", "pig"]},
+        {"id": 3, "name": "camel", "synonyms": ["camel"]},
+    ]
+    assert merge.map_names(["pig", "camel"], categories) == {"pig": [2], "camel": [3]}
+    assert merge.map_names(["deer"], categories) == {"deer": [1]}
+    with pytest.raises(ValueError, match="several LVIS categories"):
+        merge.map_names(
+            ["stag"], [{"id": i, "name": n, "synonyms": ["stag"]} for i, n in ((1, "a"), (2, "b"))]
+        )

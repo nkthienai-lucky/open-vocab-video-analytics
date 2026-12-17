@@ -271,5 +271,69 @@
       "21": 101,
       "22": 6
     }
+  },
+  "supervision": {
+    "description": "Human boxes (COCO for the 80 COCO names, LVIS v1 for the distilled names that are LVIS categories) merged with OmDet-Turbo pseudo-labels for the distilled names. No supervision of any kind for the unseen names.",
+    "teacher": "omlab/omdet-turbo-swin-tiny-hf at 0baefcd002897ce30b1f5e840591fe0e7b99d3fb, Apache-2.0",
+    "teacher_min_score": 0.35,
+    "same_object_iou": 0.7,
+    "negative_weight_when_class_unknown": 0.25,
+    "negative_weight_when_class_not_exhaustive": 0.0,
+    "names": {
+      "coco": 80,
+      "distilled": 133,
+      "distilled_with_lvis_human_boxes": 120,
+      "distilled_teacher_only": [
+        "bag",
+        "bull",
+        "chainsaw",
+        "fence",
+        "fireplug",
+        "fountain",
+        "go-kart",
+        "raccoon",
+        "ramp",
+        "rope",
+        "surfing wetsuit",
+        "swan",
+        "tent"
+      ],
+      "unseen": [
+        "deer",
+        "monkey",
+        "rabbit",
+        "duck",
+        "turtle",
+        "lion",
+        "owl",
+        "frog",
+        "squirrel",
+        "pigeon",
+        "parrot",
+        "polar bear",
+        "lamp",
+        "ladder",
+        "tripod",
+        "wheelchair",
+        "broom",
+        "guitar",
+        "candle",
+        "pillow",
+        "fan",
+        "ring",
+        "necklace",
+        "wheel"
+      ]
+    },
+    "images_in_lvis_train": 26059,
+    "boxes": {
+      "coco_human": 222688,
+      "lvis_human": 57563,
+      "lvis_human_dropped_same_box_as_coco": 4429,
+      "teacher_kept": 72015,
+      "teacher_dropped_lvis_settles_class": 12912,
+      "teacher_dropped_same_box_as_human": 8452
+    },
+    "targets_sha256": "a2fc154ed1254f9e624a4742cbc7ee051d7eccb6adac6cfcb0762d499ad26dcc"
   }
 }

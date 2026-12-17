@@ -3,8 +3,9 @@
 D-FINE-N (Apache-2.0, COCO weights) with every class head replaced by a projection into the text
 space of the OWL-ViT text encoder, so class scores are dot products with prompt embeddings. The
 projection is initialised so that, prompted with the 80 COCO names, the model starts out as the
-original COCO detector. Targets are COCO human boxes for the COCO names and OmDet-Turbo
-pseudo-labels for the distilled names (see vocabulary.py).
+original COCO detector. Targets are COCO and LVIS human boxes merged with OmDet-Turbo
+pseudo-labels, with a per-image weight on each class's negative loss term; merge_labels.py builds
+them.
 
 Checkpoints are written after every epoch and a run continues from the last one. `python -I`.
 
@@ -14,7 +15,6 @@ Checkpoints are written after every epoch and a run continues from the last one.
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import random
 import sys
@@ -25,66 +25,78 @@ from typing import Any
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
+from transformers.image_transforms import center_to_corners_format
+from transformers.loss.loss_d_fine import DFineLoss
+from transformers.loss.loss_for_object_detection import box_iou
 
 sys.path.append(str(Path(__file__).resolve().parent))
 from model import build_student, text_embeddings  # noqa: E402
-from vocabulary import COCO, DISTILLED, TRAIN_NAMES  # noqa: E402
+from vocabulary import DISTILLED, TRAIN_NAMES  # noqa: E402
 
-TEACHER_MIN_SCORE = 0.35
-TEACHER_GT_OVERLAP = 0.70
 SIZES = (448, 512, 576, 640)
 
 
-def _iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    lt = np.maximum(a[:, None, :2], b[None, :, :2])
-    rb = np.minimum(a[:, None, 2:], b[None, :, 2:])
-    wh = np.clip(rb - lt, 0, None)
-    inter = wh[..., 0] * wh[..., 1]
-    area_a = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
-    area_b = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
-    out: np.ndarray = inter / np.maximum(area_a[:, None] + area_b[None, :] - inter, 1e-9)
-    return out
+def _varifocal_loss(
+    self: Any,
+    outputs: dict[str, torch.Tensor],
+    targets: list[dict[str, torch.Tensor]],
+    indices: Any,
+    num_boxes: Any,
+    log: bool = True,
+) -> dict[str, torch.Tensor]:
+    """`RTDetrLoss.loss_labels_vfl` with the negative term scaled per image and class."""
+    idx = self._get_source_permutation_idx(indices)
+    src_boxes = outputs["pred_boxes"][idx]
+    target_boxes = torch.cat([t["boxes"][i] for t, (_, i) in zip(targets, indices, strict=True)])
+    ious, _ = box_iou(
+        center_to_corners_format(src_boxes.detach()), center_to_corners_format(target_boxes)
+    )
+    ious = torch.diag(ious)
+
+    src_logits = outputs["logits"]
+    dtype = src_logits.dtype
+    matched = torch.cat([t["class_labels"][i] for t, (_, i) in zip(targets, indices, strict=True)])
+    target_classes = torch.full(
+        src_logits.shape[:2], self.num_classes, dtype=torch.int64, device=src_logits.device
+    )
+    target_classes[idx] = matched
+    target = F.one_hot(target_classes, num_classes=self.num_classes + 1)[..., :-1]
+    quality = torch.zeros_like(target_classes, dtype=dtype)
+    quality[idx] = ious.to(dtype)
+    target_score = quality.unsqueeze(-1) * target
+
+    negative_weight = torch.stack([t["negative_weight"] for t in targets]).unsqueeze(1)
+    pred_score = torch.sigmoid(src_logits.detach())
+    weight = (
+        self.alpha * pred_score.pow(self.gamma) * (1 - target) * negative_weight + target_score
+    ).to(dtype)
+    loss = F.binary_cross_entropy_with_logits(
+        src_logits, target_score, weight=weight, reduction="none"
+    )
+    return {"loss_vfl": loss.mean(1).sum() * src_logits.shape[1] / num_boxes}
 
 
-def load_targets(data: Path) -> tuple[list[int], dict[int, np.ndarray]]:
-    """Image ids and, per image, rows of `x1, y1, x2, y2, class index` in pixels."""
-    here = Path(__file__).resolve().parent
-    ids = [int(x) for x in (here / "manifest_image_ids.txt").read_text().split()]
-    wanted = set(ids)
-    coco = json.loads((data / "annotations" / "instances_train2017.json").read_text())
-    category_index = {c: i for i, c in enumerate(sorted(c["id"] for c in coco["categories"]))}
-    assert len(category_index) == len(COCO)
-    gt: dict[int, list[list[float]]] = {i: [] for i in ids}
-    for ann in coco["annotations"]:
-        image_id = int(ann["image_id"])
-        if image_id not in wanted or ann.get("iscrowd"):
-            continue
-        x, y, w, h = ann["bbox"]
-        if w < 2 or h < 2:
-            continue
-        gt[image_id].append([x, y, x + w, y + h, category_index[ann["category_id"]]])
-    del coco
+DFineLoss.loss_labels_vfl = _varifocal_loss
 
-    targets = {i: np.asarray(gt[i], dtype=np.float32).reshape(-1, 5) for i in ids}
-    seen = 0
-    with (data / "teacher_labels.jsonl").open() as fh:
-        for line in fh:
-            row = json.loads(line)
-            image_id = int(row["id"])
-            if image_id not in wanted:
-                continue
-            seen += 1
-            boxes = np.asarray(row["boxes"], dtype=np.float32).reshape(-1, 6)
-            boxes = boxes[boxes[:, 4] >= TEACHER_MIN_SCORE]
-            if len(boxes) and len(targets[image_id]):
-                overlap = _iou_matrix(boxes[:, :4], targets[image_id][:, :4]).max(axis=1)
-                boxes = boxes[overlap < TEACHER_GT_OVERLAP]
-            if len(boxes):
-                extra = np.concatenate([boxes[:, :4], boxes[:, 5:6] + len(COCO)], axis=1)
-                targets[image_id] = np.concatenate([targets[image_id], extra], axis=0)
-    if seen < len(ids):
-        raise RuntimeError(f"teacher labels cover {seen} of {len(ids)} manifest images")
-    return ids, targets
+
+def load_targets(data: Path) -> tuple[list[int], dict[int, np.ndarray], np.ndarray]:
+    """Image ids, per image rows of `x1, y1, x2, y2, class index` in pixels, negative weights."""
+    path = data / "train_targets.npz"
+    if not path.is_file():
+        raise SystemExit(f"{path} is missing; run merge_labels.py first")
+    manifest_ids = [
+        int(x)
+        for x in (Path(__file__).resolve().parent / "manifest_image_ids.txt").read_text().split()
+    ]
+    with np.load(path) as stored:
+        ids = [int(i) for i in stored["ids"]]
+        if ids != manifest_ids:
+            raise SystemExit("train_targets.npz was built from another image list")
+        offsets, boxes = stored["offsets"], stored["boxes"]
+        weights = stored["negative_weights"]
+    targets = {i: boxes[offsets[n] : offsets[n + 1]] for n, i in enumerate(ids)}
+    return ids, targets, weights
 
 
 def augment(
@@ -127,16 +139,19 @@ def augment(
 
 
 class Dataset(torch.utils.data.Dataset):  # type: ignore[type-arg]
-    def __init__(self, data: Path, ids: list[int], targets: dict[int, np.ndarray]) -> None:
+    def __init__(
+        self, data: Path, ids: list[int], targets: dict[int, np.ndarray], weights: np.ndarray
+    ) -> None:
         self.root = data / "train2017"
         self.ids = ids
         self.targets = targets
+        self.weights = weights
         self.epoch = 0
 
     def __len__(self) -> int:
         return len(self.ids)
 
-    def __getitem__(self, item: tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def __getitem__(self, item: tuple[int, int]) -> tuple[torch.Tensor, ...]:
         index, size = item
         image_id = self.ids[index]
         bgr = cv2.imread(str(self.root / f"{image_id:012d}.jpg"), cv2.IMREAD_COLOR)
@@ -157,6 +172,7 @@ class Dataset(torch.utils.data.Dataset):  # type: ignore[type-arg]
             torch.from_numpy(rgb).permute(2, 0, 1).contiguous(),
             torch.from_numpy(boxes[:, 4].astype(np.int64)),
             torch.from_numpy(cxcywh.astype(np.float32)),
+            torch.from_numpy(self.weights[index].copy()),
         )
 
 
@@ -179,7 +195,9 @@ class MultiScaleBatches(torch.utils.data.Sampler):  # type: ignore[type-arg]
 
 def collate(items: list[Any]) -> tuple[torch.Tensor, list[dict[str, torch.Tensor]]]:
     images = torch.stack([it[0] for it in items])
-    return images, [{"class_labels": it[1], "boxes": it[2]} for it in items]
+    return images, [
+        {"class_labels": it[1], "boxes": it[2], "negative_weight": it[3]} for it in items
+    ]
 
 
 def main() -> None:
@@ -199,10 +217,9 @@ def main() -> None:
 
     run_dir = args.data / "runs" / args.name
     run_dir.mkdir(parents=True, exist_ok=True)
-    ids, targets = load_targets(args.data)
+    ids, targets, weights = load_targets(args.data)
     n_boxes = sum(len(t) for t in targets.values())
-    n_distilled = sum(int((t[:, 4] >= len(COCO)).sum()) for t in targets.values())
-    print(f"{len(ids)} images, {n_boxes} boxes, {n_distilled} from the teacher", flush=True)
+    print(f"{len(ids)} images, {n_boxes} boxes", flush=True)
 
     model, _holder = build_student(args.data, num_labels=len(TRAIN_NAMES))
     text = text_embeddings(TRAIN_NAMES).to("cuda")
@@ -227,7 +244,7 @@ def main() -> None:
         ],
         weight_decay=1e-4,
     )
-    dataset = Dataset(args.data, ids, targets)
+    dataset = Dataset(args.data, ids, targets, weights)
     sampler = MultiScaleBatches(len(ids), args.batch, dataset)
     steps_per_epoch = len(sampler)
     total_steps = steps_per_epoch * args.epochs
