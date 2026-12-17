@@ -132,10 +132,8 @@ def run(args: argparse.Namespace) -> None:
     mode = "raw" if args.raw else "mapped"
     lag_tag = "-".join(str(lag) for lag in args.lags)
     root = args.checkpoint_root or arms.EDGE_DATA / "eval-checkpoints"
-    checkpoint_dir = (
-        root
-        / f"tracking-{args.arm}-{fingerprint[:16]}-{arms.code_key()[:12]}-{args.split}-{mode}-L{lag_tag}"
-    )
+    key = f"{fingerprint[:16]}-{arms.code_key()[:12]}"
+    checkpoint_dir = root / f"tracking-{args.arm}-{key}-{args.split}-{mode}-L{lag_tag}"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     per_video: dict[str, Any] = {}
