@@ -229,6 +229,14 @@ class HotPathPipeline:
         self._logger = (
             logger if logger is not None else get_logger("hot_path", edge_node_id=config.cam_id)
         )
+        if config.objectness_recovery.enabled and not callable(
+            getattr(grounder, "enable_objectness", None)
+        ):
+            self._logger.warning(
+                f"objectness_recovery is enabled but {type(grounder).__name__} has no "
+                "enable_objectness(); unless it reports objectness by itself, recovery will "
+                "admit nothing. A wrapper around Owlv2Adapter must forward enable_objectness()."
+            )
         self._publish_jpeg = bool(publish_jpeg)
         self._always_publish_jpeg = bool(always_publish_jpeg)
         self._crop_context_margin = float(resolved_margin)

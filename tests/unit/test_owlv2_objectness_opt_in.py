@@ -171,3 +171,46 @@ def test_cached_grounder_keys_objectness_detections_separately(tmp_path: Path) -
         assert cached.hits == 1
     finally:
         cached.close()
+
+
+class _GroundOnlyWrapper:
+    """A wrapper that forwards `ground()` and nothing else."""
+
+    def __init__(self, inner: _Grounder) -> None:
+        self._inner = inner
+
+    def ground(
+        self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+    ) -> list[OpenVocabDetection]:
+        return self._inner.ground(frame_bgr, prompts, score_threshold=score_threshold)
+
+
+@pytest.mark.parametrize(
+    ("recovery", "wrapped", "warned"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_pipeline_warns_when_recovery_cannot_reach_the_objectness_switch(
+    tmp_path: Path, recovery: bool, wrapped: bool, warned: bool
+) -> None:
+    warnings: list[str] = []
+    logger: Any = SimpleNamespace(
+        warning=lambda msg, **_kw: warnings.append(msg),
+        info=lambda *_a, **_kw: None,
+        error=lambda *_a, **_kw: None,
+        debug=lambda *_a, **_kw: None,
+    )
+    grounder: Any = _GroundOnlyWrapper(_Grounder()) if wrapped else _Grounder()
+    index = SemanticVideoIndex(tmp_path / "index.sqlite3")
+    try:
+        with HotPathPipeline(
+            PipelineConfig.for_open_vocab("cam", objectness_recovery={"enabled": recovery}),
+            grounder=grounder,
+            encoder=SyntheticEmbeddingEncoder(),
+            index=index,
+            publish_jpeg=False,
+            logger=logger,
+        ):
+            pass
+    finally:
+        index.close()
+    assert any("enable_objectness" in msg for msg in warnings) is warned
