@@ -1,0 +1,177 @@
+{
+  "benchmark": "Owlv2Adapter.ground() latency, interleaved arms",
+  "provenance": {
+    "harness": {
+      "sha": "cb4bd9a0d3eaa1389ca3fc641a7ccd9a9dfb77ce",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "cb4bd9a0d3eaa1389ca3fc641a7ccd9a9dfb77ce",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "torch": "2.11.0+cu128"
+  },
+  "protocol": {
+    "frames": 600,
+    "videos": "50 dev videos of split_recall.json, evenly spaced frames",
+    "prompts": 15,
+    "score_threshold": 0.18,
+    "repeats": 3,
+    "summary": "median over repeats",
+    "arms": {
+      "unoptimized": {
+        "engine": "owlv2_vision_fp16.engine",
+        "adapter": {
+          "fast_path": false
+        }
+      },
+      "square_fast": {
+        "engine": "owlv2_vision_fp16.engine"
+      },
+      "rect4": {
+        "engine": "owlv2_vision_rect_fp16.engine",
+        "adapter": {
+          "rect_margin_rows": 4
+        }
+      },
+      "rect8": {
+        "engine": "owlv2_vision_rect_fp16.engine",
+        "adapter": {
+          "rect_margin_rows": 8
+        }
+      }
+    }
+  },
+  "summary": {
+    "unoptimized": {
+      "p50_ms": 23.537,
+      "p95_ms": 24.39,
+      "mean_ms": 23.61
+    },
+    "square_fast": {
+      "p50_ms": 21.512,
+      "p95_ms": 21.974,
+      "mean_ms": 21.556
+    },
+    "rect4": {
+      "p50_ms": 12.59,
+      "p95_ms": 13.165,
+      "mean_ms": 12.618
+    },
+    "rect8": {
+      "p50_ms": 13.796,
+      "p95_ms": 14.395,
+      "mean_ms": 13.829
+    }
+  },
+  "runs": {
+    "unoptimized": [
+      {
+        "p50_ms": 23.37,
+        "p95_ms": 24.155,
+        "mean_ms": 23.448
+      },
+      {
+        "p50_ms": 23.537,
+        "p95_ms": 24.419,
+        "mean_ms": 23.61
+      },
+      {
+        "p50_ms": 23.581,
+        "p95_ms": 24.39,
+        "mean_ms": 23.664
+      }
+    ],
+    "square_fast": [
+      {
+        "p50_ms": 21.374,
+        "p95_ms": 21.91,
+        "mean_ms": 21.412
+      },
+      {
+        "p50_ms": 21.512,
+        "p95_ms": 21.974,
+        "mean_ms": 21.556
+      },
+      {
+        "p50_ms": 21.568,
+        "p95_ms": 22.078,
+        "mean_ms": 21.615
+      }
+    ],
+    "rect4": [
+      {
+        "p50_ms": 12.518,
+        "p95_ms": 13.165,
+        "mean_ms": 13.068
+      },
+      {
+        "p50_ms": 12.59,
+        "p95_ms": 13.161,
+        "mean_ms": 12.583
+      },
+      {
+        "p50_ms": 12.616,
+        "p95_ms": 13.266,
+        "mean_ms": 12.618
+      }
+    ],
+    "rect8": [
+      {
+        "p50_ms": 13.719,
+        "p95_ms": 14.31,
+        "mean_ms": 13.866
+      },
+      {
+        "p50_ms": 13.796,
+        "p95_ms": 14.395,
+        "mean_ms": 13.795
+      },
+      {
+        "p50_ms": 13.828,
+        "p95_ms": 14.43,
+        "mean_ms": 13.829
+      }
+    ]
+  },
+  "outputs_vs_first_arm": {
+    "square_fast": {
+      "frames": 600,
+      "frames_bitwise_identical": 600,
+      "frames_with_same_labels_in_same_order": 600,
+      "max_abs_score_diff_on_those_frames": 0.0,
+      "max_abs_box_diff_px_on_those_frames": 0.0,
+      "detections": {
+        "reference": 1704,
+        "arm": 1704
+      }
+    },
+    "rect4": {
+      "frames": 600,
+      "frames_bitwise_identical": 49,
+      "frames_with_same_labels_in_same_order": 382,
+      "max_abs_score_diff_on_those_frames": 0.08933877944946289,
+      "max_abs_box_diff_px_on_those_frames": 731.0,
+      "detections": {
+        "reference": 1704,
+        "arm": 1853
+      }
+    },
+    "rect8": {
+      "frames": 600,
+      "frames_bitwise_identical": 56,
+      "frames_with_same_labels_in_same_order": 380,
+      "max_abs_score_diff_on_those_frames": 0.09506237506866455,
+      "max_abs_box_diff_px_on_those_frames": 785.5,
+      "detections": {
+        "reference": 1704,
+        "arm": 1771
+      }
+    }
+  }
+}
