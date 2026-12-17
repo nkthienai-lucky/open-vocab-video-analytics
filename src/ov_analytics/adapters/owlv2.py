@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -26,6 +26,7 @@ from cv_edge_sdk.inference.runner import (
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import get_logger
 
+from ov_analytics.adapters.owlv2_fast import Owlv2GraphExecutor
 from ov_analytics.errors import ov_error
 from ov_analytics.runtime import BaseMultiTensorRunner, VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection
@@ -464,6 +465,8 @@ class Owlv2Adapter:
         use_fast_preprocess: bool = True,
         strip_leading_article: bool = False,
         compute_objectness: bool = False,
+        fast_path: bool = False,
+        box_precision: Literal["model", "fp32"] = "model",
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -483,6 +486,14 @@ class Owlv2Adapter:
             same_class_nested_area_ratio,
             cross_class_area_ratio_max,
         )
+        if box_precision not in ("model", "fp32"):
+            raise ValueError(f"box_precision must be 'model' or 'fp32', got {box_precision!r}")
+        if box_precision == "fp32" and not fast_path:
+            raise ValueError("box_precision='fp32' is implemented by the fast path only")
+        self.fast_path = bool(fast_path)
+        self.box_precision = box_precision
+        self._fast_executor: Owlv2GraphExecutor | None = None
+        self._fast_path_failed = False
         self.model_id = model_id
         self.device = device
         self.max_prompts_per_call = max_prompts_per_call
@@ -626,6 +637,9 @@ class Owlv2Adapter:
     def unload(self) -> None:
         """Release model weights, clear cached prompt embeddings, and clear CUDA cache."""
         with self._lock:
+            if self._fast_executor is not None:
+                self._fast_executor.close()
+                self._fast_executor = None
             self._model = None
             self._processor = None
             self._post_fn = None
@@ -840,15 +854,40 @@ class Owlv2Adapter:
         frame_wh: tuple[int, int],
         out_detections: list[OpenVocabDetection],
     ) -> None:
-        w, h = frame_wh
         boxes = res_item["boxes"].detach().float().cpu().numpy()
         scores = res_item["scores"].detach().float().cpu().numpy()
         raw_labels = res_item.get("text_labels", res_item.get("labels", []))
         objectness_t = res_item.get("objectness")
+        self._append_detections(
+            boxes,
+            scores,
+            raw_labels,
+            None if objectness_t is None else objectness_t.detach().float().cpu().numpy(),
+            chunk=chunk,
+            chunk_start=chunk_start,
+            score_threshold=score_threshold,
+            frame_wh=frame_wh,
+            out_detections=out_detections,
+        )
+
+    @staticmethod
+    def _append_detections(
+        boxes: Any,
+        scores: Any,
+        raw_labels: Any,
+        objectness_values: Any | None,
+        *,
+        chunk: list[str],
+        chunk_start: int,
+        score_threshold: float,
+        frame_wh: tuple[int, int],
+        out_detections: list[OpenVocabDetection],
+    ) -> None:
+        w, h = frame_wh
         objectness: list[float | None] = (
             [None] * len(scores)
-            if objectness_t is None
-            else [float(v) for v in objectness_t.detach().float().cpu().numpy()]
+            if objectness_values is None
+            else [float(v) for v in objectness_values]
         )
 
         for box, score_val, raw_lbl, obj_val in zip(
@@ -978,6 +1017,97 @@ class Owlv2Adapter:
             )
         return image_feats, pred_boxes
 
+    def _infer_one_fast_locked(
+        self,
+        frame_bgr: np.ndarray,
+        chunk: list[str],
+        *,
+        score_threshold: float,
+        torch_mod: Any,
+    ) -> list[OpenVocabDetection] | None:
+        """One frame through the CUDA-graph executor, or `None` to use the ordinary path."""
+        if (
+            not self.fast_path
+            or self._fast_path_failed
+            or not self.use_fast_preprocess
+            or getattr(self._vision_runner, "_engine", None) is None
+            or not self.device.startswith("cuda")
+            or not torch_mod.cuda.is_available()
+            or not hasattr(self._processor, "image_processor")
+        ):
+            return None
+
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        query_embeds, query_mask = self._get_cached_text_features(chunk)
+        if self._cuda_mean_std is None:
+            self._cuda_mean_std = (
+                torch_mod.tensor(
+                    _OWLV2_MEAN.reshape(1, 3, 1, 1), device=self.device, dtype=torch_mod.float32
+                ),
+                torch_mod.tensor(
+                    _OWLV2_STD.reshape(1, 3, 1, 1), device=self.device, dtype=torch_mod.float32
+                ),
+            )
+        pixel_values = _preprocess_owlv2_bgr_to_cuda_tensor(
+            frame_bgr,
+            self._vision_input_hw((h, w)),
+            device=self.device,
+            torch_mod=torch_mod,
+            mean_t=self._cuda_mean_std[0],
+            std_t=self._cuda_mean_std[1],
+        )
+        try:
+            if self._fast_executor is None:
+                compute_dtype = self._model_dtype or torch_mod.float32
+                self._fast_executor = Owlv2GraphExecutor(
+                    torch_mod=torch_mod,
+                    runner=self._vision_runner,
+                    model=self._model,
+                    device=self.device,
+                    compute_dtype=compute_dtype,
+                    box_dtype=(
+                        torch_mod.float32 if self.box_precision == "fp32" else compute_dtype
+                    ),
+                )
+            out = self._fast_executor.run(
+                pixel_values,
+                query_embeds,
+                query_mask,
+                frame_hw=(h, w),
+                score_threshold=score_threshold,
+                with_objectness=self.compute_objectness
+                and getattr(self._model, "objectness_predictor", None) is not None,
+            )
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                raise
+            get_logger("owlv2").warning(
+                f"OWLv2 CUDA-graph path failed ({exc}); using the ordinary TensorRT path"
+            )
+            self._fast_path_failed = True
+            if self._fast_executor is not None:
+                self._fast_executor.close()
+                self._fast_executor = None
+            return None
+
+        detections: list[OpenVocabDetection] = []
+        self._append_detections(
+            out.boxes_xyxy,
+            out.scores,
+            [chunk[i] for i in out.prompt_indices],
+            out.objectness,
+            chunk=chunk,
+            chunk_start=0,
+            score_threshold=score_threshold,
+            frame_wh=(w, h),
+            out_detections=detections,
+        )
+        return detections
+
+    def _vision_input_hw(self, frame_hw: tuple[int, int]) -> tuple[int, int]:
+        """Height and width of the tensor the vision engine is given for this frame."""
+        return self._extract_target_hw()
+
     def _infer_one_locked(
         self,
         frame_bgr: np.ndarray,
@@ -992,6 +1122,13 @@ class Owlv2Adapter:
         pil_image_cls: Any,
     ) -> list[OpenVocabDetection]:
         h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        if supports_decoupled and len(valid_prompts) <= self.max_prompts_per_call:
+            fast_detections = self._infer_one_fast_locked(
+                frame_bgr, valid_prompts, score_threshold=score_threshold, torch_mod=torch_mod
+            )
+            if fast_detections is not None:
+                return self._filter_and_nms(fast_detections, (w, h))
+
         detections: list[OpenVocabDetection] = []
         target_sizes = torch_mod.tensor([[h, w]], device=self.device)
         use_fast = (
@@ -1104,9 +1241,14 @@ class Owlv2Adapter:
                 out_detections=detections,
             )
 
+        return self._filter_and_nms(detections, (w, h))
+
+    def _filter_and_nms(
+        self, detections: list[OpenVocabDetection], frame_wh: tuple[int, int]
+    ) -> list[OpenVocabDetection]:
         return filter_and_nms_detections(
             detections,
-            (w, h),
+            frame_wh,
             iou_nms=self.iou_nms,
             class_agnostic_nms_iou=self.class_agnostic_nms_iou,
             min_box_area_px=self.min_box_area_px,
