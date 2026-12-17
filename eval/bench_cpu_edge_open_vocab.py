@@ -33,6 +33,9 @@ IMAGE_DIR = arms.EDGE_DATA / "val2017"
 IMAGES_PER_SET = 400
 MIN_BOXES_PER_CATEGORY = 10
 SCORE_FLOOR = 0.02
+# Kept out of the training vocabulary, but their classes are COCO's `bird` and `bear`, whose human
+# boxes the student was trained on: not unseen in any useful sense.
+INDIRECTLY_SUPERVISED = ("duck", "owl", "pigeon", "parrot", "polar bear")
 
 
 def _vocabulary() -> dict[str, Any]:
@@ -166,7 +169,9 @@ def main() -> None:
             )
 
     vocabulary = _vocabulary()
-    unseen = _category_ids(vocabulary["UNSEEN"], lvis["categories"])
+    unseen = _category_ids(
+        [n for n in vocabulary["UNSEEN"] if n not in INDIRECTLY_SUPERVISED], lvis["categories"]
+    )
     distilled = _category_ids(vocabulary["DISTILLED"], lvis["categories"])
     box_counts = {
         name: sum(len(cats.get(cid, [])) for cats in gt.values()) for name, cid in distilled.items()
@@ -217,6 +222,7 @@ def main() -> None:
             "score_floor": SCORE_FLOOR,
             "postprocessing": "filter_and_nms_detections with its defaults",
             "prompt_sets": {key: names for key, (names, _ids) in sets.items()},
+            "unseen_names_dropped": list(INDIRECTLY_SUPERVISED),
             "single_run": "one run, no confidence intervals",
         },
         "results": results,

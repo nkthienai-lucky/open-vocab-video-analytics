@@ -108,6 +108,14 @@ class Mapped:
         return [d.model_copy(update={"conf": self._map.reported(d.conf)}) for d in found]
 
 
+EDGE_GROUNDER_SOURCE = common.REPO_ROOT / "src" / "ov_analytics" / "adapters" / "edge_grounder.py"
+
+
+def code_key(source: Path = EDGE_GROUNDER_SOURCE) -> str:
+    """Digest of the grounder source: cached detections and checkpoints must not outlive it."""
+    return hashlib.sha256(source.read_bytes()).hexdigest()
+
+
 @dataclass(frozen=True)
 class Arm:
     description: str

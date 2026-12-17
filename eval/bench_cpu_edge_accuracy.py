@@ -76,7 +76,7 @@ def run(args: argparse.Namespace) -> None:
         split_names = list(args.videos)
     names = arms.shard_of(split_names, args.shard)
     root = args.checkpoint_root or arms.EDGE_DATA / "eval-checkpoints"
-    checkpoint_dir = root / f"{args.arm}-{fingerprint[:16]}"
+    checkpoint_dir = root / f"{args.arm}-{fingerprint[:16]}-{arms.code_key()[:12]}"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     grounder: Any = None

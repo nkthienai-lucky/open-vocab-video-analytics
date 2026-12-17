@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from eval import cpu_edge_freeze
+from eval import cpu_edge_arms, cpu_edge_freeze
 from ov_analytics.eval_metrics import constrained_curves as constrained
 from ov_analytics.eval_metrics.detector_curves import SCORE_BINS, VideoScores
 
@@ -129,3 +129,13 @@ def test_test_split_is_locked_to_the_committed_arms_files_and_lags(
     selected.write_text(json.dumps({**frozen, "selected": frozen["report_only"]}))
     with pytest.raises(RuntimeError, match="must be committed"):
         cpu_edge_freeze.require_frozen("student", fingerprint="bbb")
+
+
+def test_cache_keys_follow_the_grounder_source(tmp_path: Path) -> None:
+    source = tmp_path / "edge_grounder.py"
+    source.write_text("def ground(): return 1\n")
+    before = cpu_edge_arms.code_key(source)
+    assert cpu_edge_arms.code_key(source) == before
+    source.write_text("def ground(): return 2\n")
+    assert cpu_edge_arms.code_key(source) != before
+    assert cpu_edge_arms.EDGE_GROUNDER_SOURCE.is_file()
