@@ -145,14 +145,26 @@ class CachedGrounder:
         self._factory = factory
         self._adapter: Any = None
         self._store = _KeyValueStore(cache_path)
-        self._fingerprint = _digest(
-            _source_digest("ov_analytics.adapters.owlv2"),
-            DEFAULT_OWLV2_MODEL,
-            device.split(":")[0],
-            json.dumps(self._kwargs, sort_keys=True),
-        )
+        self._fingerprint = self._make_fingerprint()
         self.hits = 0
         self.misses = 0
+
+    def _make_fingerprint(self) -> str:
+        return _digest(
+            _source_digest("ov_analytics.adapters.owlv2"),
+            DEFAULT_OWLV2_MODEL,
+            self._device.split(":")[0],
+            json.dumps(self._kwargs, sort_keys=True),
+        )
+
+    def enable_objectness(self) -> None:
+        """Detections with objectness are different cache entries from detections without."""
+        if self._kwargs.get("compute_objectness"):
+            return
+        self._kwargs["compute_objectness"] = True
+        self._fingerprint = self._make_fingerprint()
+        if self._adapter is not None:
+            self._adapter.enable_objectness()
 
     def ground(
         self,

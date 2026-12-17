@@ -463,6 +463,7 @@ class Owlv2Adapter:
         enable_prompt_ensembling: bool = True,
         use_fast_preprocess: bool = True,
         strip_leading_article: bool = False,
+        compute_objectness: bool = False,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -501,6 +502,8 @@ class Owlv2Adapter:
         # Templates already contain an article, so "a car" is otherwise encoded as
         # "a photo of a a car". Detection labels keep the prompt exactly as given.
         self.strip_leading_article = bool(strip_leading_article)
+        # The objectness head costs a forward pass and only objectness recovery reads it.
+        self.compute_objectness = bool(compute_objectness)
         self._truncation_warned: set[str] = set()
         self._lock = threading.RLock()
         self._processor: Any = None
@@ -519,6 +522,14 @@ class Owlv2Adapter:
                 self.unload,
                 key=f"Owlv2Adapter:{id(self)}",
             )
+
+    def enable_objectness(self) -> None:
+        """Report each box's objectness from now on.
+
+        Called by every pipeline that has objectness recovery enabled. There is no way to switch
+        it off again, because one adapter may serve several pipelines.
+        """
+        self.compute_objectness = True
 
     @property
     def is_loaded(self) -> bool:
@@ -1071,7 +1082,12 @@ class Owlv2Adapter:
             results = post_fn(outputs=outputs, **post_kwargs)
             if not results:
                 continue
-            if supports_decoupled and image_feats is not None and pred_boxes is not None:
+            if (
+                self.compute_objectness
+                and supports_decoupled
+                and image_feats is not None
+                and pred_boxes is not None
+            ):
                 results = self._with_objectness(
                     results,
                     image_feats=image_feats,
@@ -1203,13 +1219,14 @@ class Owlv2Adapter:
             results = post_fn(outputs=outputs, **post_kwargs)
             if not results:
                 continue
-            results = self._with_objectness(
-                results,
-                image_feats=image_feats,
-                logits=pred_logits,
-                score_threshold=score_threshold,
-                torch_mod=torch_mod,
-            )
+            if self.compute_objectness:
+                results = self._with_objectness(
+                    results,
+                    image_feats=image_feats,
+                    logits=pred_logits,
+                    score_threshold=score_threshold,
+                    torch_mod=torch_mod,
+                )
             for b_idx in range(min(batch_sz, len(results))):
                 h_b, w_b = hw_list[b_idx]
                 self._append_post_result_detections(
@@ -1776,3 +1793,10 @@ class CudaProbe:
                     times.append(float(start.elapsed_time(end)))
             runner._last_input_shapes.clear()
         return times
+
+
+def open_owlv2_vision_runner(engine_path: Path | str) -> BaseMultiTensorRunner:
+    """Open a TensorRT vision engine for `Owlv2Adapter(vision_runner=...)`."""
+    from ov_analytics.runtime import TrtMultiTensorRunner
+
+    return TrtMultiTensorRunner(Path(engine_path), backend_name="trt_fp16", strict_meta=True)

@@ -38,6 +38,9 @@ class _CountingGrounder:
         self.calls = 0
         self.estimated_vram_mb = 0
 
+    def enable_objectness(self) -> None:
+        self._inner.enable_objectness()
+
     def ground(self, *args: Any, **kwargs: Any) -> Any:
         self.calls += 1
         return self._inner.ground(*args, **kwargs)

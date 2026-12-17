@@ -200,6 +200,10 @@ class HotPathPipeline:
             raise ValueError(f"crop_context_margin must be in [0.0, 0.5], got {resolved_margin!r}")
         self.config = config
         self._grounder = grounder
+        if config.objectness_recovery.enabled:
+            enable_objectness = getattr(grounder, "enable_objectness", None)
+            if callable(enable_objectness):
+                enable_objectness()
         self._encoder = encoder
         self._index = index
         cal_scale = getattr(encoder, "logit_scale", None)
