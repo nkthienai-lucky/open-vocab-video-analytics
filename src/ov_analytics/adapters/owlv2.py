@@ -467,6 +467,7 @@ class Owlv2Adapter:
         compute_objectness: bool = False,
         fast_path: bool = True,
         box_precision: Literal["model", "fp32"] = "model",
+        rect_margin_rows: int = 0,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -490,6 +491,14 @@ class Owlv2Adapter:
             raise ValueError(f"box_precision must be 'model' or 'fp32', got {box_precision!r}")
         if box_precision == "fp32" and not fast_path:
             raise ValueError("box_precision='fp32' is implemented by the fast path only")
+        if (
+            isinstance(rect_margin_rows, bool)
+            or not isinstance(rect_margin_rows, int)
+            or rect_margin_rows < 0
+        ):
+            raise ValueError(f"rect_margin_rows must be strict int >= 0, got {rect_margin_rows!r}")
+        # Only read with a variable-height engine, see `export_owlv2_rect_vision_onnx`.
+        self.rect_margin_rows = rect_margin_rows
         self.fast_path = bool(fast_path)
         self.box_precision = box_precision
         self._fast_executor: Owlv2GraphExecutor | None = None
@@ -1105,8 +1114,18 @@ class Owlv2Adapter:
         return detections
 
     def _vision_input_hw(self, frame_hw: tuple[int, int]) -> tuple[int, int]:
-        """Height and width of the tensor the vision engine is given for this frame."""
-        return self._extract_target_hw()
+        """Height and width of the tensor the vision backend is given for this frame."""
+        meta = getattr(self._vision_runner, "_meta", None)
+        rect = meta.get("owlv2_rect") if isinstance(meta, dict) else None
+        if not isinstance(rect, dict):
+            return self._extract_target_hw()
+        rows = owlv2_rect_rows(
+            frame_hw,
+            margin_rows=self.rect_margin_rows,
+            min_rows=int(rect["min_rows"]),
+            max_rows=int(rect["max_rows"]),
+        )
+        return (rows * _OWLV2_PATCH_PX, _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX)
 
     def _infer_one_locked(
         self,
@@ -1164,7 +1183,7 @@ class Owlv2Adapter:
                 mean_gpu, std_gpu = self._cuda_mean_std
                 pv_gpu_pre = _preprocess_owlv2_bgr_to_cuda_tensor(
                     frame_bgr,
-                    self._extract_target_hw(),
+                    self._vision_input_hw((h, w)),
                     device=self.device,
                     torch_mod=torch_mod,
                     mean_t=mean_gpu,
@@ -1564,7 +1583,10 @@ class Owlv2Adapter:
                 pv_np: np.ndarray | None = None
                 if use_cuda:
                     pv_gpu_pre = _preprocess_owlv2_bgr_to_cuda_tensor(
-                        frame_bgr, self._extract_target_hw(), device=self.device, torch_mod=torch
+                        frame_bgr,
+                        self._vision_input_hw((h, w)),
+                        device=self.device,
+                        torch_mod=torch,
                     )
                 else:
                     pv_np = _preprocess_owlv2_bgr_to_nchw(frame_bgr, self._extract_target_hw())
@@ -1942,3 +1964,201 @@ def open_owlv2_vision_runner(engine_path: Path | str) -> BaseMultiTensorRunner:
     from ov_analytics.runtime import TrtMultiTensorRunner
 
     return TrtMultiTensorRunner(Path(engine_path), backend_name="trt_fp16", strict_meta=True)
+
+
+_OWLV2_PATCH_PX = 16
+_OWLV2_GRID_SIDE = 60
+
+
+def owlv2_rect_rows(
+    frame_hw: tuple[int, int],
+    *,
+    margin_rows: int,
+    min_rows: int,
+    max_rows: int = _OWLV2_GRID_SIDE,
+) -> int:
+    """Patch rows a frame needs on a variable-height engine.
+
+    OWLv2 pads the bottom of a landscape frame with gray up to a square. This is the number of
+    patch rows that hold image pixels, plus `margin_rows` rows of that padding.
+    """
+    h, w = frame_hw
+    if h >= w:
+        return max_rows
+    side_px = _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX
+    content_px = max(1, int(round(h * side_px / w)))
+    rows = -(-content_px // _OWLV2_PATCH_PX) + int(margin_rows)
+    return max(min_rows, min(max_rows, rows))
+
+
+def export_owlv2_rect_vision_onnx(
+    onnx_path: Path | str,
+    *,
+    model_id: str = DEFAULT_OWLV2_MODEL,
+    opset: int = 17,
+    device: str = "cpu",
+    min_rows: int = 16,
+) -> Path:
+    """Export OWLv2 vision + box head with a variable number of patch rows.
+
+    Input is `(1, 3, 16 * rows, 960)`. Position embeddings and box biases are the first `rows`
+    rows of the 60x60 grid the checkpoint was trained on, so box outputs stay normalised to the
+    full square and need no other post-processing. At 60 rows this is the square model.
+    """
+    if not 1 <= min_rows <= _OWLV2_GRID_SIDE:
+        raise ValueError(f"min_rows must be in [1, {_OWLV2_GRID_SIDE}], got {min_rows!r}")
+
+    import onnx
+    import torch
+    import torch.nn as nn
+    from transformers import AutoModelForZeroShotObjectDetection
+
+    out_path = Path(onnx_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    target_device = device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu"
+    try:
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id, local_files_only=True)
+    except OSError:
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id)
+    model = model.to(target_device).float().eval()
+
+    class _Owlv2RectVisionBoxWrapper(nn.Module):  # type: ignore[misc]
+        def __init__(self, inner: Any) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, pixel_values: Any) -> tuple[Any, Any]:
+            vision = self.inner.owlv2.vision_model
+            emb = vision.embeddings
+            patches = emb.patch_embedding(pixel_values).flatten(2).transpose(1, 2)
+            tokens = patches.shape[1]
+            cls = emb.class_embedding.expand(patches.shape[0], 1, -1)
+            hidden = torch.cat([cls, patches], dim=1)
+            hidden = hidden + emb.position_embedding.weight[: tokens + 1].unsqueeze(0)
+            encoded = vision.encoder(inputs_embeds=vision.pre_layernorm(hidden))[0]
+            embeds = vision.post_layernorm(encoded)
+            feats = self.inner.layer_norm(embeds[:, 1:, :] * embeds[:, :1, :])
+            boxes = torch.sigmoid(self.inner.box_head(feats) + self.inner.box_bias[:tokens])
+            return feats, boxes
+
+    wrapper = _Owlv2RectVisionBoxWrapper(model).eval()
+    side_px = _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX
+    try:
+        dummy = torch.randn(1, 3, 34 * _OWLV2_PATCH_PX, side_px, device=target_device)
+        with torch.inference_mode():
+            torch.onnx.export(
+                wrapper,
+                (dummy,),
+                str(out_path),
+                input_names=["pixel_values"],
+                output_names=["image_feats", "pred_boxes"],
+                dynamic_axes={
+                    "pixel_values": {2: "height"},
+                    "image_feats": {1: "tokens"},
+                    "pred_boxes": {1: "tokens"},
+                },
+                opset_version=int(opset),
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        loaded_model = onnx.load_model(str(out_path), load_external_data=True)
+        onnx.save_model(loaded_model, str(out_path), save_as_external_data=False)
+        for ext_file in out_path.parent.glob(f"{out_path.name}.data*"):
+            ext_file.unlink(missing_ok=True)
+        vision_params = sum(p.numel() for p in model.owlv2.vision_model.parameters())
+    finally:
+        del wrapper, model
+        gc.collect()
+        if target_device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    meta = build_sidecar_meta(
+        precision="fp32",
+        onnx_sha256=sha256_file(out_path),
+        param_count=int(vision_params),
+        imgsz_hw=(side_px, side_px),
+        input_name="pixel_values",
+        output_names=("image_feats", "pred_boxes"),
+        input_shapes={
+            "min": (1, 3, min_rows * _OWLV2_PATCH_PX, side_px),
+            "opt": (1, 3, 34 * _OWLV2_PATCH_PX, side_px),
+            "max": (1, 3, side_px, side_px),
+        },
+    )
+    meta["owlv2_rect"] = {"min_rows": int(min_rows), "max_rows": _OWLV2_GRID_SIDE}
+    write_sidecar_meta(out_path, meta)
+    return out_path
+
+
+def build_owlv2_rect_trt_engine(
+    onnx_path: Path | str,
+    engine_path: Path | str,
+    *,
+    opt_rows: int = 34,
+    workspace_mb: int = 2048,
+    strongly_typed: bool = False,
+) -> Path:
+    """Compile a variable-height engine from `export_owlv2_rect_vision_onnx` output.
+
+    FP16 by default. With `strongly_typed` the precision of every tensor is taken from the ONNX
+    graph instead, which is how a quantised graph has to be built.
+    """
+    src_onnx = Path(onnx_path)
+    dst_engine = Path(engine_path)
+    if not src_onnx.is_file():
+        raise ov_error("CV_MODEL_001", f"Missing OWLv2 ONNX file: {src_onnx}")
+    onnx_meta = read_sidecar_meta(src_onnx)
+    rect = onnx_meta.get("owlv2_rect") if isinstance(onnx_meta, dict) else None
+    if not isinstance(rect, dict):
+        raise ov_error("CV_MODEL_002", f"{src_onnx} is not a variable-height OWLv2 export")
+    min_rows, max_rows = int(rect["min_rows"]), int(rect["max_rows"])
+    if not min_rows <= opt_rows <= max_rows:
+        raise ValueError(f"opt_rows must be in [{min_rows}, {max_rows}], got {opt_rows!r}")
+
+    import tensorrt as trt
+    import torch
+    from cv_edge_sdk.inference.trt import get_trt_logger
+
+    logger = get_trt_logger()
+    builder = trt.Builder(logger)
+    flags = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+    if strongly_typed:
+        flags |= 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+    network = builder.create_network(flags)
+    parser = trt.OnnxParser(network, logger)
+    if not parser.parse_from_file(str(src_onnx)):
+        msgs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
+        raise ov_error("CV_MODEL_002", f"TRT ONNX parse failed for {src_onnx}: {msgs}")
+
+    config = builder.create_builder_config()
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(workspace_mb) * 1024 * 1024)
+    if not strongly_typed:
+        config.set_flag(trt.BuilderFlag.FP16)
+    side_px = _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX
+    shapes = [(1, 3, rows * _OWLV2_PATCH_PX, side_px) for rows in (min_rows, opt_rows, max_rows)]
+    profile = builder.create_optimization_profile()
+    profile.set_shape("pixel_values", *shapes)
+    config.add_optimization_profile(profile)
+
+    serialized = builder.build_serialized_network(network, config)
+    if serialized is None:
+        raise ov_error("CV_MODEL_002", f"TensorRT build failed for {src_onnx}")
+    dst_engine.parent.mkdir(parents=True, exist_ok=True)
+    dst_engine.write_bytes(bytes(serialized))
+
+    cc = torch.cuda.get_device_capability(0)
+    meta = build_sidecar_meta(
+        precision="fp16",
+        engine_sha256=sha256_file(dst_engine),
+        onnx_sha256=sha256_file(src_onnx),
+        param_count=int(onnx_meta.get("param_count") or 0),
+        imgsz_hw=(side_px, side_px),
+        input_name="pixel_values",
+        output_names=("image_feats", "pred_boxes"),
+        input_shapes={"min": shapes[0], "opt": shapes[1], "max": shapes[2]},
+        sm_capability=f"sm_{cc[0]}{cc[1]}",
+        trt_version=str(trt.__version__),
+    )
+    meta["owlv2_rect"] = {"min_rows": min_rows, "max_rows": max_rows}
+    write_sidecar_meta(dst_engine, meta)
+    return dst_engine
