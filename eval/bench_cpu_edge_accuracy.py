@@ -27,7 +27,7 @@ import numpy as np
 from eval import cpu_edge_arms as arms
 from eval import davis_quality_common as common
 from eval.bench_davis_absent_prompts import ABSENT_PROMPTS
-from eval.cpu_edge_freeze import require_frozen
+from eval.cpu_edge_freeze import load_frozen, require_frozen
 from ov_analytics.eval_metrics import constrained_curves as constrained
 from ov_analytics.eval_metrics import detector_curves as curves
 
@@ -61,14 +61,22 @@ def _score_video(grounder: Any, name: str, vocabulary: tuple[str, ...]) -> dict[
 
 
 def run(args: argparse.Namespace) -> None:
-    if args.split == "test":
-        require_frozen(args.arm)
     arms.MEMOISE_VISION = True
     arm = arms.get_arm(args.arm)
     fingerprint = arm.fingerprint()
+    if args.split == "test":
+        if args.videos or args.checkpoint_root:
+            raise SystemExit("--videos and --checkpoint-root are for checks on dev")
+        require_frozen(args.arm, fingerprint=fingerprint)
     vocabulary = tuple(common.load_queries()["index_vocabulary"])
-    names = sorted(common.load_split(SPLIT)[args.split])
-    checkpoint_dir = arms.EDGE_DATA / "eval-checkpoints" / f"{args.arm}-{fingerprint[:16]}"
+    split_names = common.load_split(SPLIT)[args.split]
+    if args.videos:
+        if not set(args.videos) <= set(split_names):
+            raise SystemExit("--videos must be videos of the split")
+        split_names = list(args.videos)
+    names = arms.shard_of(split_names, args.shard)
+    root = args.checkpoint_root or arms.EDGE_DATA / "eval-checkpoints"
+    checkpoint_dir = root / f"{args.arm}-{fingerprint[:16]}"
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     grounder: Any = None
@@ -80,7 +88,7 @@ def run(args: argparse.Namespace) -> None:
             per_video[name] = json.loads(checkpoint.read_text(encoding="utf-8"))
             continue
         if grounder is None:
-            grounder = arm.build(arms.THREADS)
+            grounder = arm.build(args.threads)
         per_video[name] = _score_video(grounder, name, vocabulary)
         tmp = checkpoint.with_suffix(".tmp")
         tmp.write_text(json.dumps(per_video[name]), encoding="utf-8")
@@ -88,6 +96,8 @@ def run(args: argparse.Namespace) -> None:
         print(f"{args.arm} {name} ({time.perf_counter() - t_start:.0f} s)", flush=True)
     if grounder is not None:
         grounder.unload()
+    if args.out is None:
+        return
 
     report = {
         "benchmark": "davis2017-trainval CPU edge detector accuracy, one arm",
@@ -102,7 +112,7 @@ def run(args: argparse.Namespace) -> None:
             "score_floor": FLOOR,
             "matching": "class-agnostic, greedy in descending score order, IoU >= 0.5",
             "postprocessing": "filter_and_nms_detections with its defaults",
-            "runtime": f"OpenVINO CPU, {arms.THREADS} inference threads; accuracy run, not timed",
+            "runtime": "OpenVINO CPU; accuracy run, not timed, videos may be sharded",
         },
         "per_video": per_video,
     }
@@ -181,11 +191,12 @@ def compare(args: argparse.Namespace) -> None:
 
 
 def compare_test(args: argparse.Namespace) -> None:
-    frozen = require_frozen(None)
+    frozen = load_frozen()
+    candidate_role = "selected" if frozen.get("selected") else "report_only"
     reference = json.loads(args.reference.read_text(encoding="utf-8"))
     candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
     bins = {}
-    for role, artifact in (("B", reference), ("selected", candidate)):
+    for role, artifact in (("B", reference), (candidate_role, candidate)):
         entry = frozen[role]
         if (artifact["arm"], artifact["split"]) != (entry["arm"], "test"):
             raise ValueError(f"{role} must be the test run of {entry['arm']}")
@@ -196,13 +207,14 @@ def compare_test(args: argparse.Namespace) -> None:
         curves.videos_from_json(reference["per_video"]),
         bins["B"],
         curves.videos_from_json(candidate["per_video"]),
-        bins["selected"],
+        bins[candidate_role],
     )
     report = {
         "benchmark": "davis2017-trainval CPU edge detector accuracy, held-out test",
         "provenance": common.provenance(SPLIT),
         "arms": {"reference": reference["arm"], "candidate": candidate["arm"]},
-        "thresholds": {role: frozen[role]["t_star"] for role in ("B", "selected")},
+        "candidate_role": candidate_role,
+        "thresholds": {role: frozen[role]["t_star"] for role in ("B", candidate_role)},
         "bootstrap": "paired over videos, 10000 resamples, seed 0, 95% percentile interval",
         "deltas": deltas,
     }
@@ -217,7 +229,11 @@ def main() -> None:
     p_run = sub.add_parser("run")
     p_run.add_argument("--arm", choices=arms.arm_names(), required=True)
     p_run.add_argument("--split", choices=("dev", "test"), required=True)
-    p_run.add_argument("--out", type=Path, required=True)
+    p_run.add_argument("--out", type=Path, default=None)
+    p_run.add_argument("--shard", default=None, help="i/n: checkpoint only these videos, no --out")
+    p_run.add_argument("--threads", type=int, default=arms.THREADS)
+    p_run.add_argument("--videos", nargs="+", default=None, help="dev videos, for equality checks")
+    p_run.add_argument("--checkpoint-root", type=Path, default=None)
     p_run.set_defaults(fn=run)
     p_cmp = sub.add_parser("compare")
     p_cmp.add_argument("--runs", type=Path, nargs="+", required=True)
@@ -229,8 +245,13 @@ def main() -> None:
     p_test.add_argument("--out", type=Path, required=True)
     p_test.set_defaults(fn=compare_test)
     args = parser.parse_args()
-    if args.out.exists():
+    if args.out is None:
+        if not getattr(args, "shard", None) and not getattr(args, "videos", None):
+            parser.error("--out is required unless --shard or --videos is given")
+    elif args.out.exists():
         parser.error(f"{args.out} already exists and will not be overwritten; pass a new --out")
+    elif getattr(args, "shard", None) or getattr(args, "videos", None):
+        parser.error("--shard and --videos only write checkpoints; run without them for --out")
     args.fn(args)
 
 

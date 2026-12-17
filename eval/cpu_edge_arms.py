@@ -228,6 +228,24 @@ def _register_exported_students() -> None:
         _ARMS[dirname] = lambda d=dirname: _student_arm(d)  # type: ignore[misc]
 
 
+def shard_of(names: Sequence[str], spec: str | None) -> list[str]:
+    """Videos of shard `i/n`, balanced by frame count. All of `names` if `spec` is None."""
+    ordered = sorted(names)
+    if spec is None:
+        return ordered
+    index, count = (int(part) for part in spec.split("/"))
+    if not 0 <= index < count:
+        raise ValueError(f"shard must be i/n with 0 <= i < n, got {spec!r}")
+    frames = {name: len(common.load_sequence(name).frame_paths) for name in ordered}
+    shards: list[list[str]] = [[] for _ in range(count)]
+    load = [0] * count
+    for name in sorted(ordered, key=lambda n: (-frames[n], n)):
+        target = load.index(min(load))
+        shards[target].append(name)
+        load[target] += frames[name]
+    return sorted(shards[index])
+
+
 def register(name: str, factory: Callable[[], Arm]) -> None:
     _ARMS[name] = factory
 

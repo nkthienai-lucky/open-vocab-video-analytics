@@ -93,7 +93,7 @@ def _git(root: Path, *argv: str) -> None:
     subprocess.run(["git", "-C", str(root), *argv], check=True, capture_output=True)
 
 
-def test_test_split_is_locked_until_the_selection_is_committed(
+def test_test_split_is_locked_to_the_committed_arms_files_and_lags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     selected = tmp_path / "eval" / "davis_quality" / "selected_cpu_edge.json"
@@ -106,16 +106,26 @@ def test_test_split_is_locked_until_the_selection_is_committed(
     monkeypatch.setattr(cpu_edge_freeze.common, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(cpu_edge_freeze, "SELECTED", selected)
 
-    selected.write_text(json.dumps({"B": {"arm": "base"}, "selected": {"arm": "student"}}))
+    frozen = {
+        "B": {"arm": "base", "model_fingerprint": "aaa", "L_arm": 16},
+        "selected": None,
+        "report_only": {"arm": "student", "model_fingerprint": "bbb", "L_arm": 2},
+    }
+    selected.write_text(json.dumps(frozen))
     with pytest.raises(RuntimeError, match="must be committed"):
-        cpu_edge_freeze.require_frozen("student")
+        cpu_edge_freeze.require_frozen("student", fingerprint="bbb")
 
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-q", "-m", "freeze")
-    assert cpu_edge_freeze.require_frozen("student")["B"]["arm"] == "base"
+    assert cpu_edge_freeze.require_frozen("student", fingerprint="bbb", lags=[0, 2])["L_arm"] == 2
+    assert cpu_edge_freeze.require_frozen("base", fingerprint="aaa")["arm"] == "base"
     with pytest.raises(RuntimeError, match="not an arm frozen"):
-        cpu_edge_freeze.require_frozen("another")
+        cpu_edge_freeze.require_frozen("another", fingerprint="bbb")
+    with pytest.raises(RuntimeError, match="fingerprint"):
+        cpu_edge_freeze.require_frozen("student", fingerprint="re-exported")
+    with pytest.raises(RuntimeError, match="frozen at lags"):
+        cpu_edge_freeze.require_frozen("student", fingerprint="bbb", lags=[0, 3])
 
-    selected.write_text(json.dumps({"B": {"arm": "base"}, "selected": {"arm": "another"}}))
+    selected.write_text(json.dumps({**frozen, "selected": frozen["report_only"]}))
     with pytest.raises(RuntimeError, match="must be committed"):
-        cpu_edge_freeze.require_frozen("another")
+        cpu_edge_freeze.require_frozen("student", fingerprint="bbb")
