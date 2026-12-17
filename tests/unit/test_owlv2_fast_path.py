@@ -1,4 +1,4 @@
-"""When the CUDA-graph grounding path is used, and what happens when it cannot be."""
+"""When the single-copy grounding path is used, and what happens when it cannot be."""
 
 from __future__ import annotations
 
@@ -138,3 +138,11 @@ def test_out_of_memory_is_not_mistaken_for_a_capture_failure(
 def test_fp32_boxes_need_the_fast_path() -> None:
     with pytest.raises(ValueError, match="fast path only"):
         Owlv2Adapter(box_precision="fp32", fast_path=False)
+
+
+def test_cuda_graph_capture_is_opt_in() -> None:
+    assert Owlv2Adapter().fast_path is True
+    assert Owlv2Adapter().cuda_graph is False
+    assert Owlv2Adapter(cuda_graph=True).cuda_graph is True
+    with pytest.raises(ValueError, match="needs fast_path"):
+        Owlv2Adapter(fast_path=False, cuda_graph=True)

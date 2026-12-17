@@ -1,9 +1,13 @@
-"""CUDA-graph execution of one OWLv2 grounding call on a TensorRT vision engine.
+"""One OWLv2 grounding call on a TensorRT vision engine with a single device-to-host copy.
 
-The vision engine, the class head and the arithmetic of the HuggingFace post-processor are captured
-into one CUDA graph per input shape, and the results come back in a single device-to-host copy. The
-ordinary path in `owlv2.py` launches the same work from Python and blocks on the device a dozen
-times per call.
+The vision engine, the class head and the arithmetic of the HuggingFace post-processor run back to
+back on one stream, and the host waits for the device once. The ordinary path in `owlv2.py` blocks
+on the device a dozen times per call.
+
+Optionally that work is captured into a CUDA graph per input shape. Capture is process-wide in one
+respect that matters: while it is in progress, `cudaDeviceSynchronize` from any other thread fails
+in that thread. Graphs are therefore opt-in, for processes where nothing else uses CUDA while a new
+input shape or prompt count is first seen.
 
 This module never imports torch or TensorRT: the adapter passes them in.
 """
@@ -17,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-_MAX_CAPTURED_GRAPHS = 6
+_MAX_CACHED_SHAPES = 6
 _WARMUP_ITERS = 3
 
 
@@ -34,6 +38,7 @@ class FastGroundingOutput:
 @dataclass(slots=True)
 class _Capture:
     graph: Any
+    forward: Any
     context: Any
     pixels: Any
     query_embeds: Any
@@ -48,7 +53,7 @@ class _Capture:
 
 
 class Owlv2GraphExecutor:
-    """Replays vision engine + class head + box decoding for a fixed set of input shapes."""
+    """Runs vision engine + class head + box decoding, with per-shape buffers or graphs."""
 
     def __init__(
         self,
@@ -59,6 +64,7 @@ class Owlv2GraphExecutor:
         device: str,
         compute_dtype: Any,
         box_dtype: Any,
+        use_cuda_graph: bool,
     ) -> None:
         engine = getattr(runner, "_engine", None)
         if engine is None:
@@ -70,6 +76,7 @@ class Owlv2GraphExecutor:
         self._device = device
         self._compute_dtype = compute_dtype
         self._box_dtype = box_dtype
+        self._use_cuda_graph = use_cuda_graph
         self._input_name = str(runner.input_names[0])
         self._stream = torch_mod.cuda.Stream(device=device)
         self._captures: OrderedDict[tuple[Any, ...], _Capture] = OrderedDict()
@@ -128,16 +135,20 @@ class Owlv2GraphExecutor:
 
         current = torch.cuda.current_stream(self._device)
         self._stream.wait_stream(current)
+        graph: Any = None
+        scores = labels = boxes = objectness = None
         with torch.cuda.stream(self._stream):
             for _ in range(_WARMUP_ITERS):
                 forward()
         self._stream.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=self._stream, capture_error_mode="thread_local"):
-            scores, labels, boxes, objectness = forward()
+        if self._use_cuda_graph:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=self._stream, capture_error_mode="thread_local"):
+                scores, labels, boxes, objectness = forward()
         current.wait_stream(self._stream)
         return _Capture(
             graph=graph,
+            forward=forward,
             context=context,
             pixels=pixels,
             query_embeds=embeds,
@@ -165,7 +176,7 @@ class Owlv2GraphExecutor:
         key = (pixel_shape, tuple(int(d) for d in query_embeds.shape), with_objectness)
         capture = self._captures.get(key)
         if capture is None:
-            while len(self._captures) >= _MAX_CAPTURED_GRAPHS:
+            while len(self._captures) >= _MAX_CACHED_SHAPES:
                 torch.cuda.synchronize(self._device)
                 self._captures.popitem(last=False)
             capture = self._build(pixel_shape, query_embeds, query_mask, with_objectness)
@@ -177,16 +188,29 @@ class Owlv2GraphExecutor:
         capture.query_embeds.copy_(query_embeds)
         capture.query_mask.copy_(query_mask)
         capture.scale.fill_(max(frame_hw))
-        capture.graph.replay()
+        if capture.graph is not None:
+            capture.graph.replay()
+            scores, labels, boxes, objectness = (
+                capture.scores,
+                capture.labels,
+                capture.boxes,
+                capture.objectness,
+            )
+        else:
+            current = torch.cuda.current_stream(self._device)
+            self._stream.wait_stream(current)
+            with torch.cuda.stream(self._stream):
+                scores, labels, boxes, objectness = capture.forward()
+            current.wait_stream(self._stream)
 
         columns = [
-            capture.scores[0, :, None].float(),
-            capture.labels[0, :, None].float(),
-            capture.boxes[0].float(),
-            (capture.scores[0, :, None] > float(score_threshold)).float(),
+            scores[0, :, None].float(),
+            labels[0, :, None].float(),
+            boxes[0].float(),
+            (scores[0, :, None] > float(score_threshold)).float(),
         ]
-        if capture.objectness is not None:
-            columns.append(capture.objectness[0].reshape(-1, 1))
+        if objectness is not None:
+            columns.append(objectness[0].reshape(-1, 1))
         host = torch.cat(columns, dim=1).cpu().numpy()
 
         kept = host[host[:, 6] > 0.5]
@@ -194,5 +218,5 @@ class Owlv2GraphExecutor:
             scores=kept[:, 0],
             prompt_indices=kept[:, 1].astype(np.int64),
             boxes_xyxy=kept[:, 2:6],
-            objectness=kept[:, 7] if capture.objectness is not None else None,
+            objectness=kept[:, 7] if objectness is not None else None,
         )

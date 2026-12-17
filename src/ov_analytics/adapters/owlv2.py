@@ -468,6 +468,7 @@ class Owlv2Adapter:
         fast_path: bool = True,
         box_precision: Literal["model", "fp32"] = "model",
         rect_margin_rows: int = 0,
+        cuda_graph: bool = False,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -499,7 +500,11 @@ class Owlv2Adapter:
             raise ValueError(f"rect_margin_rows must be strict int >= 0, got {rect_margin_rows!r}")
         # Only read with a variable-height engine, see `export_owlv2_rect_vision_onnx`.
         self.rect_margin_rows = rect_margin_rows
+        if cuda_graph and not fast_path:
+            raise ValueError("cuda_graph=True needs fast_path=True")
         self.fast_path = bool(fast_path)
+        # Off by default: see the note on capture and other threads in `owlv2_fast.py`.
+        self.cuda_graph = bool(cuda_graph)
         self.box_precision = box_precision
         self._fast_executor: Owlv2GraphExecutor | None = None
         self._fast_path_failed = False
@@ -1034,7 +1039,7 @@ class Owlv2Adapter:
         score_threshold: float,
         torch_mod: Any,
     ) -> list[OpenVocabDetection] | None:
-        """One frame through the CUDA-graph executor, or `None` to use the ordinary path."""
+        """One frame through `Owlv2GraphExecutor`, or `None` to use the ordinary path."""
         if (
             not self.fast_path
             or self._fast_path_failed
@@ -1077,6 +1082,7 @@ class Owlv2Adapter:
                     box_dtype=(
                         torch_mod.float32 if self.box_precision == "fp32" else compute_dtype
                     ),
+                    use_cuda_graph=self.cuda_graph,
                 )
             out = self._fast_executor.run(
                 pixel_values,
@@ -1091,7 +1097,7 @@ class Owlv2Adapter:
             if _is_cuda_oom(exc):
                 raise
             get_logger("owlv2").warning(
-                f"OWLv2 CUDA-graph path failed ({exc}); using the ordinary TensorRT path"
+                f"OWLv2 single-copy path failed ({exc}); using the ordinary TensorRT path"
             )
             self._fast_path_failed = True
             if self._fast_executor is not None:
