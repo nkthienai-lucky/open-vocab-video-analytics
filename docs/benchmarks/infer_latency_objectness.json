@@ -1,0 +1,119 @@
+{
+  "benchmark": "Owlv2Adapter.ground() latency, interleaved arms",
+  "provenance": {
+    "harness": {
+      "sha": "fe11c3f7884e39903b3bc71c858cc5e3f0ae656d",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "fe11c3f7884e39903b3bc71c858cc5e3f0ae656d",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "torch": "2.11.0+cu128"
+  },
+  "protocol": {
+    "frames": 600,
+    "videos": "50 dev videos of split_recall.json, evenly spaced frames",
+    "prompts": 15,
+    "score_threshold": 0.18,
+    "repeats": 5,
+    "summary": "median over repeats",
+    "arms": {
+      "objectness_on": {
+        "engine": "owlv2_vision_fp16.engine",
+        "adapter": {
+          "compute_objectness": true
+        }
+      },
+      "objectness_off": {
+        "engine": "owlv2_vision_fp16.engine"
+      }
+    }
+  },
+  "summary": {
+    "objectness_on": {
+      "p50_ms": 23.577,
+      "p95_ms": 24.378,
+      "mean_ms": 23.628
+    },
+    "objectness_off": {
+      "p50_ms": 23.005,
+      "p95_ms": 23.749,
+      "mean_ms": 23.07
+    }
+  },
+  "runs": {
+    "objectness_on": [
+      {
+        "p50_ms": 23.319,
+        "p95_ms": 24.245,
+        "mean_ms": 23.41
+      },
+      {
+        "p50_ms": 23.421,
+        "p95_ms": 24.205,
+        "mean_ms": 23.469
+      },
+      {
+        "p50_ms": 23.872,
+        "p95_ms": 24.876,
+        "mean_ms": 24.033
+      },
+      {
+        "p50_ms": 23.577,
+        "p95_ms": 24.378,
+        "mean_ms": 23.628
+      },
+      {
+        "p50_ms": 23.587,
+        "p95_ms": 24.447,
+        "mean_ms": 23.651
+      }
+    ],
+    "objectness_off": [
+      {
+        "p50_ms": 22.768,
+        "p95_ms": 23.559,
+        "mean_ms": 22.846
+      },
+      {
+        "p50_ms": 22.861,
+        "p95_ms": 23.678,
+        "mean_ms": 22.937
+      },
+      {
+        "p50_ms": 23.304,
+        "p95_ms": 24.253,
+        "mean_ms": 23.45
+      },
+      {
+        "p50_ms": 23.005,
+        "p95_ms": 23.749,
+        "mean_ms": 23.07
+      },
+      {
+        "p50_ms": 23.036,
+        "p95_ms": 23.782,
+        "mean_ms": 23.094
+      }
+    ]
+  },
+  "outputs_vs_first_arm": {
+    "objectness_off": {
+      "frames": 600,
+      "frames_bitwise_identical": 600,
+      "frames_with_same_labels_in_same_order": 600,
+      "max_abs_score_diff_on_those_frames": 0.0,
+      "max_abs_box_diff_px_on_those_frames": 0.0,
+      "detections": {
+        "reference": 1704,
+        "arm": 1704
+      }
+    }
+  }
+}
