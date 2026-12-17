@@ -14,7 +14,9 @@ import importlib.util
 import json
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import types
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -100,6 +102,20 @@ def owlv2_grounder(*, device: str, engine: str | None = None, **kwargs: Any) -> 
         return Owlv2Adapter(device=device, **kwargs)
     runner = open_owlv2_vision_runner(MODELS_DIR / engine)
     return Owlv2Adapter(device=device, vision_runner=runner, **kwargs)
+
+
+def owlv2_module_at(revision: str) -> Any:
+    """`adapters/owlv2.py` as committed at `revision`, imported next to the checked-out one.
+
+    For comparing outputs or latency against an older adapter in the same environment. The module
+    resolves its own `ov_analytics` imports to the checkout.
+    """
+    source = _git(REPO_ROOT, "show", f"{revision}:src/ov_analytics/adapters/owlv2.py")
+    name = f"owlv2_at_{revision}"
+    module = types.ModuleType(name)
+    sys.modules[name] = module
+    exec(compile(source, f"{revision}:owlv2.py", "exec"), module.__dict__)
+    return module
 
 
 def _source_digest(module: str) -> str:

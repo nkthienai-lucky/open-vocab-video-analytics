@@ -1908,6 +1908,54 @@ class CudaProbe:
         free, total = self._torch.cuda.mem_get_info(self.device)
         return float((total - free) / (1024.0 * 1024.0))
 
+    def with_open_capture(self, fn: Callable[[], Any]) -> dict[str, Any]:
+        """Run `fn` while another thread holds a `thread_local` CUDA-graph capture open.
+
+        Reports whether that thread's capture completed and replayed correctly, and what either
+        side raised. A broken capture can leave torch unusable, so call this once per process.
+        """
+        torch = self._torch
+        opened, release = threading.Event(), threading.Event()
+        report: dict[str, Any] = {
+            "other_thread_capture_survived": False,
+            "other_thread_error": None,
+            "calling_thread_error": None,
+        }
+
+        def capture() -> None:
+            try:
+                stream = torch.cuda.Stream(device=self.device)
+                ones = torch.ones((256, 256), device=self.device)
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        _ = ones @ ones
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                    product = ones @ ones
+                    opened.set()
+                    release.wait(timeout=120.0)
+                    product = product + 1.0
+                graph.replay()
+                stream.synchronize()
+                report["other_thread_capture_survived"] = bool((product == 257.0).all().item())
+            except Exception as exc:
+                report["other_thread_error"] = repr(exc)[:400]
+            finally:
+                opened.set()
+
+        thread = threading.Thread(target=capture)
+        thread.start()
+        opened.wait(timeout=120.0)
+        try:
+            fn()
+        except Exception as exc:
+            report["calling_thread_error"] = repr(exc)[:400]
+        finally:
+            release.set()
+            thread.join()
+        return report
+
     def upload(self, array: np.ndarray) -> None:
         self._torch.from_numpy(array).to(self.device)
 
