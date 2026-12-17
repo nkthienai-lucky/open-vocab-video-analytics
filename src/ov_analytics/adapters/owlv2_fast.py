@@ -61,11 +61,25 @@ class _Shape:
     heads: OrderedDict[tuple[Any, ...], _Head]
 
 
+def _spare_contexts(runner: Any) -> list[Any]:
+    """Execution contexts of `runner`'s engine that no executor is using at the moment.
+
+    Destroying a context invalidates a CUDA-graph capture that another thread has open, so
+    contexts are recycled and live until the runner itself is discarded.
+    """
+    spares: list[Any] | None = getattr(runner, "_ov_spare_contexts", None)
+    if spares is None:
+        spares = []
+        runner._ov_spare_contexts = spares
+    return spares
+
+
 class Owlv2GraphExecutor:
     """Runs vision engine + class head + box decoding, with one TensorRT context per input shape.
 
-    Nothing here synchronises the whole device: `cudaDeviceSynchronize` invalidates a CUDA-graph
-    capture that another thread has open. All work is on `_stream`, so waiting for that is enough.
+    Nothing here synchronises the whole device or destroys an execution context: both invalidate a
+    CUDA-graph capture that another thread has open. All work is on `_stream`, so waiting for that
+    is enough, and contexts are recycled.
     """
 
     def __init__(
@@ -97,6 +111,8 @@ class Owlv2GraphExecutor:
     def close(self) -> None:
         with suppress(Exception):
             self._stream.synchronize()
+        if self._runner is not None:
+            _spare_contexts(self._runner).extend(s.context for s in self._shapes.values())
         self._shapes.clear()
         self._model = None
         self._engine = None
@@ -104,10 +120,12 @@ class Owlv2GraphExecutor:
 
     def _new_shape(self, pixel_shape: tuple[int, ...]) -> _Shape:
         torch = self._torch
-        context = self._engine.create_execution_context()
+        spares = _spare_contexts(self._runner)
+        context = spares.pop() if spares else self._engine.create_execution_context()
         if context is None:
             raise RuntimeError("TensorRT could not create an execution context")
         if context.set_input_shape(self._input_name, pixel_shape) is False:
+            spares.append(context)
             raise RuntimeError(f"TensorRT rejected input shape {pixel_shape}")
 
         pixels = torch.zeros(pixel_shape, dtype=torch.float32, device=self._device)
@@ -184,7 +202,8 @@ class Owlv2GraphExecutor:
         if shape is None:
             while len(self._shapes) >= _MAX_CACHED_SHAPES:
                 self._stream.synchronize()
-                self._shapes.popitem(last=False)
+                _, evicted = self._shapes.popitem(last=False)
+                _spare_contexts(self._runner).append(evicted.context)
             shape = self._new_shape(pixel_shape)
             self._shapes[pixel_shape] = shape
         else:

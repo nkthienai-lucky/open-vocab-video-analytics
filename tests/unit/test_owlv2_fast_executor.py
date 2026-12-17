@@ -227,3 +227,32 @@ def test_close_waits_for_the_executor_stream_only() -> None:
     executor.close()
     assert calls == []
     assert torch_mod.cuda.stream_obj.synchronisations == before + 1
+
+
+def test_an_evicted_shape_hands_its_context_to_the_next_one() -> None:
+    executor, _torch_mod, engine = _executor()
+    for rows in range(20, 20 + owlv2_fast._MAX_CACHED_SHAPES + 5):
+        _run(executor, 15, rows)
+    assert engine.contexts == owlv2_fast._MAX_CACHED_SHAPES
+
+
+def test_close_returns_contexts_to_the_runner_for_the_next_executor() -> None:
+    executor, torch_mod, engine = _executor()
+    runner = executor._runner
+    for rows in (32, 34):
+        _run(executor, 15, rows)
+    executor.close()
+    assert len(runner._ov_spare_contexts) == 2
+
+    successor = Owlv2GraphExecutor(
+        torch_mod=torch_mod,
+        runner=runner,
+        model=SimpleNamespace(class_predictor=lambda *_a: (_Tensor(), None)),
+        device="cuda:0",
+        compute_dtype="bfloat16",
+        box_dtype="bfloat16",
+        use_cuda_graph=False,
+    )
+    for rows in (32, 34):
+        _run(successor, 15, rows)
+    assert engine.contexts == 2
