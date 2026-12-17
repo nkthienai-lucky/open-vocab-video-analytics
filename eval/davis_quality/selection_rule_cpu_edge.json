@@ -1,0 +1,63 @@
+{
+  "written": "2026-12-17, before the CPU baseline or any CPU candidate was run on the dev videos in this phase",
+  "question": "Is there an open-vocabulary detector that delivers >= 10 detections/s on a 30 fps stream on the i7-10700 without a GPU, with accuracy that is measured and useful? If not, what is the measured speed/accuracy frontier?",
+  "split": "eval/davis_quality/split_recall.json; all decisions use the 50 dev videos only. The 28 test videos are run once, after eval/davis_quality/selected_cpu_edge.json is committed. No retuning after that.",
+  "vocabulary": "index_vocabulary of eval/davis_quality/retrieval_queries.json (15 prompts)",
+  "absent_prompts": "the 10 prompts of eval.bench_davis_absent_prompts.ABSENT_PROMPTS",
+  "bootstrap": "paired percentile bootstrap over videos, 10000 resamples, seed 0, 95% interval; thresholds are re-selected inside every resample where the statistic selects a threshold",
+  "baseline": {
+    "model": "EdgeOpenVocabAdapter, google/owlvit-base-patch32, data/models/owlvit_base_patch32_vision.xml (OpenVINO FP32, 768x768): the CPU grounder measured in wave9a_ceiling.json",
+    "prompt_formats": "measured twice: as the pipeline passes prompts today ('a person') and as the model card formats them ('a photo of a person')",
+    "comparison_baseline_B": "of the two prompt formats, the one with the higher dev Recall* (defined below); a tie goes to the format shipped today. Choosing the stronger one is deliberately unfavourable to the candidates."
+  },
+  "candidates": {
+    "no_training": [
+      "owlvit-base-patch32 at 512x512, OpenVINO FP32 (existing IR)",
+      "owlvit-base-patch32 at 768x768, OpenVINO INT8 post-training quantisation, calibrated on training-manifest images only",
+      "OmDet-Turbo Swin-T on OpenVINO CPU at its published 640x640, FP32 and, if the export quantises, INT8; smaller inputs if the model exports at them"
+    ],
+    "trained": [
+      "text-conditioned students distilled from OmDet-Turbo and trained only on images listed in the committed training manifest, at one or more input sizes, FP32 and INT8"
+    ],
+    "additions": "further arms or training runs may be added until selected_cpu_edge.json is committed, under this same rule. Every arm that is run on the dev videos is reported, including the ones that fail."
+  },
+  "accuracy_on_dev": {
+    "detections": "every frame of the 50 dev videos, detector boxes without tracker, score floor 0.02, filter_and_nms_detections with its defaults for every arm, class-agnostic greedy matching in descending score order at IoU 0.5",
+    "P0": 0.3967,
+    "P0_source": "pooled dev precision of OWLv2-base at its pipeline threshold 0.18, docs/benchmarks/infer_bakeoff_dev_owlv2_base_trt.json",
+    "A0": 0.106,
+    "A0_source": "false boxes per frame of OWLv2-base at 0.18 under the absent prompts on dev (0.0860, same artifact) plus the 0.02 allowance used in selection_rule_infer.json",
+    "operating_threshold": "t* = the score threshold (0.001 bins) with the highest pooled dev recall among thresholds with pooled precision >= P0 and pooled false boxes per frame under the absent prompts <= A0; of equal recalls the highest threshold",
+    "Recall*": "pooled dev recall at t*; 0 if no threshold satisfies both constraints",
+    "also_reported": "recall at precision >= 0.3/0.4/0.5/0.6/0.7 without the absent constraint, and absent false boxes/frame at those thresholds"
+  },
+  "speed": {
+    "hardware": "i7-10700 (8 cores / 16 threads), WSL2, nothing else running on the CPU or GPU during the measurement",
+    "threads": "OpenVINO LATENCY hint, INFERENCE_NUM_THREADS=8, hyper-threading off, cv2 threads 1. The baseline is additionally reported at its shipped wave9a setting of 4 threads.",
+    "detector_latency": "wall time of ground() including preprocessing, inference, postprocessing and NMS, 15 prompts, text features cached, decoded DAVIS dev frames preloaded, all measured arms and the baseline interleaved frame by frame, 3 repeats, median over repeats of p50 and p95",
+    "detections_per_second": "HotPathPipeline with the proposed CPU profile (async grounding, async SigLIP 2 embedding on OpenVINO CPU, keyframe interval 2), dev frames fed at a paced 30 fps for 60 s per run, motion gate disabled so the number is capacity and not scene content; detector results applied to the tracker divided by wall seconds; median of 3 repeats, arms interleaved by run"
+  },
+  "eligible_if_all": [
+    "interleaved ground() p50 <= 100 ms",
+    "median paced detections/s >= 10.0",
+    "Recall* >= 0.30",
+    "Recall* - Recall*(B): paired interval lower bound >= -0.050",
+    "code and weights of the shipped model are Apache-2.0, MIT or BSD"
+  ],
+  "selection": "among eligible arms the highest Recall*; arms within 0.010 of it are a tie, broken by the lower interleaved ground() p50. No eligible arm: nothing is selected, no profile is claimed to meet the target, and the frontier is reported.",
+  "pipeline_operating_point": {
+    "score_map": "monotone piecewise-linear map of raw scores (as for OmDetTurboGrounder): t* -> 0.18 and t30 -> 0.30, where t30 is the lowest threshold at which the arm's pooled dev precision is >= 0.6246 (OWLv2-base dev precision at 0.30). If that does not exist or is not above t*, t30 = t* + (1 - t*) / 3. If t* does not exist, the arm is run with raw scores only.",
+    "applied_to": "the selected arm and B, by the same procedure. The baseline is also reported as it ships today (raw scores, shipped prompt format)."
+  },
+  "pipeline_evaluation": {
+    "config": "PipelineConfig.for_open_vocab with keyframe_interval 2 for every arm, SigLIP 2 embeddings as in eval.bench_davis_tracking, class-agnostic CLEAR MOT matching at IoU 0.5",
+    "lags": "L=0, and L_arm = ceil(interleaved ground() p50 * 30 / 1000) frames, the delay the arm's own latency causes on a 30 fps stream",
+    "role": "reported for dev and test; it is not a selection criterion, because a fixed tracker activation threshold dominated a pipeline F1 comparison in the previous phase"
+  },
+  "test": {
+    "freeze": "selected_cpu_edge.json records the selected arm (or none), B, both t*, both score maps, L_arm, model file hashes and the code revision, and is committed before any CPU arm of this phase sees a test video",
+    "runs": "once each, for B and for the selected arm: detector-level recall, precision and absent-class false boxes at the frozen t* with paired intervals; pipeline recall, precision, F1 at L=0 and L_arm with paired intervals; pipeline false boxes under the absent prompts. The baseline as shipped is run through the pipeline on test once as well.",
+    "claims": "an accuracy improvement over B is claimed only for a metric whose paired test interval excludes 0; otherwise the result is reported as not distinguishable"
+  },
+  "open_vocabulary_claim": "a student is called text-conditioned only if prompts enter at run time as text embeddings. What it detects for class names that were excluded from its training vocabulary is measured separately and reported; it is not a selection criterion. A closed-set model is never described as open-vocabulary."
+}
