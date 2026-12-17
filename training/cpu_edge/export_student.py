@@ -130,6 +130,8 @@ def main() -> None:
             )
         to_ir(onnx_path, out_dir / "text_encoder.xml")
         tokenizer.save_pretrained(str(out_dir / "tokenizer"))
+        # Prompt embeddings for INT8 calibration, which runs without torch.
+        np.save(out_dir / "train_text.npy", text_embeddings(TRAIN_NAMES).numpy())
 
         f32 = {"INFERENCE_PRECISION_HINT": "f32"}
         detector = core.compile_model(str(out_dir / "detector.xml"), "CPU", f32)
