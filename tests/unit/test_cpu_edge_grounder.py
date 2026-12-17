@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from cv_edge_sdk.observability.errors import AppError
 
+from ov_analytics.adapters import create_open_vocab_grounder
 from ov_analytics.adapters.edge_grounder import (
     CompiledPromptCpuGrounder,
     ScoreMap,
@@ -227,3 +228,11 @@ def test_cpu_edge_profile_is_opt_in() -> None:
         "max_crops_per_keyframe",
         "cmc_max_width",
     }
+
+
+def test_factory_builds_the_cpu_edge_grounder_from_a_model_dir(tmp_path: Path) -> None:
+    _student(tmp_path, [[0.9]], [[0.5, 0.5, 0.5, 0.5]])
+    grounder = create_open_vocab_grounder("cpu-edge", model_dir=tmp_path)
+    assert isinstance(grounder, TextConditionedCpuGrounder)
+    with pytest.raises(ValueError, match="model_dir"):
+        create_open_vocab_grounder("cpu-edge")
