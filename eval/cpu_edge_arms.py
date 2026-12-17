@@ -1,0 +1,155 @@
+"""Detector arms of the CPU edge benchmark (eval/davis_quality/selection_rule_cpu_edge.json).
+
+An arm is one model at one input size and precision, with its published prompt format, behind the
+`ground(frame_bgr, prompts, score_threshold=...)` interface of the pipeline.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from eval import davis_quality_common as common
+from ov_analytics.adapters.edge_grounder import EdgeOpenVocabAdapter
+from ov_analytics.runtime import OpenVinoMultiTensorRunner
+from ov_analytics.schemas import OpenVocabDetection
+
+MODELS = common.MODELS_DIR
+EDGE_DATA = common.REPO_ROOT / "data" / "cpu-edge"
+EXPORTS = EDGE_DATA / "export"
+THREADS = 8
+# Accuracy runs ground every frame twice, with two prompt sets, and set this so that the second call
+# reuses the vision output. Latency runs never set it.
+MEMOISE_VISION = False
+
+
+class _LastInputMemo:
+    """One-entry memo in front of a vision runner: same pixels in, same tensors out."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._key: bytes | None = None
+        self._value: Any = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def infer(self, inputs: Any, **kwargs: Any) -> Any:
+        key = hashlib.sha256(np.ascontiguousarray(inputs["pixel_values"]).tobytes()).digest()
+        if key != self._key:
+            self._value = self._inner.infer(inputs, **kwargs)
+            self._key = key
+        return self._value
+
+
+class PromptTemplate:
+    """Formats prompts for the wrapped grounder and reports detections under the original ones."""
+
+    estimated_vram_mb = 0
+
+    def __init__(self, inner: Any, template: str) -> None:
+        self._inner = inner
+        self._template = template
+
+    def load(self) -> None:
+        self._inner.load()
+
+    def unload(self) -> None:
+        self._inner.unload()
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        formatted = [self._template.format(p) for p in prompts]
+        found = self._inner.ground(frame_bgr, formatted, score_threshold=score_threshold)
+        return [d.model_copy(update={"label": prompts[d.prompt_index]}) for d in found]
+
+
+@dataclass(frozen=True)
+class Arm:
+    description: str
+    files: tuple[Path, ...]
+    build: Callable[[int], Any]
+
+    def fingerprint(self) -> str:
+        h = hashlib.sha256()
+        h.update(self.description.encode())
+        for path in self.files:
+            with path.open("rb") as fh:
+                h.update(hashlib.file_digest(fh, "sha256").digest())
+        return h.hexdigest()
+
+
+def _owlvit(xml: Path, template: str | None) -> Callable[[int], Any]:
+    def build(threads: int) -> Any:
+        runner: Any = OpenVinoMultiTensorRunner(
+            xml,
+            performance_hint="LATENCY",
+            num_threads=threads,
+            enable_hyper_threading=False,
+            verify_sha256=True,
+            strict_meta=True,
+        )
+        if MEMOISE_VISION:
+            runner = _LastInputMemo(runner)
+        adapter = EdgeOpenVocabAdapter(device="cpu", estimated_vram_mb=0, vision_runner=runner)
+        return adapter if template is None else PromptTemplate(adapter, template)
+
+    return build
+
+
+def _owlvit_arm(description: str, stem: str, template: str | None) -> Arm:
+    xml = MODELS / f"{stem}.xml"
+    if not xml.is_file():
+        xml = EXPORTS / f"{stem}.xml"
+    return Arm(description, (xml, xml.with_suffix(".bin")), _owlvit(xml, template))
+
+
+CARD = "a photo of {}"
+
+_ARMS: dict[str, Callable[[], Arm]] = {
+    "owlvit768_shipped": lambda: _owlvit_arm(
+        "owlvit-base-patch32 768x768 OpenVINO FP32, prompts as the pipeline passes them",
+        "owlvit_base_patch32_vision",
+        None,
+    ),
+    "owlvit768_card": lambda: _owlvit_arm(
+        "owlvit-base-patch32 768x768 OpenVINO FP32, model-card prompts ('a photo of a person')",
+        "owlvit_base_patch32_vision",
+        CARD,
+    ),
+    "owlvit512_card": lambda: _owlvit_arm(
+        "owlvit-base-patch32 512x512 OpenVINO FP32, model-card prompts",
+        "owlvit_base_patch32_512_vision",
+        CARD,
+    ),
+    "owlvit768_int8_card": lambda: _owlvit_arm(
+        "owlvit-base-patch32 768x768 OpenVINO INT8 PTQ, model-card prompts",
+        "owlvit_base_patch32_vision_int8",
+        CARD,
+    ),
+}
+
+
+def register(name: str, factory: Callable[[], Arm]) -> None:
+    _ARMS[name] = factory
+
+
+def arm_names() -> list[str]:
+    return sorted(_ARMS)
+
+
+def get_arm(name: str) -> Arm:
+    try:
+        return _ARMS[name]()
+    except KeyError:
+        raise ValueError(f"unknown arm {name!r}; known: {', '.join(arm_names())}") from None
