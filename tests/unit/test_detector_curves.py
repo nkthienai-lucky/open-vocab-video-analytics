@@ -120,3 +120,13 @@ def test_fixed_threshold_deltas_refuse_different_videos() -> None:
     b = curves.videos_from_json({"b": _video({}, {})})
     with pytest.raises(ValueError, match="different videos"):
         curves.paired_fixed_threshold_deltas(a, 180, b, 300, resamples=10)
+
+
+def test_paired_rate_delta_pools_counts_over_frames() -> None:
+    ref = {"a": (2, 10), "b": (0, 30)}
+    cand = {"a": (6, 10), "b": (4, 30)}
+    out = curves.paired_rate_delta(ref, cand, resamples=500)
+    assert out["reference"] == pytest.approx(0.05)
+    assert out["candidate"] == pytest.approx(0.25)
+    assert out["ci95"][0] == pytest.approx(4 / 30)
+    assert out["ci95"][1] == pytest.approx(0.4)

@@ -225,3 +225,33 @@ def paired_fixed_threshold_deltas(
         }
         for i, key in enumerate(keys)
     }
+
+
+def paired_rate_delta(
+    reference: Mapping[str, tuple[int, int]],
+    candidate: Mapping[str, tuple[int, int]],
+    *,
+    resamples: int = 10_000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Candidate minus reference of a pooled per-frame rate, from `{video: (count, frames)}`."""
+    names = sorted(reference)
+    if names != sorted(candidate):
+        raise ValueError("reference and candidate were scored on different videos")
+    ref = np.asarray([reference[n] for n in names], dtype=np.float64)
+    cand = np.asarray([candidate[n] for n in names], dtype=np.float64)
+
+    def rate(totals: np.ndarray) -> np.ndarray:
+        out: np.ndarray = totals[..., 0] / totals[..., 1]
+        return out
+
+    draws = np.random.default_rng(seed).integers(0, len(names), size=(resamples, len(names)))
+    deltas = rate(cand[draws].sum(axis=1)) - rate(ref[draws].sum(axis=1))
+    low, high = np.percentile(deltas, [2.5, 97.5])
+    before, after = float(rate(ref.sum(axis=0))), float(rate(cand.sum(axis=0)))
+    return {
+        "reference": before,
+        "candidate": after,
+        "delta": after - before,
+        "ci95": [float(low), float(high)],
+    }

@@ -269,6 +269,17 @@ def compare_test(args: argparse.Namespace) -> None:
         curves.score_bin(threshold),
     )
     absent = deltas["false_boxes_per_frame_absent_prompts"]
+    pipeline_absent = curves.paired_rate_delta(
+        *(
+            {
+                name: (int(row["boxes"]), int(row["frames"]))
+                for name, row in json.loads(path.read_text(encoding="utf-8"))["results"]["default"][
+                    "per_sequence"
+                ].items()
+            }
+            for path in (args.reference_pipeline_absent, args.candidate_pipeline_absent)
+        )
+    )
     holds = {
         "recall_interval_above_zero": deltas["recall"]["ci95"][0] > 0.0,
         "precision_not_lower_beyond_noise": deltas["precision"]["ci95"][1] >= 0.0,
@@ -281,6 +292,7 @@ def compare_test(args: argparse.Namespace) -> None:
         "thresholds": {"owlv2_base_trt": REFERENCE_THRESHOLD, winner["winner"]: threshold},
         "bootstrap": "paired over videos, 10000 resamples, seed 0, 95% percentile interval",
         "deltas": deltas,
+        "pipeline_false_boxes_per_frame_absent_prompts": pipeline_absent,
         "criteria": holds,
         "holds": all(holds.values()),
         "latency_ground_ms": {
@@ -289,7 +301,13 @@ def compare_test(args: argparse.Namespace) -> None:
         "memory_mb": {d["detector"]: d["memory_mb"] for d in (reference, candidate)},
     }
     common.write_artifact(args.out, report)
-    print(json.dumps({"deltas": deltas, "criteria": holds, "holds": report["holds"]}, indent=2))
+    summary = {
+        "deltas": deltas,
+        "pipeline_absent": pipeline_absent,
+        "criteria": holds,
+        "holds": report["holds"],
+    }
+    print(json.dumps(summary, indent=2))
 
 
 def main() -> None:
@@ -310,6 +328,8 @@ def main() -> None:
     p_test.add_argument("--selection", type=Path, required=True)
     p_test.add_argument("--reference", type=Path, required=True)
     p_test.add_argument("--candidate", type=Path, required=True)
+    p_test.add_argument("--reference-pipeline-absent", type=Path, required=True)
+    p_test.add_argument("--candidate-pipeline-absent", type=Path, required=True)
     p_test.add_argument("--out", type=Path, required=True)
     p_test.set_defaults(fn=compare_test)
     args = parser.parse_args()

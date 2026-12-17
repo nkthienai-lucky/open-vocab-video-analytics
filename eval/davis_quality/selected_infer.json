@@ -2,8 +2,16 @@
   "frozen": "2026-12-17, after all dev runs and before any run of this branch on the 28 test videos",
   "rule": "eval/davis_quality/selection_rule_infer.json, unchanged since it was committed",
   "reference": {
-    "grounder": {"engine": "owlv2_vision_fp16.engine", "fast_path": false},
-    "dev": {"recall": 0.2796, "precision": 0.6279, "absent_false_boxes_per_frame": 0.0280, "ground_p50_ms": 23.59}
+    "grounder": {
+      "engine": "owlv2_vision_fp16.engine",
+      "fast_path": false
+    },
+    "dev": {
+      "recall": 0.2796,
+      "precision": 0.6279,
+      "absent_false_boxes_per_frame": 0.028,
+      "ground_p50_ms": 23.59
+    }
   },
   "A_pure_speedup": {
     "selected": "CUDA-graph grounding path, default on a TensorRT engine",
@@ -11,7 +19,10 @@
   },
   "B_owlv2_output_changing": {
     "selected": "square_box32",
-    "grounder": {"engine": "owlv2_vision_fp16.engine", "box_precision": "fp32"},
+    "grounder": {
+      "engine": "owlv2_vision_fp16.engine",
+      "box_precision": "fp32"
+    },
     "dev_outcomes": {
       "square_box32": "eligible: recall +0.0007 [-0.0023, +0.0033], precision +0.0012 [-0.0033, +0.0075], absent 0.0280, p50 21.65 ms",
       "rect0": "not eligible: precision interval reaches -0.0305 (limit -0.030); p50 10.82 ms",
@@ -23,19 +34,39 @@
     }
   },
   "C_detector_bake_off": {
-    "winner": null,
+    "winner": "omdet_turbo_tiny",
+    "threshold": 0.361,
     "evidence": "docs/benchmarks/infer_bakeoff_dev.json",
-    "action": "nothing integrated, OWLv2-base stays; no detector is run on test"
+    "dev": "recall@P0 0.708 vs 0.519, delta +0.189 [+0.017, +0.443]; absent false boxes per frame 0.087 vs 0.086; device memory +702 MiB",
+    "amended": "2026-12-17. The first freeze (5947a2d) recorded no winner. That was a harness bug: OmDet-Turbo was given \"a person\" where its model card uses \"person\", against this rule's note that prompt formatting is the published one. Found by an independent reviewer. Rule unchanged; the wrong run is infer_bakeoff_dev_omdet_turbo_tiny_article_prompts.json.",
+    "action": "run on test once as section D requires; if it holds, it becomes selectable as an opt-in grounder; no default changes"
   },
   "D_test": {
-    "selected_arms": ["reference", "square_box32"],
+    "selected_arms": [
+      "reference",
+      "square_box32"
+    ],
     "report_only_arms": {
       "rect8": {
-        "grounder": {"engine": "owlv2_vision_rect_fp16.engine", "rect_margin_rows": 8},
+        "grounder": {
+          "engine": "owlv2_vision_rect_fp16.engine",
+          "rect_margin_rows": 8
+        },
         "why": "the only variant under 15 ms whose dev recall and precision deltas both have positive point estimates; it ships opt-in as the low-latency option, so its held-out accuracy and absent-class cost should be on record",
         "constraint": "declared here before the test run; the test result cannot make it selected or a default, whatever it is"
       }
     },
-    "runs": "each arm once: eval.bench_davis_tracking --split test --split-file eval/davis_quality/split_recall.json --lags 0 3, and eval.bench_davis_absent_prompts --split test --split-file eval/davis_quality/split_recall.json --configs default"
+    "runs": "each arm once: eval.bench_davis_tracking --split test --split-file eval/davis_quality/split_recall.json --lags 0 3, and eval.bench_davis_absent_prompts --split test --split-file eval/davis_quality/split_recall.json --configs default",
+    "winner_under_C": {
+      "frozen": "2026-12-17, before OmDet-Turbo was run on any test video",
+      "detector_level": "eval.bench_davis_detector_bakeoff run --split test for owlv2_base_trt and omdet_turbo_tiny, then compare-test: OWLv2 at 0.18, OmDet-Turbo at 0.361, paired intervals",
+      "holds_if_all": [
+        "recall delta: lower bound of the paired interval > 0",
+        "precision delta: upper bound of the paired interval >= 0",
+        "false boxes per frame under the 10 absent-class prompts: at most reference + 0.02 (the margin of section C)"
+      ],
+      "pipeline": "reported, not a criterion: eval.bench_davis_tracking lags 0 and 3 and eval.bench_davis_absent_prompts (default profile) with {\"detector\": \"omdet-turbo\"}, paired against the reference artifacts of the first test run (infer_tracking_test_reference.json, infer_absent_test_reference.json). Its score map is fixed in adapters/grounding_dino.py from dev.",
+      "seen_on_dev_before_freezing": "pipeline lag 0 on dev: recall +0.279 [+0.129, +0.397], precision -0.049 [-0.184, +0.094], false positives per frame +0.509 [+0.166, +0.925]"
+    }
   }
 }
