@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import inspect
 import math
+import re
 from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any
@@ -19,6 +20,16 @@ from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection
 
 DEFAULT_GROUNDING_DINO_MODEL = "IDEA-Research/grounding-dino-tiny"
+_LEADING_ARTICLE = re.compile(r"^(?:a|an|the)\s+", re.IGNORECASE)
+
+
+def omdet_class_names(prompts: Sequence[str]) -> list[str]:
+    """Prompts as OmDet-Turbo takes them: bare class names, `"a remote"` -> `"remote"`.
+
+    Its model card passes `["cat", "remote"]`, unlike the Grounding DINO family, whose cards pass
+    `["a cat", "a remote control"]`. With the article left in, OmDet-Turbo fires on absent classes.
+    """
+    return [_LEADING_ARTICLE.sub("", p.strip(), count=1) for p in prompts]
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -314,7 +325,8 @@ class HfZeroShotGrounder:
         h, w = frame_hw
         omdet = str(getattr(self._model.config, "model_type", "")).startswith("omdet")
         if omdet:
-            inputs = self._processor(images=image, text=[list(prompts)], return_tensors="pt")
+            classes = omdet_class_names(prompts)
+            inputs = self._processor(images=image, text=[classes], return_tensors="pt")
         else:
             text = " ".join(f"{p.lower()}." for p in prompts)
             inputs = self._processor(images=image, text=text, return_tensors="pt")
@@ -324,13 +336,13 @@ class HfZeroShotGrounder:
         if omdet:
             result = self._processor.post_process_grounded_object_detection(
                 outputs,
-                text_labels=[list(prompts)],
+                text_labels=[classes],
                 target_sizes=[(h, w)],
                 threshold=floor,
                 nms_threshold=1.0,
             )[0]
             names = result.get("text_labels", result.get("classes", result.get("labels")))
-            labels = [list(prompts).index(str(name)) for name in names]
+            labels = [classes.index(str(name)) for name in names]
             return (
                 result["boxes"].float().cpu().numpy().reshape(-1, 4),
                 result["scores"].float().cpu().numpy(),
