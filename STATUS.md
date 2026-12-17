@@ -371,17 +371,38 @@ Margin 8 was added after the other margins had been scored on dev, under the unc
 
 On held-out videos margin 8 shows no accuracy loss that these intervals can see, and the absent-class increase seen on dev did not repeat in boxes (one more track). The selected FP32-box variant is a null result.
 
-**Detector bake-off**, dev split, `3362` frames, same 15 prompts, same NMS, class-agnostic matching at IoU `0.5` without the tracker (`5b07e17`, [comparison](./docs/benchmarks/infer_bakeoff_dev.json), per-detector runs and operating curves in `docs/benchmarks/infer_bakeoff_dev_*.json`). `P0 = 0.397` is the precision of OWLv2-base at its pipeline threshold `0.18`. Every model is Apache-2.0 at the revision recorded in its artifact. Latency is one non-interleaved pass on the stated runtime; TensorRT and PyTorch rows are not like for like. Device memory is the increase in device-wide memory in use, including allocator caches.
+**Detector bake-off**, dev split, `3362` frames, same 15 prompts, same NMS, class-agnostic matching at IoU `0.5` without the tracker ([comparison](./docs/benchmarks/infer_bakeoff_dev.json), per-detector runs and operating curves in `docs/benchmarks/infer_bakeoff_dev_*.json`). `P0 = 0.397` is the precision of OWLv2-base at its pipeline threshold `0.18`. Prompts are formatted as each model card does: bare class names for OmDet-Turbo (`person`), phrases with articles for the others (`a person`). Every model is Apache-2.0 at the revision recorded in its artifact. Latency is one non-interleaved pass on the stated runtime; TensorRT and PyTorch rows are not like for like. Device memory is the increase in device-wide memory in use, including allocator caches.
 
 | Detector | Runtime | Recall @ `P0` | Delta vs reference [95% CI] | Absent false boxes/frame at that threshold | `ground()` p50 / p95 ms | Device MiB | Rule |
 |---|---|---|---|---|---|---|---|
 | OWLv2-base (reference) | TRT FP16 | `0.519` | reference | `0.086` | `25.1` / `46.8` | `508` | reference |
 | OWLv2-base | PyTorch BF16 | `0.502` | `-0.018` [`-0.025`, `+0.010`] | `0.084` | `41.0` / `63.1` | `480` | no gain |
 | OWLv2-large-patch14 | PyTorch BF16 | `0.355` | `-0.164` [`-0.252`, `-0.026`] | `0.011` | `167.7` / `271.3` | `1110` | worse |
-| OmDet-Turbo Swin-T | PyTorch BF16 autocast | **`0.735`** | **`+0.216`** [`+0.018`, `+0.481`] | **`0.931`** | `107.3` / `176.8` | `702` | fails: absent |
+| **OmDet-Turbo Swin-T** | PyTorch BF16 autocast | **`0.708`** | **`+0.189`** [`+0.017`, `+0.443`] | `0.087` | `102.3` / `123.9` | `702` | **passes all four** |
 | MM-Grounding-DINO tiny | PyTorch BF16 autocast | `0.656` | `+0.137` [`-0.082`, `+0.414`] | `0.711` | `263.5` / `407.1` | `5766` | fails: interval, absent |
 | LLMDet tiny | PyTorch BF16 autocast | `0.609` | `+0.090` [`-0.157`, `+0.387`] | `1.394` | `243.8` / `270.5` | `2984` | fails: interval, absent |
 
-No candidate passed, so nothing was integrated into the pipeline and nothing from the bake-off was run on test. The three closed-set-style detectors find more DAVIS foreground objects at matched precision, and also put a box on something when asked for an elephant: at the matched threshold they emit `8x` to `16x` the reference's false boxes under absent-class prompts.
+> **History.** The first version of this section said no detector passed. That was a harness bug: OmDet-Turbo was sent `a person` where its model card uses `person`, and with the article it emitted `0.931` false boxes/frame under absent-class prompts and failed that criterion. An independent reviewer found it and showed that changing only the prompt format reverses the verdict. The wrong run is kept ([run](./docs/benchmarks/infer_bakeoff_dev_omdet_turbo_tiny_article_prompts.json), [comparison](./docs/benchmarks/infer_bakeoff_dev_article_prompts.json)). The rule was not changed. MM-Grounding-DINO and LLMDet were checked and already received token for token what their cards produce, so they were not re-run.
+
+**OmDet-Turbo on the held-out test**, `28` videos, `1962` frames, once, frozen in `3eada84` before it saw a test video ([detector level](./docs/benchmarks/infer_bakeoff_test.json), [pipeline paired CIs](./docs/benchmarks/infer_tracking_test_omdet_vs_reference.json)). Thresholds from dev: OWLv2 `0.18`, OmDet-Turbo `0.361`. In the pipeline its scores are mapped onto OWLv2's scale with two anchors fixed from dev. The OWLv2 pipeline columns are the reference runs of the first test run above (`5947a2d`), not re-run.
+
+| Held-out test | OWLv2-base | OmDet-Turbo | Delta [95% CI] |
+|---|---|---|---|
+| Detector recall | `0.297` | `0.673` | **`+0.376`** [`+0.258`, `+0.488`] |
+| Detector precision | `0.312` | `0.464` | `+0.152` [`+0.016`, `+0.329`] |
+| Detector absent false boxes/frame | `0.123` | `0.029` | `-0.094` [`-0.233`, `+0.008`] |
+| Pipeline recall, `L=0` | `0.078` | `0.581` | `+0.504` [`+0.418`, `+0.595`] |
+| Pipeline precision, `L=0` | `0.400` | `0.637` | `+0.237` [`+0.009`, `+0.527`] |
+| Pipeline F1, `L=0` | `0.130` | `0.608` | `+0.478` [`+0.343`, `+0.615`] |
+| Pipeline false positives/frame, `L=0` | `0.288` | `0.816` | `+0.529` [`-0.049`, `+1.410`] |
+| Pipeline recall, `L=3` | `0.066` | `0.511` | `+0.445` [`+0.365`, `+0.528`] |
+| Pipeline precision, `L=3` | `0.367` | `0.575` | `+0.207` [`-0.010`, `+0.496`] |
+| Pipeline F1, `L=3` | `0.111` | `0.541` | `+0.430` [`+0.307`, `+0.551`] |
+| Pipeline false positives/frame, `L=3` | `0.278` | `0.933` | `+0.655` [`+0.079`, `+1.510`] |
+| Pipeline absent false boxes/frame | `0.009` | `0.000` | `-0.009` [`-0.027`, `0.000`] |
+
+It holds on the criteria frozen for test (recall interval above zero, precision not lower beyond noise, absent-class boxes within `+0.02`). It is selectable as an **opt-in** grounder, `ov_analytics.adapters.create_open_vocab_grounder("omdet-turbo")`; the default is still OWLv2. What it costs, on the same test run: `ground()` p50 `102.5 ms` / p95 `126.4 ms` in PyTorch against `24.9` / `44.1 ms` for OWLv2 on TensorRT, `+702` against `+508 MiB` of device memory, and `timm`, which this project does not depend on. In the pipeline it also emits more false positives per frame (on dev at `L=0`, `+0.509` [`+0.166`, `+0.925`]). It reports no objectness, so the search profile's recovery does nothing with it. The `L=3` rows deliver detections 3 frames late for both detectors and do not model OmDet's higher latency.
+
+**Fixes to the default path after independent review.** (1) Each prompt count had its own TensorRT execution context. Against `7328b69`, three alternated fresh processes per arm: device memory added after seeing 7 counts `446 -> 2 MiB` (base `0`), and p50 when cycling through 7 counts `122.6 -> 22.0 ms` (base `23.4`) ([before](./docs/benchmarks/infer_fix_prompt_counts_before.json), [after](./docs/benchmarks/infer_fix_prompt_counts_after.json)). (2) With a `thread_local` CUDA-graph capture open in another thread, a seventh prompt count, a seventh input shape and `close()` each invalidated that capture. Waiting on the executor's stream instead of the device fixed only the first ([intermediate](./docs/benchmarks/infer_fix_capture_stream_sync_only.json)); destroying a TensorRT context also invalidates it, so contexts are now recycled. All three pass ([before](./docs/benchmarks/infer_fix_capture_before.json), [after](./docs/benchmarks/infer_fix_capture_after.json)). `Owlv2Adapter.unload()` still calls `torch.cuda.empty_cache()`, as it did at `7328b69`, and was not part of this test. (3) After both fixes the default path is still bitwise equal to the `7328b69` adapter on all `3362` dev frames, p50 `24.55 -> 22.25 ms` interleaved, median of 3 ([artifact](./docs/benchmarks/infer_fix_equivalence_vs_7328b69.json)).
 
 > **Not measured.** TensorRT builds of the non-OWLv2 detectors; input resolutions or prompt formats other than each model's published default; the variable-height engine on portrait video (it falls back to all 60 rows) or on aspect ratios other than those in DAVIS 480p (`48` of the `50` dev videos are `854x480`); batched (`ground_batch`) calls on the new paths; multi-stream or paced runs; the search profile on the new paths; any GPU other than the RTX 5060.
