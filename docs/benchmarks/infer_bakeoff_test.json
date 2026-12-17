@@ -1,0 +1,91 @@
+{
+  "benchmark": "davis2017-trainval open-vocabulary detector bake-off, held-out test",
+  "provenance": {
+    "harness": {
+      "sha": "3eada84f603760f6f27c952354c8eb71eefe6683",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "3eada84f603760f6f27c952354c8eb71eefe6683",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "selection": "selected_infer.json",
+  "thresholds": {
+    "owlv2_base_trt": 0.18,
+    "omdet_turbo_tiny": 0.361
+  },
+  "bootstrap": "paired over videos, 10000 resamples, seed 0, 95% percentile interval",
+  "deltas": {
+    "recall": {
+      "reference": 0.29725263375335675,
+      "candidate": 0.67279487709151,
+      "delta": 0.3755422433381532,
+      "ci95": [
+        0.25848481783093485,
+        0.4875991489228555
+      ]
+    },
+    "precision": {
+      "reference": 0.311876896402254,
+      "candidate": 0.4640262145604787,
+      "delta": 0.1521493181582247,
+      "ci95": [
+        0.0164592162375708,
+        0.3294984604307377
+      ]
+    },
+    "false_boxes_per_frame_absent_prompts": {
+      "reference": 0.12283384301732926,
+      "candidate": 0.02854230377166157,
+      "delta": -0.09429153924566769,
+      "ci95": [
+        -0.23329983214691685,
+        0.008057752069832318
+      ]
+    }
+  },
+  "pipeline_false_boxes_per_frame_absent_prompts": {
+    "reference": 0.008664627930682976,
+    "candidate": 0.0,
+    "delta": -0.008664627930682976,
+    "ci95": [
+      -0.02709883103081828,
+      0.0
+    ]
+  },
+  "criteria": {
+    "recall_interval_above_zero": true,
+    "precision_not_lower_beyond_noise": true,
+    "absent_prompts_within_0.02": true
+  },
+  "holds": true,
+  "latency_ground_ms": {
+    "owlv2_base_trt": {
+      "p50": 24.85,
+      "p95": 44.09,
+      "mean": 27.94,
+      "calls": 1962,
+      "note": "one pass, detectors run one after another, not interleaved"
+    },
+    "omdet_turbo_tiny": {
+      "p50": 102.53,
+      "p95": 126.43,
+      "mean": 101.64,
+      "calls": 1962,
+      "note": "one pass, detectors run one after another, not interleaved"
+    }
+  },
+  "memory_mb": {
+    "owlv2_base_trt": {
+      "torch_peak_allocated": 171.3,
+      "device_in_use_increase": 508.0
+    },
+    "omdet_turbo_tiny": {
+      "torch_peak_allocated": 562.2,
+      "device_in_use_increase": 702.0
+    }
+  }
+}
