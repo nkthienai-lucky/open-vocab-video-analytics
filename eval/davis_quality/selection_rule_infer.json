@@ -1,0 +1,53 @@
+{
+  "written": "2026-12-17, before any candidate engine, precision or detector was run on the dev videos",
+  "split": "eval/davis_quality/split_recall.json; all decisions use the 50 dev videos only, the 28 test videos are run once after eval/davis_quality/selected_infer.json is committed",
+  "vocabulary": "index_vocabulary of eval/davis_quality/retrieval_queries.json (15 prompts)",
+  "reference": "OWLv2-base on owlv2_vision_fp16.engine (square 960x960, FP16) with the host path as it is at 7328b69, objectness off",
+  "bootstrap": "paired percentile bootstrap over videos, 10000 resamples, seed 0, 95% interval",
+  "A_pure_speedup": {
+    "scope": "changes that keep the same engine and intend to keep the same outputs",
+    "may_become_default_if": [
+      "on every frame of the 50 dev videos, at score threshold 0.18, detections have the same prompt indices in the same order on >= 99.5% of frames",
+      "on those frames max |score difference| <= 0.002 and max |box difference| <= 1.0 px",
+      "interleaved ground() p50 over >= 3 repeats is lower than the reference",
+      "with no engine or no CUDA device the code takes the existing path"
+    ]
+  },
+  "B_owlv2_output_changing": {
+    "scope": "OWLv2 variants that change outputs: other input geometry, other precision, other engine",
+    "evaluation": "HotPathPipeline, PipelineConfig.for_open_vocab, lag 0, all frames of the 50 dev videos, class-agnostic matching at IoU 0.5 (eval.bench_davis_tracking), against the reference run the same way",
+    "eligible_if_all": [
+      "recall delta: point estimate >= -0.010 and lower bound of the paired interval >= -0.030",
+      "precision delta: point estimate >= -0.010 and lower bound of the paired interval >= -0.030",
+      "false boxes per frame under the 10 absent-class prompts of eval.bench_davis_absent_prompts, default profile, dev videos: at most reference + 0.005",
+      "interleaved ground() p50 over >= 3 repeats is lower than the reference"
+    ],
+    "selection": "among eligible variants the lowest interleaved ground() p50; variants within 0.5 ms are a tie, broken by higher dev pipeline F1",
+    "shipping": "opt-in whatever the dev numbers say, because outputs change"
+  },
+  "C_detector_bake_off": {
+    "scope": "other open-vocabulary detectors with a permissive licence",
+    "evaluation": [
+      "every frame of the 50 dev videos, detector boxes without tracker, the same filter_and_nms_detections for all detectors, class-agnostic greedy matching in descending score order at IoU 0.5",
+      "P0 = pooled dev precision of the reference at score threshold 0.18",
+      "recall@P0 of a detector = highest pooled dev recall over its own score thresholds with pooled precision >= P0; 0 if no threshold reaches P0",
+      "the delta interval re-selects both detectors' thresholds inside every bootstrap resample",
+      "latency and peak VRAM are reported with the runtime used and are not compared across runtimes"
+    ],
+    "winner_if_all": [
+      "recall@P0 delta vs the reference: point estimate >= +0.030 and lower bound of the paired interval > 0",
+      "false boxes per frame on the dev videos under the 10 absent-class prompts, at the candidate's full-dev recall@P0 threshold: not above the reference at 0.18 by more than 0.02",
+      "runs on the RTX 5060 with device memory in use <= 6656 MiB",
+      "weights and code are Apache-2.0, MIT or BSD"
+    ],
+    "selection": "among winners the highest recall@P0. No winner means nothing is integrated and OWLv2 stays.",
+    "note": "input resolution and prompt formatting of a candidate are its published defaults; they are not tuned on dev"
+  },
+  "D_test": {
+    "runs": [
+      "the reference and the variant selected under B (if any): eval.bench_davis_tracking on the 28 test videos, lags 0 and 3, paired intervals on recall, precision, F1; absent-class false boxes on the test videos",
+      "the winner under C (if any): detector-level recall and precision on the 28 test videos at its frozen dev threshold, against the reference at 0.18, paired intervals"
+    ],
+    "no_retuning": "thresholds, engines and code paths are fixed by selected_infer.json; test results do not change them"
+  }
+}
