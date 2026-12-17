@@ -108,7 +108,8 @@ def main() -> None:
             decode_ms.append((time.perf_counter() - t0) * 1e3)
 
     runner = TrtMultiTensorRunner(args.engine, backend_name="trt_fp16", strict_meta=True)
-    adapter = owlv2.Owlv2Adapter(vision_runner=runner)
+    # The stages wrapped below belong to the ordinary path; the CUDA-graph path has none of them.
+    adapter = owlv2.Owlv2Adapter(vision_runner=runner, fast_path=False)
     adapter.load()
     probe = owlv2.CudaProbe()
 
