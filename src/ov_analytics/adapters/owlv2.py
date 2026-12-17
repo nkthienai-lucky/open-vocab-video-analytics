@@ -2096,12 +2096,12 @@ def build_owlv2_rect_trt_engine(
     *,
     opt_rows: int = 34,
     workspace_mb: int = 2048,
-    strongly_typed: bool = False,
+    quantization: Literal["none", "int8", "fp8"] = "none",
 ) -> Path:
     """Compile a variable-height engine from `export_owlv2_rect_vision_onnx` output.
 
-    FP16 by default. With `strongly_typed` the precision of every tensor is taken from the ONNX
-    graph instead, which is how a quantised graph has to be built.
+    FP16, plus INT8 or FP8 kernels where the graph has Q/DQ nodes for them when `quantization`
+    matches what `quantize_owlv2_mlp_onnx` was called with.
     """
     src_onnx = Path(onnx_path)
     dst_engine = Path(engine_path)
@@ -2121,10 +2121,7 @@ def build_owlv2_rect_trt_engine(
 
     logger = get_trt_logger()
     builder = trt.Builder(logger)
-    flags = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
-    if strongly_typed:
-        flags |= 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
-    network = builder.create_network(flags)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
     parser = trt.OnnxParser(network, logger)
     if not parser.parse_from_file(str(src_onnx)):
         msgs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
@@ -2132,8 +2129,11 @@ def build_owlv2_rect_trt_engine(
 
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(workspace_mb) * 1024 * 1024)
-    if not strongly_typed:
-        config.set_flag(trt.BuilderFlag.FP16)
+    config.set_flag(trt.BuilderFlag.FP16)
+    if quantization == "int8":
+        config.set_flag(trt.BuilderFlag.INT8)
+    elif quantization == "fp8":
+        config.set_flag(trt.BuilderFlag.FP8)
     side_px = _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX
     shapes = [(1, 3, rows * _OWLV2_PATCH_PX, side_px) for rows in (min_rows, opt_rows, max_rows)]
     profile = builder.create_optimization_profile()
@@ -2148,7 +2148,7 @@ def build_owlv2_rect_trt_engine(
 
     cc = torch.cuda.get_device_capability(0)
     meta = build_sidecar_meta(
-        precision="fp16",
+        precision="fp16" if quantization == "none" else quantization,
         engine_sha256=sha256_file(dst_engine),
         onnx_sha256=sha256_file(src_onnx),
         param_count=int(onnx_meta.get("param_count") or 0),
@@ -2162,3 +2162,132 @@ def build_owlv2_rect_trt_engine(
     meta["owlv2_rect"] = {"min_rows": min_rows, "max_rows": max_rows}
     write_sidecar_meta(dst_engine, meta)
     return dst_engine
+
+
+def quantize_owlv2_mlp_onnx(
+    src_onnx: Path | str,
+    dst_onnx: Path | str,
+    *,
+    precision: Literal["int8", "fp8"],
+    calibration_frames_bgr: Sequence[np.ndarray],
+) -> Path:
+    """Insert Q/DQ nodes around the 24 MLP matmuls of a variable-height OWLv2 export.
+
+    Activations are quantised per tensor with the largest 99.99th percentile of their magnitude
+    over the calibration frames. Weights are quantised per output channel for INT8 and per tensor
+    for FP8. Attention, the patch embedding and the box head stay in floating point.
+    """
+    if precision not in ("int8", "fp8"):
+        raise ValueError(f"precision must be 'int8' or 'fp8', got {precision!r}")
+    if not calibration_frames_bgr:
+        raise ValueError("calibration_frames_bgr must not be empty")
+
+    import onnx
+    import onnxruntime as ort
+    import torch
+    from onnx import TensorProto, helper, numpy_helper
+
+    meta = dict(read_sidecar_meta(Path(src_onnx)))
+    model = onnx.load_model(str(src_onnx))
+    graph = model.graph
+    weights = {init.name: init for init in graph.initializer}
+    targets = [
+        node
+        for node in graph.node
+        if node.op_type == "MatMul"
+        and node.input[1] in weights
+        and tuple(weights[node.input[1]].dims) in {(768, 3072), (3072, 768)}
+    ]
+    if not targets:
+        raise ov_error("CV_MODEL_002", f"No OWLv2 MLP matmuls found in {src_onnx}")
+
+    activations = sorted({node.input[0] for node in targets})
+    probe = onnx.load_model(str(src_onnx))
+    probe.graph.output.extend(
+        helper.make_tensor_value_info(name, TensorProto.FLOAT, None) for name in activations
+    )
+    if hasattr(ort, "preload_dlls"):
+        ort.preload_dlls()
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.log_severity_level = 3
+    session = ort.InferenceSession(
+        probe.SerializeToString(),
+        options,
+        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    amax = dict.fromkeys(activations, 0.0)
+    for frame in calibration_frames_bgr:
+        rows = owlv2_rect_rows(frame.shape[:2], margin_rows=0, min_rows=16)
+        pixels = _preprocess_owlv2_bgr_to_cuda_tensor(
+            frame, (rows * _OWLV2_PATCH_PX, 960), device="cpu", torch_mod=torch
+        ).numpy()
+        values = session.run(activations, {"pixel_values": pixels})
+        for name, value in zip(activations, values, strict=True):
+            amax[name] = max(amax[name], float(np.percentile(np.abs(value), 99.99)))
+    del session, probe
+
+    int8 = precision == "int8"
+    qmax = 127.0 if int8 else 448.0
+    zero_type = TensorProto.INT8 if int8 else TensorProto.FLOAT8E4M3FN
+    pending: dict[str, Any] = {}
+
+    def qdq(source: str, scale: np.ndarray, tag: str, axis: int | None = None) -> str:
+        shape, count = list(scale.shape), int(scale.size)
+        flat = scale.reshape(-1).astype(np.float32).tolist()
+        zeros = (
+            helper.make_tensor(f"{tag}_zero", zero_type, shape, [0] * count)
+            if int8
+            else helper.make_tensor(f"{tag}_zero", zero_type, shape, bytes(count), raw=True)
+        )
+        graph.initializer.extend(
+            [helper.make_tensor(f"{tag}_scale", TensorProto.FLOAT, shape, flat), zeros]
+        )
+        extra: dict[str, Any] = {} if axis is None else {"axis": axis}
+        params = [f"{tag}_scale", f"{tag}_zero"]
+        quant = helper.make_node("QuantizeLinear", [source, *params], [f"{tag}_q"], **extra)
+        dequant = helper.make_node(
+            "DequantizeLinear", [f"{tag}_q", *params], [f"{tag}_dq"], **extra
+        )
+        pending[f"{tag}_q"] = quant
+        pending[f"{tag}_dq"] = dequant
+        return f"{tag}_dq"
+
+    for idx, node in enumerate(targets):
+        weight = numpy_helper.to_array(weights[node.input[1]])
+        act_scale = np.asarray(amax[node.input[0]] / qmax)
+        node.input[0] = qdq(node.input[0], act_scale, f"mlp{idx}_act")
+        node.input[1] = (
+            qdq(node.input[1], np.abs(weight).max(axis=0) / qmax, f"mlp{idx}_weight", axis=1)
+            if int8
+            else qdq(node.input[1], np.asarray(np.abs(weight).max() / qmax), f"mlp{idx}_weight")
+        )
+
+    ordered: list[Any] = []
+
+    def emit(tensor: str) -> None:
+        node = pending.pop(tensor, None)
+        if node is None:
+            return
+        for source in node.input:
+            emit(source)
+        ordered.append(node)
+
+    for node in list(graph.node):
+        for source in node.input:
+            emit(source)
+        ordered.append(node)
+    del graph.node[:]
+    graph.node.extend(ordered)
+    if not int8:
+        for opset in model.opset_import:
+            if opset.domain in ("", "ai.onnx"):
+                opset.version = 19
+        model.ir_version = max(model.ir_version, 9)
+
+    out_path = Path(dst_onnx)
+    onnx.save_model(model, str(out_path))
+    meta["precision"] = precision
+    meta["onnx_sha256"] = sha256_file(out_path)
+    write_sidecar_meta(out_path, meta)
+    return out_path
