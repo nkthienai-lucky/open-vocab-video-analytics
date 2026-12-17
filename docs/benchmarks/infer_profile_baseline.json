@@ -1,0 +1,112 @@
+{
+  "benchmark": "Owlv2Adapter.ground() stage profile, TensorRT FP16 vision engine",
+  "provenance": {
+    "harness": {
+      "sha": "0610b61214a0c214ffcd37ca41b7a64a2071017a",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "0610b61214a0c214ffcd37ca41b7a64a2071017a",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "torch": "2.11.0+cu128"
+  },
+  "protocol": {
+    "engine": "owlv2_vision_fp16.engine",
+    "frames": 300,
+    "videos": [
+      "bike-packing",
+      "blackswan",
+      "bmx-bumps",
+      "bmx-trees",
+      "breakdance",
+      "breakdance-flare",
+      "camel",
+      "car-roundabout",
+      "car-shadow",
+      "car-turn"
+    ],
+    "prompts": 15,
+    "score_threshold": 0.18,
+    "note": "stages are synchronised wall time from a second, instrumented pass; ground_uninstrumented is the call as the pipeline makes it"
+  },
+  "jpeg_decode_outside_ground": {
+    "p50_ms": 6.918,
+    "p95_ms": 24.586,
+    "mean_ms": 9.299
+  },
+  "ground_uninstrumented": {
+    "p50_ms": 22.999,
+    "p95_ms": 23.76,
+    "mean_ms": 23.044
+  },
+  "detections_per_call": 2.083,
+  "stages_synchronised": {
+    "class_head": {
+      "p50_ms": 0.677,
+      "p95_ms": 0.839,
+      "mean_ms": 0.701
+    },
+    "d2h_and_detection_objects": {
+      "p50_ms": 0.223,
+      "p95_ms": 0.278,
+      "mean_ms": 0.202
+    },
+    "h2d_resize_pad_normalize": {
+      "p50_ms": 0.597,
+      "p95_ms": 0.655,
+      "mean_ms": 0.605
+    },
+    "hf_postprocess": {
+      "p50_ms": 0.791,
+      "p95_ms": 0.952,
+      "mean_ms": 0.8
+    },
+    "nms": {
+      "p50_ms": 0.118,
+      "p95_ms": 0.324,
+      "mean_ms": 0.133
+    },
+    "objectness_head": {
+      "p50_ms": 0.503,
+      "p95_ms": 0.543,
+      "mean_ms": 0.51
+    },
+    "text_embedding_cache_lookup": {
+      "p50_ms": 0.024,
+      "p95_ms": 0.033,
+      "mean_ms": 0.026
+    },
+    "vision_engine_with_box_head": {
+      "p50_ms": 20.05,
+      "p95_ms": 20.232,
+      "mean_ms": 20.045
+    },
+    "unattributed": {
+      "p50_ms": 0.412,
+      "p95_ms": 0.571,
+      "mean_ms": 0.437
+    },
+    "total": {
+      "p50_ms": 23.419,
+      "p95_ms": 24.101,
+      "mean_ms": 23.46
+    }
+  },
+  "h2d_uint8_frame_alone": {
+    "p50_ms": 0.327,
+    "p95_ms": 0.366,
+    "mean_ms": 0.333
+  },
+  "engine_execute_alone_cuda_events": {
+    "p50_ms": 20.45,
+    "p95_ms": 20.494,
+    "mean_ms": 20.441
+  },
+  "implicit_torch_sync_points_one_call": 12
+}
