@@ -1,0 +1,41 @@
+{
+  "frozen": "2026-12-17, after all dev runs and before any run of this branch on the 28 test videos",
+  "rule": "eval/davis_quality/selection_rule_infer.json, unchanged since it was committed",
+  "reference": {
+    "grounder": {"engine": "owlv2_vision_fp16.engine", "fast_path": false},
+    "dev": {"recall": 0.2796, "precision": 0.6279, "absent_false_boxes_per_frame": 0.0280, "ground_p50_ms": 23.59}
+  },
+  "A_pure_speedup": {
+    "selected": "CUDA-graph grounding path, default on a TensorRT engine",
+    "evidence": "docs/benchmarks/infer_latency_fast_path_equivalence.json: bitwise equal on all 3362 dev frames"
+  },
+  "B_owlv2_output_changing": {
+    "selected": "square_box32",
+    "grounder": {"engine": "owlv2_vision_fp16.engine", "box_precision": "fp32"},
+    "dev_outcomes": {
+      "square_box32": "eligible: recall +0.0007 [-0.0023, +0.0033], precision +0.0012 [-0.0033, +0.0075], absent 0.0280, p50 21.65 ms",
+      "rect0": "not eligible: precision interval reaches -0.0305 (limit -0.030); p50 10.82 ms",
+      "rect0_box32": "not eligible: precision interval reaches -0.0301 (limit -0.030); p50 10.75 ms",
+      "rect4": "not eligible: absent false boxes per frame 0.0366 (limit 0.0330); p50 12.56 ms",
+      "rect8": "not eligible: absent false boxes per frame 0.0351 (limit 0.0330); p50 13.80 ms. Added after the other rect variants had been scored on dev, under the unchanged rule",
+      "rect0_int8": "not eligible: recall -0.0296 [-0.0505, -0.0132]; p50 9.00 ms",
+      "rect0_fp8": "not eligible: recall -0.0257 [-0.0430, -0.0112]; p50 9.83 ms"
+    }
+  },
+  "C_detector_bake_off": {
+    "winner": null,
+    "evidence": "docs/benchmarks/infer_bakeoff_dev.json",
+    "action": "nothing integrated, OWLv2-base stays; no detector is run on test"
+  },
+  "D_test": {
+    "selected_arms": ["reference", "square_box32"],
+    "report_only_arms": {
+      "rect8": {
+        "grounder": {"engine": "owlv2_vision_rect_fp16.engine", "rect_margin_rows": 8},
+        "why": "the only variant under 15 ms whose dev recall and precision deltas both have positive point estimates; it ships opt-in as the low-latency option, so its held-out accuracy and absent-class cost should be on record",
+        "constraint": "declared here before the test run; the test result cannot make it selected or a default, whatever it is"
+      }
+    },
+    "runs": "each arm once: eval.bench_davis_tracking --split test --split-file eval/davis_quality/split_recall.json --lags 0 3, and eval.bench_davis_absent_prompts --split test --split-file eval/davis_quality/split_recall.json --configs default"
+  }
+}
