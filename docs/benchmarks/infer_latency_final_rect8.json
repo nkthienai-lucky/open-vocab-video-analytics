@@ -1,0 +1,143 @@
+{
+  "benchmark": "Owlv2Adapter.ground() latency, interleaved arms",
+  "provenance": {
+    "harness": {
+      "sha": "866dc3f4fb82bebe4a53a18301a177e335d0b1c5",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "866dc3f4fb82bebe4a53a18301a177e335d0b1c5",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "torch": "2.11.0+cu128"
+  },
+  "protocol": {
+    "frames": 3362,
+    "videos": "50 dev videos of split_recall.json, evenly spaced frames",
+    "prompts": 15,
+    "score_threshold": 0.18,
+    "repeats": 3,
+    "summary": "median over repeats",
+    "arms": {
+      "rect8_ordinary": {
+        "engine": "owlv2_vision_rect_fp16.engine",
+        "adapter": {
+          "rect_margin_rows": 8,
+          "fast_path": false
+        }
+      },
+      "rect8_default": {
+        "engine": "owlv2_vision_rect_fp16.engine",
+        "adapter": {
+          "rect_margin_rows": 8
+        }
+      },
+      "rect8_cuda_graph": {
+        "engine": "owlv2_vision_rect_fp16.engine",
+        "adapter": {
+          "rect_margin_rows": 8,
+          "cuda_graph": true
+        }
+      }
+    }
+  },
+  "summary": {
+    "rect8_ordinary": {
+      "p50_ms": 16.25,
+      "p95_ms": 17.83,
+      "mean_ms": 16.427
+    },
+    "rect8_default": {
+      "p50_ms": 14.519,
+      "p95_ms": 15.724,
+      "mean_ms": 14.639
+    },
+    "rect8_cuda_graph": {
+      "p50_ms": 14.055,
+      "p95_ms": 15.132,
+      "mean_ms": 14.17
+    }
+  },
+  "runs": {
+    "rect8_ordinary": [
+      {
+        "p50_ms": 15.78,
+        "p95_ms": 16.627,
+        "mean_ms": 15.811
+      },
+      {
+        "p50_ms": 16.342,
+        "p95_ms": 18.577,
+        "mean_ms": 16.566
+      },
+      {
+        "p50_ms": 16.25,
+        "p95_ms": 17.83,
+        "mean_ms": 16.427
+      }
+    ],
+    "rect8_default": [
+      {
+        "p50_ms": 14.259,
+        "p95_ms": 14.78,
+        "mean_ms": 14.325
+      },
+      {
+        "p50_ms": 14.534,
+        "p95_ms": 15.724,
+        "mean_ms": 14.639
+      },
+      {
+        "p50_ms": 14.519,
+        "p95_ms": 15.832,
+        "mean_ms": 14.673
+      }
+    ],
+    "rect8_cuda_graph": [
+      {
+        "p50_ms": 13.797,
+        "p95_ms": 14.352,
+        "mean_ms": 13.912
+      },
+      {
+        "p50_ms": 14.072,
+        "p95_ms": 15.216,
+        "mean_ms": 14.17
+      },
+      {
+        "p50_ms": 14.055,
+        "p95_ms": 15.132,
+        "mean_ms": 14.185
+      }
+    ]
+  },
+  "outputs_vs_first_arm": {
+    "rect8_default": {
+      "frames": 3362,
+      "frames_bitwise_identical": 3362,
+      "frames_with_same_labels_in_same_order": 3362,
+      "max_abs_score_diff_on_those_frames": 0.0,
+      "max_abs_box_diff_px_on_those_frames": 0.0,
+      "detections": {
+        "reference": 9728,
+        "arm": 9728
+      }
+    },
+    "rect8_cuda_graph": {
+      "frames": 3362,
+      "frames_bitwise_identical": 3362,
+      "frames_with_same_labels_in_same_order": 3362,
+      "max_abs_score_diff_on_those_frames": 0.0,
+      "max_abs_box_diff_px_on_those_frames": 0.0,
+      "detections": {
+        "reference": 9728,
+        "arm": 9728
+      }
+    }
+  }
+}
