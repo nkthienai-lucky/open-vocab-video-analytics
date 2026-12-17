@@ -7,6 +7,7 @@ An arm is one model at one input size and precision, with its published prompt f
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,8 @@ from eval import davis_quality_common as common
 from ov_analytics.adapters.edge_grounder import (
     CompiledPromptCpuGrounder,
     EdgeOpenVocabAdapter,
+    ScoreMap,
+    TextConditionedCpuGrounder,
 )
 from ov_analytics.runtime import OpenVinoMultiTensorRunner
 from ov_analytics.schemas import OpenVocabDetection
@@ -75,6 +78,34 @@ class PromptTemplate:
         formatted = [self._template.format(p) for p in prompts]
         found = self._inner.ground(frame_bgr, formatted, score_threshold=score_threshold)
         return [d.model_copy(update={"label": prompts[d.prompt_index]}) for d in found]
+
+
+class Mapped:
+    """A grounder whose scores are reported through a `ScoreMap` (the pipeline operating point)."""
+
+    estimated_vram_mb = 0
+
+    def __init__(self, inner: Any, anchors: Sequence[Sequence[float]]) -> None:
+        self._inner = inner
+        self._map = ScoreMap(anchors)
+
+    def load(self) -> None:
+        self._inner.load()
+
+    def unload(self) -> None:
+        self._inner.unload()
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        found = self._inner.ground(
+            frame_bgr, prompts, score_threshold=self._map.raw(score_threshold)
+        )
+        return [d.model_copy(update={"conf": self._map.reported(d.conf)}) for d in found]
 
 
 @dataclass(frozen=True)
@@ -169,8 +200,38 @@ _ARMS["omdet640_int8"] = lambda: _omdet_arm(
 )
 
 
+def _student_arm(dirname: str) -> Arm:
+    root = EXPORTS / dirname
+    profile = json.loads((root / "profile.json").read_text(encoding="utf-8"))
+    files = tuple(
+        root / name
+        for key in ("detector", "text_encoder")
+        for name in (str(profile[key]), str(Path(profile[key]).with_suffix(".bin")))
+    )
+
+    def build(threads: int) -> Any:
+        return TextConditionedCpuGrounder(root, num_threads=threads, raw_scores=True)
+
+    size, precision = profile["input_size"], str(profile["precision"]).upper()
+    run = profile["provenance"]["run"]
+    return Arm(
+        f"text-conditioned D-FINE-N student ({run}) {size}x{size} OpenVINO {precision}",
+        files,
+        build,
+    )
+
+
+def _register_exported_students() -> None:
+    for profile in sorted(EXPORTS.glob("*/profile.json")):
+        dirname = profile.parent.name
+        _ARMS[dirname] = lambda d=dirname: _student_arm(d)  # type: ignore[misc]
+
+
 def register(name: str, factory: Callable[[], Arm]) -> None:
     _ARMS[name] = factory
+
+
+_register_exported_students()
 
 
 def arm_names() -> list[str]:
