@@ -1,4 +1,4 @@
-"""The student: D-FINE-N with text-conditioned class heads."""
+"""The student: D-FINE (nano or small) with text-conditioned class heads."""
 
 from __future__ import annotations
 
@@ -9,8 +9,11 @@ import torch
 from torch import nn
 from transformers import AutoTokenizer, DFineForObjectDetection, OwlViTModel
 
-DFINE_MODEL = "ustc-community/dfine-nano-coco"
-DFINE_REVISION = "066438d3d8f0da137a37b38fdf3368fd4afceced"
+# Base detectors, both Apache-2.0, both with a COCO-80 head: (model id, revision).
+BASES = {
+    "nano": ("ustc-community/dfine-nano-coco", "066438d3d8f0da137a37b38fdf3368fd4afceced"),
+    "small": ("ustc-community/dfine-small-obj2coco", "2b548d12a7623d674bb2aa2bf24022ce090b7736"),
+}
 TEXT_MODEL = "google/owlvit-base-patch32"
 TEXT_TEMPLATE = "a photo of a {}"
 
@@ -59,17 +62,18 @@ def _head_from_linear(linear: nn.Linear, pinv: torch.Tensor, holder: TextHolder)
         return TextHead(pinv @ linear.weight.float(), pinv @ linear.bias.float(), holder)
 
 
-def build_student(data: Path, *, num_labels: int) -> tuple[Any, TextHolder]:
-    """D-FINE-N with text heads, initialised from the COCO checkpoint."""
+def build_student(data: Path, *, num_labels: int, base: str = "nano") -> tuple[Any, TextHolder]:
+    """D-FINE with text heads, initialised from the COCO checkpoint of `base`."""
     from vocabulary import COCO
 
     cache = str(data / "hf")
-    base = DFineForObjectDetection.from_pretrained(
-        DFINE_MODEL, revision=DFINE_REVISION, cache_dir=cache
+    model_id, revision = BASES[base]
+    coco_model = DFineForObjectDetection.from_pretrained(
+        model_id, revision=revision, cache_dir=cache
     )
     model = DFineForObjectDetection.from_pretrained(
-        DFINE_MODEL,
-        revision=DFINE_REVISION,
+        model_id,
+        revision=revision,
         cache_dir=cache,
         num_labels=num_labels,
         ignore_mismatched_sizes=True,
@@ -81,14 +85,14 @@ def build_student(data: Path, *, num_labels: int) -> tuple[Any, TextHolder]:
 
     decoder = model.model.decoder
     heads = nn.ModuleList(
-        [_head_from_linear(layer, pinv, holder) for layer in base.model.decoder.class_embed]
+        [_head_from_linear(layer, pinv, holder) for layer in coco_model.model.decoder.class_embed]
     )
     decoder.class_embed = heads
     model.class_embed = heads
-    model.model.enc_score_head = _head_from_linear(base.model.enc_score_head, pinv, holder)
+    model.model.enc_score_head = _head_from_linear(coco_model.model.enc_score_head, pinv, holder)
     if model.config.num_denoising > 0:
         with torch.no_grad():
-            source = base.model.denoising_class_embed.weight
+            source = coco_model.model.denoising_class_embed.weight
             target = model.model.denoising_class_embed.weight
             target[: len(COCO)].copy_(source[: len(COCO)])
     return model, holder

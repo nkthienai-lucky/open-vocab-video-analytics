@@ -214,8 +214,9 @@ def _student_arm(dirname: str) -> Arm:
 
     size, precision = profile["input_size"], str(profile["precision"]).upper()
     run = profile["provenance"]["run"]
+    base = "D-FINE-S" if "small" in profile["provenance"]["base_model"] else "D-FINE-N"
     return Arm(
-        f"text-conditioned D-FINE-N student ({run}) {size}x{size} OpenVINO {precision}",
+        f"text-conditioned {base} student ({run}) {size}x{size} OpenVINO {precision}",
         files,
         build,
     )

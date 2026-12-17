@@ -25,8 +25,7 @@ from transformers import AutoTokenizer, OwlViTModel
 
 sys.path.append(str(Path(__file__).resolve().parent))
 from model import (  # noqa: E402
-    DFINE_MODEL,
-    DFINE_REVISION,
+    BASES,
     TEXT_MODEL,
     TEXT_TEMPLATE,
     ExportWrapper,
@@ -73,7 +72,8 @@ def main() -> None:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     if list(checkpoint["names"]) != TRAIN_NAMES:
         raise SystemExit("checkpoint was trained on another vocabulary")
-    model, holder = build_student(args.data, num_labels=len(TRAIN_NAMES))
+    base = str(checkpoint["args"].get("base", "nano"))
+    model, holder = build_student(args.data, num_labels=len(TRAIN_NAMES), base=base)
     model.load_state_dict(checkpoint["model"])
     model.eval()
     wrapper = ExportWrapper(model, holder).eval()
@@ -159,8 +159,8 @@ def main() -> None:
             "score_map": None,
             "precision": "fp32",
             "provenance": {
-                "base_model": DFINE_MODEL,
-                "base_revision": DFINE_REVISION,
+                "base_model": BASES[base][0],
+                "base_revision": BASES[base][1],
                 "text_model": TEXT_MODEL,
                 "run": args.name,
                 "train_args": {k: v for k, v in checkpoint["args"].items() if k != "data"},

@@ -1,6 +1,7 @@
 """Train the text-conditioned CPU edge student.
 
-D-FINE-N (Apache-2.0, COCO weights) with every class head replaced by a projection into the text
+D-FINE-N or D-FINE-S (`--base`; Apache-2.0, COCO head) with every class head replaced by a
+projection into the text
 space of the OWL-ViT text encoder, so class scores are dot products with prompt embeddings. The
 projection is initialised so that, prompted with the 80 COCO names, the model starts out as the
 original COCO detector. Targets are COCO and LVIS human boxes merged with OmDet-Turbo
@@ -31,7 +32,7 @@ from transformers.loss.loss_d_fine import DFineLoss
 from transformers.loss.loss_for_object_detection import box_iou
 
 sys.path.append(str(Path(__file__).resolve().parent))
-from model import build_student, text_embeddings  # noqa: E402
+from model import BASES, build_student, text_embeddings  # noqa: E402
 from vocabulary import DISTILLED, TRAIN_NAMES  # noqa: E402
 
 SIZES = (448, 512, 576, 640)
@@ -209,6 +210,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=10)
     parser.add_argument("--lr", type=float, default=2.5e-4)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--base", choices=sorted(BASES), default="nano")
     args = parser.parse_args()
     cv2.setNumThreads(0)
     random.seed(args.seed)
@@ -221,7 +223,7 @@ def main() -> None:
     n_boxes = sum(len(t) for t in targets.values())
     print(f"{len(ids)} images, {n_boxes} boxes", flush=True)
 
-    model, _holder = build_student(args.data, num_labels=len(TRAIN_NAMES))
+    model, _holder = build_student(args.data, num_labels=len(TRAIN_NAMES), base=args.base)
     text = text_embeddings(TRAIN_NAMES).to("cuda")
     model.to("cuda").train()
     _holder.text = text
