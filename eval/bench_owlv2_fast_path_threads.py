@@ -111,7 +111,7 @@ def main() -> None:
                 t0 = time.perf_counter()
                 while time.perf_counter() - t0 < args.seconds and not adapter._fast_path_failed:
                     if adapter._fast_executor is not None:
-                        adapter._fast_executor._captures.clear()
+                        adapter._fast_executor._shapes.clear()
                     rebuilds += 1
                     for frame, want in zip(frames, expected, strict=True):
                         try:

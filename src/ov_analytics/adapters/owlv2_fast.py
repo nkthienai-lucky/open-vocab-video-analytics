@@ -4,10 +4,10 @@ The vision engine, the class head and the arithmetic of the HuggingFace post-pro
 back on one stream, and the host waits for the device once. The ordinary path in `owlv2.py` blocks
 on the device a dozen times per call.
 
-Optionally that work is captured into a CUDA graph per input shape. Capture is process-wide in one
-respect that matters: while it is in progress, `cudaDeviceSynchronize` from any other thread fails
-in that thread. Graphs are therefore opt-in, for processes where nothing else uses CUDA while a new
-input shape or prompt count is first seen.
+Optionally that work is captured into a CUDA graph per input shape and prompt count. Capture is
+process-wide in one respect that matters: while it is in progress, `cudaDeviceSynchronize` from any
+other thread fails in that thread. Graphs are therefore opt-in, for processes where nothing else
+uses CUDA while a new input shape or prompt count is first seen.
 
 This module never imports torch or TensorRT: the adapter passes them in.
 """
@@ -21,7 +21,10 @@ from typing import Any
 
 import numpy as np
 
+# Each input shape owns one TensorRT execution context, which is the expensive part. A prompt count
+# only adds a few small class-head buffers to it (and, with CUDA graphs, one graph).
 _MAX_CACHED_SHAPES = 6
+_MAX_CACHED_HEADS_PER_SHAPE = 64
 _WARMUP_ITERS = 3
 
 
@@ -36,24 +39,34 @@ class FastGroundingOutput:
 
 
 @dataclass(slots=True)
-class _Capture:
-    graph: Any
+class _Head:
+    """Class head for one prompt count, bound to the buffers of one input shape."""
+
     forward: Any
-    context: Any
-    pixels: Any
     query_embeds: Any
     query_mask: Any
+    # Set only with CUDA graphs: the captured work and the tensors it writes.
+    graph: Any
+    outputs: tuple[Any, Any, Any, Any] | None
+
+
+@dataclass(slots=True)
+class _Shape:
+    """Execution context and buffers for one input shape, shared by every prompt count."""
+
+    context: Any
+    pixels: Any
+    engine_outputs: dict[str, Any]
     scale: Any
-    scores: Any
-    labels: Any
-    boxes: Any
-    objectness: Any
-    # Buffers the graph reads or writes through raw pointers, kept alive with it.
-    keep_alive: tuple[Any, ...]
+    heads: OrderedDict[tuple[Any, ...], _Head]
 
 
 class Owlv2GraphExecutor:
-    """Runs vision engine + class head + box decoding, with per-shape buffers or graphs."""
+    """Runs vision engine + class head + box decoding, with one TensorRT context per input shape.
+
+    Nothing here synchronises the whole device: `cudaDeviceSynchronize` invalidates a CUDA-graph
+    capture that another thread has open. All work is on `_stream`, so waiting for that is enough.
+    """
 
     def __init__(
         self,
@@ -79,23 +92,17 @@ class Owlv2GraphExecutor:
         self._use_cuda_graph = use_cuda_graph
         self._input_name = str(runner.input_names[0])
         self._stream = torch_mod.cuda.Stream(device=device)
-        self._captures: OrderedDict[tuple[Any, ...], _Capture] = OrderedDict()
+        self._shapes: OrderedDict[tuple[int, ...], _Shape] = OrderedDict()
 
     def close(self) -> None:
         with suppress(Exception):
-            self._torch.cuda.synchronize(self._device)
-        self._captures.clear()
+            self._stream.synchronize()
+        self._shapes.clear()
         self._model = None
         self._engine = None
         self._runner = None
 
-    def _build(
-        self,
-        pixel_shape: tuple[int, ...],
-        query_embeds: Any,
-        query_mask: Any,
-        with_objectness: bool,
-    ) -> _Capture:
+    def _new_shape(self, pixel_shape: tuple[int, ...]) -> _Shape:
         torch = self._torch
         context = self._engine.create_execution_context()
         if context is None:
@@ -111,9 +118,22 @@ class Owlv2GraphExecutor:
             buf = torch.empty(shape, dtype=self._runner._output_dtypes[name], device=self._device)
             context.set_tensor_address(name, int(buf.data_ptr()))
             outputs[name] = buf
+        scale = torch.ones((1, 1, 4), dtype=torch.int64, device=self._device)
+        return _Shape(
+            context=context,
+            pixels=pixels,
+            engine_outputs=outputs,
+            scale=scale,
+            heads=OrderedDict(),
+        )
+
+    def _new_head(
+        self, shape: _Shape, query_embeds: Any, query_mask: Any, with_objectness: bool
+    ) -> _Head:
+        torch = self._torch
+        context, outputs, scale = shape.context, shape.engine_outputs, shape.scale
         embeds = query_embeds.clone()
         mask = query_mask.clone()
-        scale = torch.ones((1, 1, 4), dtype=torch.int64, device=self._device)
 
         def forward() -> tuple[Any, Any, Any, Any]:
             if context.execute_async_v3(int(self._stream.cuda_stream)) is False:
@@ -135,31 +155,52 @@ class Owlv2GraphExecutor:
 
         current = torch.cuda.current_stream(self._device)
         self._stream.wait_stream(current)
-        graph: Any = None
-        scores = labels = boxes = objectness = None
-        with torch.cuda.stream(self._stream):
-            for _ in range(_WARMUP_ITERS):
-                forward()
+        # TensorRT and cuBLAS finish their lazy setup on the first runs on a stream. A new context
+        # needs that either way; a new prompt count only before it can be captured.
+        if self._use_cuda_graph or not shape.heads:
+            with torch.cuda.stream(self._stream):
+                for _ in range(_WARMUP_ITERS):
+                    forward()
         self._stream.synchronize()
+        graph: Any = None
+        captured: tuple[Any, Any, Any, Any] | None = None
         if self._use_cuda_graph:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=self._stream, capture_error_mode="thread_local"):
-                scores, labels, boxes, objectness = forward()
+                captured = forward()
         current.wait_stream(self._stream)
-        return _Capture(
-            graph=graph,
-            forward=forward,
-            context=context,
-            pixels=pixels,
-            query_embeds=embeds,
-            query_mask=mask,
-            scale=scale,
-            scores=scores,
-            labels=labels,
-            boxes=boxes,
-            objectness=objectness,
-            keep_alive=tuple(outputs.values()),
+        return _Head(
+            forward=forward, query_embeds=embeds, query_mask=mask, graph=graph, outputs=captured
         )
+
+    def _lookup(
+        self,
+        pixel_shape: tuple[int, ...],
+        query_embeds: Any,
+        query_mask: Any,
+        with_objectness: bool,
+    ) -> tuple[_Shape, _Head]:
+        shape = self._shapes.get(pixel_shape)
+        if shape is None:
+            while len(self._shapes) >= _MAX_CACHED_SHAPES:
+                self._stream.synchronize()
+                self._shapes.popitem(last=False)
+            shape = self._new_shape(pixel_shape)
+            self._shapes[pixel_shape] = shape
+        else:
+            self._shapes.move_to_end(pixel_shape)
+
+        key = (tuple(int(d) for d in query_embeds.shape), with_objectness)
+        head = shape.heads.get(key)
+        if head is None:
+            while len(shape.heads) >= _MAX_CACHED_HEADS_PER_SHAPE:
+                self._stream.synchronize()
+                shape.heads.popitem(last=False)
+            head = self._new_head(shape, query_embeds, query_mask, with_objectness)
+            shape.heads[key] = head
+        else:
+            shape.heads.move_to_end(key)
+        return shape, head
 
     def run(
         self,
@@ -173,34 +214,21 @@ class Owlv2GraphExecutor:
     ) -> FastGroundingOutput:
         torch = self._torch
         pixel_shape = tuple(int(d) for d in pixel_values.shape)
-        key = (pixel_shape, tuple(int(d) for d in query_embeds.shape), with_objectness)
-        capture = self._captures.get(key)
-        if capture is None:
-            while len(self._captures) >= _MAX_CACHED_SHAPES:
-                torch.cuda.synchronize(self._device)
-                self._captures.popitem(last=False)
-            capture = self._build(pixel_shape, query_embeds, query_mask, with_objectness)
-            self._captures[key] = capture
-        else:
-            self._captures.move_to_end(key)
+        shape, head = self._lookup(pixel_shape, query_embeds, query_mask, with_objectness)
 
-        capture.pixels.copy_(pixel_values)
-        capture.query_embeds.copy_(query_embeds)
-        capture.query_mask.copy_(query_mask)
-        capture.scale.fill_(max(frame_hw))
-        if capture.graph is not None:
-            capture.graph.replay()
-            scores, labels, boxes, objectness = (
-                capture.scores,
-                capture.labels,
-                capture.boxes,
-                capture.objectness,
-            )
+        shape.pixels.copy_(pixel_values)
+        head.query_embeds.copy_(query_embeds)
+        head.query_mask.copy_(query_mask)
+        shape.scale.fill_(max(frame_hw))
+        if head.graph is not None:
+            assert head.outputs is not None
+            head.graph.replay()
+            scores, labels, boxes, objectness = head.outputs
         else:
             current = torch.cuda.current_stream(self._device)
             self._stream.wait_stream(current)
             with torch.cuda.stream(self._stream):
-                scores, labels, boxes, objectness = capture.forward()
+                scores, labels, boxes, objectness = head.forward()
             current.wait_stream(self._stream)
 
         columns = [
