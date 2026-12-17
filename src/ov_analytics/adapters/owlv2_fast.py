@@ -14,6 +14,7 @@ This module never imports torch or TensorRT: the adapter passes them in.
 
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ import numpy as np
 _MAX_CACHED_SHAPES = 6
 _MAX_CACHED_HEADS_PER_SHAPE = 64
 _WARMUP_ITERS = 3
+_SPARES_INIT_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +57,9 @@ class _Shape:
     """Execution context and buffers for one input shape, shared by every prompt count."""
 
     context: Any
+    # The context's activation memory. Owned here, so it is freed with the shape while the
+    # context itself is recycled.
+    workspace: Any
     pixels: Any
     engine_outputs: dict[str, Any]
     scale: Any
@@ -65,13 +70,24 @@ def _spare_contexts(runner: Any) -> list[Any]:
     """Execution contexts of `runner`'s engine that no executor is using at the moment.
 
     Destroying a context invalidates a CUDA-graph capture that another thread has open, so
-    contexts are recycled and live until the runner itself is discarded.
+    contexts are recycled and only destroyed by `runner.close()`, which destroys the runner's own
+    context and engine anyway. A spare is small: it does not own its activation memory.
     """
-    spares: list[Any] | None = getattr(runner, "_ov_spare_contexts", None)
-    if spares is None:
-        spares = []
-        runner._ov_spare_contexts = spares
-    return spares
+    with _SPARES_INIT_LOCK:
+        spares: list[Any] | None = getattr(runner, "_ov_spare_contexts", None)
+        if spares is None:
+            spares = []
+            runner._ov_spare_contexts = spares
+        close_runner = getattr(runner, "close", None)
+        if close_runner is not None and not getattr(runner, "_ov_close_releases_spares", False):
+
+            def close() -> None:
+                _spare_contexts(runner).clear()
+                close_runner()
+
+            runner.close = close
+            runner._ov_close_releases_spares = True
+        return spares
 
 
 class Owlv2GraphExecutor:
@@ -79,7 +95,8 @@ class Owlv2GraphExecutor:
 
     Nothing here synchronises the whole device or destroys an execution context: both invalidate a
     CUDA-graph capture that another thread has open. All work is on `_stream`, so waiting for that
-    is enough, and contexts are recycled.
+    is enough, and contexts are recycled. Their activation memory is a torch tensor owned by the
+    shape, so `close()` frees it without destroying anything of TensorRT's.
     """
 
     def __init__(
@@ -121,12 +138,25 @@ class Owlv2GraphExecutor:
     def _new_shape(self, pixel_shape: tuple[int, ...]) -> _Shape:
         torch = self._torch
         spares = _spare_contexts(self._runner)
-        context = spares.pop() if spares else self._engine.create_execution_context()
+        # Other adapters take from the same list, so it can empty between a check and a pop.
+        try:
+            context = spares.pop()
+        except IndexError:
+            strategies = self._runner._trt.ExecutionContextAllocationStrategy
+            context = self._engine.create_execution_context(strategies.USER_MANAGED)
         if context is None:
             raise RuntimeError("TensorRT could not create an execution context")
         if context.set_input_shape(self._input_name, pixel_shape) is False:
             spares.append(context)
             raise RuntimeError(f"TensorRT rejected input shape {pixel_shape}")
+
+        try:
+            workspace_bytes = int(context.update_device_memory_size_for_shapes())
+            workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=self._device)
+        except Exception:
+            spares.append(context)
+            raise
+        context.set_device_memory(int(workspace.data_ptr()), workspace_bytes)
 
         pixels = torch.zeros(pixel_shape, dtype=torch.float32, device=self._device)
         context.set_tensor_address(self._input_name, int(pixels.data_ptr()))
@@ -139,6 +169,7 @@ class Owlv2GraphExecutor:
         scale = torch.ones((1, 1, 4), dtype=torch.int64, device=self._device)
         return _Shape(
             context=context,
+            workspace=workspace,
             pixels=pixels,
             engine_outputs=outputs,
             scale=scale,

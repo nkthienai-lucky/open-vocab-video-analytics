@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
@@ -84,12 +86,13 @@ class _Cuda:
 class _Torch:
     float32 = "float32"
     int64 = "int64"
+    uint8 = "uint8"
 
     def __init__(self) -> None:
         self.cuda = _Cuda()
 
     def zeros(self, shape: Any, **_kw: Any) -> _Tensor:
-        return _Tensor(tuple(shape))
+        return _Tensor((shape,) if isinstance(shape, int) else tuple(shape))
 
     empty = ones = zeros
 
@@ -107,6 +110,12 @@ class _Torch:
 
 
 class _Context:
+    def update_device_memory_size_for_shapes(self) -> int:
+        return 4096
+
+    def set_device_memory(self, _address: int, _size: int) -> None:
+        return None
+
     def set_input_shape(self, _name: str, _shape: Any) -> bool:
         return True
 
@@ -124,7 +133,9 @@ class _Engine:
     def __init__(self) -> None:
         self.contexts = 0
 
-    def create_execution_context(self) -> _Context:
+    def create_execution_context(self, strategy: str) -> _Context:
+        # A context that allocates its own activation memory keeps it for as long as it lives.
+        assert strategy == "user_managed"
         self.contexts += 1
         return _Context()
 
@@ -133,6 +144,10 @@ def _executor(*, cuda_graph: bool = False) -> tuple[Owlv2GraphExecutor, _Torch, 
     torch_mod, engine = _Torch(), _Engine()
     runner = SimpleNamespace(
         _engine=engine,
+        _trt=SimpleNamespace(
+            ExecutionContextAllocationStrategy=SimpleNamespace(USER_MANAGED="user_managed")
+        ),
+        close=lambda: None,
         input_names=("pixel_values",),
         output_names=("image_feats", "pred_boxes"),
         _output_dtypes={"image_feats": "float32", "pred_boxes": "float32"},
@@ -256,3 +271,68 @@ def test_close_returns_contexts_to_the_runner_for_the_next_executor() -> None:
     for rows in (32, 34):
         _run(successor, 15, rows)
     assert engine.contexts == 2
+
+
+def test_close_frees_activation_memory_and_destroys_no_context() -> None:
+    executor, torch_mod, _engine = _executor()
+    buffers: list[weakref.ref[_Tensor]] = []
+    original = torch_mod.empty
+
+    def recording(shape: Any, **kw: Any) -> _Tensor:
+        tensor = original((shape,) if isinstance(shape, int) else shape, **kw)
+        if kw.get("dtype") == "uint8":
+            buffers.append(weakref.ref(tensor))
+        return tensor
+
+    torch_mod.empty = recording  # type: ignore[method-assign]
+    runner = executor._runner
+    for rows in (32, 34):
+        _run(executor, 15, rows)
+    contexts = [weakref.ref(s.context) for s in executor._shapes.values()]
+    gc.collect()
+    assert len(buffers) == 2
+    assert all(ref() is not None for ref in buffers)
+
+    executor.close()
+    gc.collect()
+    assert all(ref() is None for ref in buffers)
+    # Destroying a context would invalidate a capture open in another thread.
+    assert all(ref() is not None for ref in contexts)
+    assert len(runner._ov_spare_contexts) == 2
+
+
+def test_closing_the_runner_releases_the_spare_contexts() -> None:
+    executor, _torch_mod, _engine = _executor()
+    runner = executor._runner
+    closed: list[bool] = []
+    runner.close = lambda: closed.append(True)
+    for rows in (32, 34):
+        _run(executor, 15, rows)
+    contexts = [weakref.ref(s.context) for s in executor._shapes.values()]
+    executor.close()
+
+    runner.close()
+    gc.collect()
+    assert closed == [True]
+    assert runner._ov_spare_contexts == []
+    assert all(ref() is None for ref in contexts)
+
+
+class _StolenSpares(list[Any]):
+    """A spares list whose last entry another adapter takes as soon as this one looks at it."""
+
+    def __bool__(self) -> bool:
+        seen = len(self) > 0
+        self.clear()
+        return seen
+
+    def pop(self, index: Any = -1) -> Any:
+        self.clear()
+        return super().pop(index)
+
+
+def test_losing_the_last_spare_to_another_adapter_creates_a_context() -> None:
+    executor, _torch_mod, engine = _executor()
+    executor._runner._ov_spare_contexts = _StolenSpares([_Context()])
+    _run(executor, 15)
+    assert engine.contexts == 1
