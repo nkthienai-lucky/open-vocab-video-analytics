@@ -7,8 +7,9 @@ import inspect
 import math
 import re
 import threading
+import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -1693,3 +1694,85 @@ def build_owlv2_trt_engine(
     )
     write_sidecar_meta(dst_engine, meta)
     return dst_engine
+
+
+class CudaProbe:
+    """Device timing helpers for the benchmarks in `eval/`, which may not import torch."""
+
+    def __init__(self, device: str = "cuda:0") -> None:
+        import torch
+
+        self._torch = torch
+        self.device = device
+        self.device_name = str(torch.cuda.get_device_name(device))
+        self.torch_version = str(torch.__version__)
+
+    def synchronize(self) -> None:
+        self._torch.cuda.synchronize(self.device)
+
+    def reset_peak_memory(self) -> None:
+        self._torch.cuda.reset_peak_memory_stats(self.device)
+
+    def peak_memory_mb(self) -> float:
+        return float(self._torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0))
+
+    def used_device_memory_mb(self) -> float:
+        """Device-wide memory in use, which includes TensorRT allocations torch cannot see."""
+        free, total = self._torch.cuda.mem_get_info(self.device)
+        return float((total - free) / (1024.0 * 1024.0))
+
+    def upload(self, array: np.ndarray) -> None:
+        self._torch.from_numpy(array).to(self.device)
+
+    def implicit_sync_count(self, fn: Callable[[], Any]) -> int:
+        """Number of torch operations in `fn` that block the host on the device."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self._torch.cuda.set_sync_debug_mode("warn")
+            try:
+                fn()
+            finally:
+                self._torch.cuda.set_sync_debug_mode("default")
+        return sum("synchroniz" in str(w.message).lower() for w in caught)
+
+    def engine_execute_ms(
+        self,
+        runner: Any,
+        input_shape: tuple[int, ...],
+        *,
+        iters: int = 100,
+        warmup: int = 10,
+    ) -> list[float]:
+        """GPU time of `execute_async_v3` alone on a random input, from CUDA events."""
+        torch = self._torch
+        with runner._lock:
+            stream = torch.cuda.Stream(device=self.device)
+            ctx = runner._context
+            name_in = runner.input_names[0]
+            pixels = torch.randn(*input_shape, device=self.device)
+            ctx.set_input_shape(name_in, input_shape)
+            ctx.set_tensor_address(name_in, pixels.data_ptr())
+            outputs = {
+                name: torch.empty(
+                    tuple(ctx.get_tensor_shape(name)),
+                    dtype=runner._output_dtypes[name],
+                    device=self.device,
+                )
+                for name in runner.output_names
+            }
+            for name, tensor in outputs.items():
+                ctx.set_tensor_address(name, tensor.data_ptr())
+            torch.cuda.synchronize(self.device)
+            times: list[float] = []
+            for i in range(iters + warmup):
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                with torch.cuda.stream(stream):
+                    start.record()
+                    ctx.execute_async_v3(stream.cuda_stream)
+                    end.record()
+                stream.synchronize()
+                if i >= warmup:
+                    times.append(float(start.elapsed_time(end)))
+            runner._last_input_shapes.clear()
+        return times
