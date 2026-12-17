@@ -98,3 +98,25 @@ def test_paired_delta_refuses_different_videos() -> None:
     b = curves.videos_from_json({"b": _video({}, {})})
     with pytest.raises(ValueError, match="different videos"):
         curves.paired_recall_at_precision_delta(a, b, 0.5, resamples=10)
+
+
+def test_fixed_threshold_deltas_use_each_detector_at_its_own_threshold() -> None:
+    ref = curves.videos_from_json(
+        {n: _video({"200": 4, "100": 6}, {"200": 4}, {"200": 1, "100": 9}) for n in "abcde"}
+    )
+    cand = curves.videos_from_json(
+        {n: _video({"400": 7, "300": 3}, {"400": 3}, {"400": 2, "300": 9}) for n in "abcde"}
+    )
+    out = curves.paired_fixed_threshold_deltas(ref, 180, cand, 400, resamples=200)
+    assert out["recall"]["delta"] == pytest.approx(0.3)
+    assert out["precision"]["reference"] == pytest.approx(0.5)
+    assert out["precision"]["candidate"] == pytest.approx(0.7)
+    assert out["false_boxes_per_frame_absent_prompts"]["delta"] == pytest.approx(0.1)
+    assert out["recall"]["ci95"] == pytest.approx([0.3, 0.3])
+
+
+def test_fixed_threshold_deltas_refuse_different_videos() -> None:
+    a = curves.videos_from_json({"a": _video({}, {})})
+    b = curves.videos_from_json({"b": _video({}, {})})
+    with pytest.raises(ValueError, match="different videos"):
+        curves.paired_fixed_threshold_deltas(a, 180, b, 300, resamples=10)

@@ -30,6 +30,7 @@ import numpy as np
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
 
+from ov_analytics.adapters.grounding_dino import OmDetTurboGrounder
 from ov_analytics.adapters.owlv2 import (
     DEFAULT_OWLV2_MODEL,
     Owlv2Adapter,
@@ -96,8 +97,19 @@ def load_sequence(name: str, root: Path = DAVIS_ROOT) -> DavisSequence:
     return DavisSequence(name=name, frame_paths=frames, mask_paths=masks)
 
 
-def owlv2_grounder(*, device: str, engine: str | None = None, **kwargs: Any) -> Any:
-    """`Owlv2Adapter` in PyTorch, or on a TensorRT engine from `data/models/` if one is named."""
+def owlv2_grounder(
+    *, device: str, engine: str | None = None, detector: str | None = None, **kwargs: Any
+) -> Any:
+    """`Owlv2Adapter` in PyTorch, or on a TensorRT engine from `data/models/` if one is named.
+
+    `detector="omdet-turbo"` selects the opt-in OmDet-Turbo grounder instead.
+    """
+    if detector == "omdet-turbo":
+        if engine is not None or kwargs:
+            raise ValueError("omdet-turbo takes no engine or OWLv2 options")
+        return OmDetTurboGrounder(device=device)
+    if detector is not None:
+        raise ValueError(f"unknown detector {detector!r}")
     if engine is None:
         return Owlv2Adapter(device=device, **kwargs)
     runner = open_owlv2_vision_runner(MODELS_DIR / engine)
@@ -190,6 +202,8 @@ class CachedGrounder:
             self._device.split(":")[0],
             json.dumps(self._kwargs, sort_keys=True),
         ]
+        if self._kwargs.get("detector") is not None:
+            parts.append(_source_digest("ov_analytics.adapters.grounding_dino"))
         engine = self._kwargs.get("engine")
         if engine is not None:
             parts.append(_source_digest("ov_analytics.adapters.owlv2_fast"))

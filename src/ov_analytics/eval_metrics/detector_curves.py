@@ -171,3 +171,57 @@ def paired_recall_at_precision_delta(
         draws[i] = delta(weights)
     low, high = np.percentile(draws, [2.5, 97.5])
     return {"delta": point, "ci95": [float(low), float(high)], "resamples": resamples, "seed": seed}
+
+
+def paired_fixed_threshold_deltas(
+    reference: Mapping[str, VideoScores],
+    reference_bin: int,
+    candidate: Mapping[str, VideoScores],
+    candidate_bin: int,
+    *,
+    resamples: int = 10_000,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Candidate minus reference at thresholds fixed beforehand, paired bootstrap over videos."""
+    names = sorted(reference)
+    if names != sorted(candidate):
+        raise ValueError("reference and candidate were scored on different videos")
+
+    def counts(videos: Mapping[str, VideoScores], threshold_bin: int) -> np.ndarray:
+        return np.asarray(
+            [
+                [
+                    videos[n].tp[threshold_bin:].sum(),
+                    videos[n].fp[threshold_bin:].sum(),
+                    videos[n].absent[threshold_bin:].sum(),
+                    videos[n].gt,
+                    videos[n].frames,
+                ]
+                for n in names
+            ],
+            dtype=np.float64,
+        )
+
+    ref, cand = counts(reference, reference_bin), counts(candidate, candidate_bin)
+
+    def metrics(totals: np.ndarray) -> np.ndarray:
+        tp, fp, absent, gt, frames = np.moveaxis(totals, -1, 0)
+        kept = tp + fp
+        precision = np.divide(tp, kept, out=np.zeros_like(tp), where=kept > 0)
+        return np.stack([tp / gt, precision, absent / frames], axis=-1)
+
+    before, after = metrics(ref.sum(axis=0)), metrics(cand.sum(axis=0))
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, len(names), size=(resamples, len(names)))
+    deltas = metrics(cand[draws].sum(axis=1)) - metrics(ref[draws].sum(axis=1))
+    low, high = np.percentile(deltas, [2.5, 97.5], axis=0)
+    keys = ("recall", "precision", "false_boxes_per_frame_absent_prompts")
+    return {
+        key: {
+            "reference": float(before[i]),
+            "candidate": float(after[i]),
+            "delta": float(after[i] - before[i]),
+            "ci95": [float(low[i]), float(high[i])],
+        }
+        for i, key in enumerate(keys)
+    }

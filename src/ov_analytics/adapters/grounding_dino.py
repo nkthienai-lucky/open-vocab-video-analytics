@@ -420,3 +420,57 @@ class HfZeroShotGrounder:
                 )
             )
         return filter_and_nms_detections(detections, (w, h))
+
+
+OMDET_TURBO_MODEL = "omlab/omdet-turbo-swin-tiny-hf"
+OMDET_TURBO_REVISION = "0baefcd002897ce30b1f5e840591fe0e7b99d3fb"
+# (OmDet-Turbo score, reported score). The two inner anchors are the OmDet thresholds at which its
+# precision on the 50 dev videos equals OWLv2-base's at 0.18 and at 0.30, the two thresholds the
+# open-vocabulary pipeline profiles are built around. From docs/benchmarks/infer_bakeoff_dev*.json.
+OMDET_TURBO_SCORE_ANCHORS: tuple[tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (0.361, 0.18),
+    (0.585, 0.30),
+    (1.0, 1.0),
+)
+
+
+class OmDetTurboGrounder(HfZeroShotGrounder):
+    """Opt-in OmDet-Turbo (Swin-T, Apache-2.0) grounder for `HotPathPipeline`.
+
+    Scores are passed through a fixed monotone map onto OWLv2's scale, so `score_threshold` and the
+    tracker thresholds of `PipelineConfig.for_open_vocab` keep their meaning. It reports no
+    objectness, so objectness recovery does nothing with it. Needs `timm`, which this project does
+    not depend on.
+    """
+
+    estimated_vram_mb = 800
+
+    def __init__(self, *, device: str = "cuda:0") -> None:
+        super().__init__(OMDET_TURBO_MODEL, revision=OMDET_TURBO_REVISION, device=device)
+        raw, mapped = zip(*OMDET_TURBO_SCORE_ANCHORS, strict=True)
+        self._raw_anchors = np.asarray(raw, dtype=np.float64)
+        self._mapped_anchors = np.asarray(mapped, dtype=np.float64)
+
+    def calibrated(self, raw_score: float) -> float:
+        return float(np.interp(raw_score, self._raw_anchors, self._mapped_anchors))
+
+    def raw_threshold(self, score_threshold: float) -> float:
+        return float(np.interp(score_threshold, self._mapped_anchors, self._raw_anchors))
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        if not math.isfinite(score_threshold) or not 0.0 <= score_threshold <= 1.0:
+            raise ov_error(
+                "CV_GROUND_003",
+                f"score_threshold must be finite in [0.0, 1.0], got {score_threshold!r}",
+            )
+        detections = super().ground(
+            frame_bgr, prompts, score_threshold=self.raw_threshold(score_threshold)
+        )
+        return [d.model_copy(update={"conf": self.calibrated(d.conf)}) for d in detections]

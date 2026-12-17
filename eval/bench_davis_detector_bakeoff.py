@@ -251,6 +251,47 @@ def compare(args: argparse.Namespace) -> None:
         print(name, json.dumps(line))
 
 
+def compare_test(args: argparse.Namespace) -> None:
+    """Section D for a winner under C: both detectors at thresholds frozen on dev."""
+    selection = json.loads(args.selection.read_text(encoding="utf-8"))
+    winner = selection["C_detector_bake_off"]
+    reference = json.loads(args.reference.read_text(encoding="utf-8"))
+    candidate = json.loads(args.candidate.read_text(encoding="utf-8"))
+    if (reference["detector"], reference["split"]) != ("owlv2_base_trt", "test"):
+        raise ValueError("--reference must be the owlv2_base_trt run on the test split")
+    if (candidate["detector"], candidate["split"]) != (winner["winner"], "test"):
+        raise ValueError("--candidate must be the selected detector's run on the test split")
+    threshold = float(winner["threshold"])
+    deltas = curves.paired_fixed_threshold_deltas(
+        curves.videos_from_json(reference["per_video"]),
+        curves.score_bin(REFERENCE_THRESHOLD),
+        curves.videos_from_json(candidate["per_video"]),
+        curves.score_bin(threshold),
+    )
+    absent = deltas["false_boxes_per_frame_absent_prompts"]
+    holds = {
+        "recall_interval_above_zero": deltas["recall"]["ci95"][0] > 0.0,
+        "precision_not_lower_beyond_noise": deltas["precision"]["ci95"][1] >= 0.0,
+        "absent_prompts_within_0.02": absent["delta"] <= 0.02,
+    }
+    report = {
+        "benchmark": "davis2017-trainval open-vocabulary detector bake-off, held-out test",
+        "provenance": common.provenance(SPLIT),
+        "selection": str(args.selection.name),
+        "thresholds": {"owlv2_base_trt": REFERENCE_THRESHOLD, winner["winner"]: threshold},
+        "bootstrap": "paired over videos, 10000 resamples, seed 0, 95% percentile interval",
+        "deltas": deltas,
+        "criteria": holds,
+        "holds": all(holds.values()),
+        "latency_ground_ms": {
+            d["detector"]: d["latency_ground_ms"] for d in (reference, candidate)
+        },
+        "memory_mb": {d["detector"]: d["memory_mb"] for d in (reference, candidate)},
+    }
+    common.write_artifact(args.out, report)
+    print(json.dumps({"deltas": deltas, "criteria": holds, "holds": report["holds"]}, indent=2))
+
+
 def main() -> None:
     cv2.setNumThreads(1)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -265,6 +306,12 @@ def main() -> None:
     p_cmp.add_argument("--candidates", type=Path, nargs="+", required=True)
     p_cmp.add_argument("--out", type=Path, required=True)
     p_cmp.set_defaults(fn=compare)
+    p_test = sub.add_parser("compare-test")
+    p_test.add_argument("--selection", type=Path, required=True)
+    p_test.add_argument("--reference", type=Path, required=True)
+    p_test.add_argument("--candidate", type=Path, required=True)
+    p_test.add_argument("--out", type=Path, required=True)
+    p_test.set_defaults(fn=compare_test)
     args = parser.parse_args()
     if args.out.exists():
         parser.error(f"{args.out} already exists and will not be overwritten; pass a new --out")
