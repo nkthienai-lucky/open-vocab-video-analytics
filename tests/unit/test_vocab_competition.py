@@ -487,3 +487,44 @@ def test_the_index_manifest_version_moved_with_the_search_profile() -> None:
     from ops import folder_demo
 
     assert folder_demo._MANIFEST_VERSION == 3
+
+
+def test_memo_rows_omit_a_margin_that_is_none_and_keep_one_that_is_set() -> None:
+    from eval.davis_quality_common import memo_row
+
+    without = memo_row(_det(0.5, None))
+    assert "margin" not in without
+    assert set(without) == {"xyxy", "conf", "label", "prompt_index", "objectness"}
+    assert memo_row(_det(0.5, -0.25))["margin"] == -0.25
+    assert OpenVocabDetection(**without) == _det(0.5, None)
+
+
+def test_the_memo_stores_no_margin_key_for_detections_without_one(tmp_path: Path) -> None:
+    import json
+
+    from eval.davis_quality_common import CachedGrounder
+
+    class _Adapter:
+        def __init__(self, **_kw: Any) -> None:
+            return None
+
+        def ground(
+            self, frame: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+        ) -> list[OpenVocabDetection]:
+            return [_det(0.4, None), _det(0.2, 1.5)]
+
+        def unload(self) -> None:
+            return None
+
+    cached = CachedGrounder(
+        kwargs={}, device="cpu", cache_path=tmp_path / "m.sqlite3", factory=_Adapter
+    )
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    try:
+        first = cached.ground(frame, ["a dog"])
+        stored = [bytes(v) for (v,) in cached._store._con.execute("SELECT value FROM kv")]
+        rows = json.loads(stored[0])
+        assert "margin" not in rows[0] and rows[1]["margin"] == 1.5
+        assert cached.ground(frame, ["a dog"]) == first and cached.hits == 1
+    finally:
+        cached.close()

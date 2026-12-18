@@ -1,0 +1,838 @@
+{
+  "benchmark": "first use of vocabulary competition: encoding the distractor pool",
+  "provenance": {
+    "harness": {
+      "sha": "d1404c60e3e389c71be48e0cda1aa0dcb2aa798e",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "d1404c60e3e389c71be48e0cda1aa0dcb2aa798e",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "gpu_before": {
+    "utilization_pct": 0,
+    "memory_used_mib": 0
+  },
+  "gpu_after": {
+    "utilization_pct": 0,
+    "memory_used_mib": 0
+  },
+  "protocol": {
+    "process": "a fresh process per run, 6 ground() calls on one 854x480 frame, repeats 3, median",
+    "paths": {
+      "pytorch": "Owlv2Adapter PyTorch BF16",
+      "trt": "owlv2_vision_fp16.engine"
+    },
+    "vocabularies": "15 = DAVIS index vocabulary; 64 = every 19th pool name, articled",
+    "cold": "empty OV_ANALYTICS_CACHE_DIR; warm: a previous process wrote the cache",
+    "pipeline": "HotPathPipeline, synchronous grounding, constant encoder, TensorRT, first 40 frames of bike-packing"
+  },
+  "ground": {
+    "pytorch/15_prompts/competition_off": {
+      "first_ground_ms_median": 527.0,
+      "second_ground_ms_median": 39.0,
+      "steady_ground_ms_median": 38.9,
+      "load_ms_median": 3726.8,
+      "runs": [
+        {
+          "load_ms": 3801.0868149976886,
+          "ground_ms": [
+            553.4737119996862,
+            38.81370199815137,
+            38.8822019995132,
+            38.87760300131049,
+            38.82480199899874,
+            38.93950200290419
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        },
+        {
+          "load_ms": 3717.3176190008235,
+          "ground_ms": [
+            521.4503300012439,
+            39.013902998704,
+            38.85550199993304,
+            38.736001999495784,
+            39.14630300278077,
+            39.03680200164672
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        },
+        {
+          "load_ms": 3726.7520259993034,
+          "ground_ms": [
+            527.0109470002353,
+            38.95510399888735,
+            39.12980299719493,
+            38.99970400016173,
+            39.091702998121036,
+            39.036804002535064
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        }
+      ]
+    },
+    "pytorch/15_prompts/competition_on_cold_cache": {
+      "first_ground_ms_median": 835.2,
+      "second_ground_ms_median": 41.2,
+      "steady_ground_ms_median": 39.7,
+      "load_ms_median": 3716.8,
+      "runs": [
+        {
+          "load_ms": 3731.5684339992004,
+          "ground_ms": [
+            946.4599849998194,
+            39.90180300024804,
+            39.61340400201152,
+            39.68430299937609,
+            39.71720399931655,
+            39.61470399735845
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 466.9920410015038,
+            "_distractor_inputs": 492.1232439992309
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 3716.7776319984114,
+          "ground_ms": [
+            835.197504999087,
+            47.1353069988254,
+            39.49620599814807,
+            39.662105999013875,
+            39.86980599802337,
+            39.76980600054958
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 465.7134679982846,
+            "_distractor_inputs": 490.0703720013553
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 3713.070547000825,
+          "ground_ms": [
+            830.1823220026563,
+            41.19190599885769,
+            39.86940599861555,
+            39.9753059973591,
+            39.94660600073985,
+            39.85230599937495
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 463.52046900210553,
+            "_distractor_inputs": 486.81047200079774
+          },
+          "cache_files_after": 1
+        }
+      ]
+    },
+    "pytorch/15_prompts/competition_on_warm_cache": {
+      "first_ground_ms_median": 584.2,
+      "second_ground_ms_median": 39.9,
+      "steady_ground_ms_median": 39.8,
+      "load_ms_median": 3704.7,
+      "runs": [
+        {
+          "load_ms": 3694.5992940018186,
+          "ground_ms": [
+            571.457313002611,
+            39.884301000711275,
+            39.618500999495154,
+            40.01300100208027,
+            39.79860100298538,
+            39.763501001289114
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 90.76640200146358,
+            "_distractor_inputs": 227.2079050017055
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 3710.6602860003477,
+          "ground_ms": [
+            587.3281770000176,
+            39.59750499780057,
+            39.74720499900286,
+            39.769905000866856,
+            39.84680500070681,
+            39.85600599844474
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 90.3667120001046,
+            "_distractor_inputs": 226.07883000091533
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 3704.7473400016315,
+          "ground_ms": [
+            584.1745389989228,
+            40.83200199966086,
+            39.86990300109028,
+            40.20160299842246,
+            39.82330199869466,
+            39.62860299725435
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 91.18420599770616,
+            "_distractor_inputs": 227.80371499902685
+          },
+          "cache_files_after": 1
+        }
+      ]
+    },
+    "pytorch/64_prompts/competition_off": {
+      "first_ground_ms_median": 596.7,
+      "second_ground_ms_median": 44.8,
+      "steady_ground_ms_median": 45.1,
+      "load_ms_median": 3753.3,
+      "runs": [
+        {
+          "load_ms": 3712.6366199991025,
+          "ground_ms": [
+            581.423008999991,
+            44.74600100002135,
+            45.325000002776505,
+            44.94300100122928,
+            45.304201001272304,
+            45.33670000091661
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        },
+        {
+          "load_ms": 3816.343557999062,
+          "ground_ms": [
+            600.1203089981573,
+            44.81450100138318,
+            44.88670000137063,
+            44.91390099792625,
+            44.815301000198815,
+            45.18630000166013
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        },
+        {
+          "load_ms": 3753.254190000007,
+          "ground_ms": [
+            596.6727140003059,
+            45.2445010014344,
+            45.01310100022238,
+            45.74300099920947,
+            44.974901000387035,
+            45.248401002027094
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        }
+      ]
+    },
+    "pytorch/64_prompts/competition_on_cold_cache": {
+      "first_ground_ms_median": 903.9,
+      "second_ground_ms_median": 47.4,
+      "steady_ground_ms_median": 47.0,
+      "load_ms_median": 3715.9,
+      "runs": [
+        {
+          "load_ms": 3731.590422001318,
+          "ground_ms": [
+            907.914133000304,
+            47.37700199984829,
+            46.96730200157617,
+            47.32290100218961,
+            46.69180199925904,
+            46.95120199903613
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 469.46391699748347,
+            "_distractor_inputs": 546.3428199982445
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 3715.8549109990417,
+          "ground_ms": [
+            903.9273060006963,
+            48.023500999988755,
+            47.047899999597576,
+            47.599900000932394,
+            46.79720100102713,
+            47.265799999877345
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 466.46730300199124,
+            "_distractor_inputs": 543.511504001799
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 3713.0451270022604,
+          "ground_ms": [
+            899.0448059994378,
+            46.90020099951653,
+            47.53640100170742,
+            46.653999997943174,
+            46.70860100304708,
+            46.4362999991863
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 460.88440300081857,
+            "_distractor_inputs": 537.073904000863
+          },
+          "cache_files_after": 1
+        }
+      ]
+    },
+    "pytorch/64_prompts/competition_on_warm_cache": {
+      "first_ground_ms_median": 678.4,
+      "second_ground_ms_median": 47.8,
+      "steady_ground_ms_median": 47.5,
+      "load_ms_median": 3843.9,
+      "runs": [
+        {
+          "load_ms": 3751.8645220006874,
+          "ground_ms": [
+            661.0365039996395,
+            46.87550000016927,
+            46.869199999491684,
+            47.01529999874765,
+            47.09820099742501,
+            47.33889999988605
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 90.35980100088636,
+            "_distractor_inputs": 284.68780199909816
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 3843.907531001605,
+          "ground_ms": [
+            678.4002489985141,
+            47.75190299915266,
+            46.76540399668738,
+            47.49180300132139,
+            47.410102997673675,
+            47.79880400019465
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 90.15780600020662,
+            "_distractor_inputs": 290.20262000267394
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 3977.010689999588,
+          "ground_ms": [
+            719.2562339987489,
+            50.090703000023495,
+            67.04010300018126,
+            54.57530200146721,
+            54.235403000348015,
+            53.03790300240507
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 112.55340599745978,
+            "_distractor_inputs": 331.58911599821295
+          },
+          "cache_files_after": 1
+        }
+      ]
+    },
+    "trt/15_prompts/competition_off": {
+      "first_ground_ms_median": 498.0,
+      "second_ground_ms_median": 22.0,
+      "steady_ground_ms_median": 21.5,
+      "load_ms_median": 2465.5,
+      "runs": [
+        {
+          "load_ms": 2457.4364660002175,
+          "ground_ms": [
+            497.7428339989274,
+            21.911202002229402,
+            21.303401001205202,
+            21.45180099978461,
+            21.47900199997821,
+            21.275800998409977
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        },
+        {
+          "load_ms": 2586.8981390012777,
+          "ground_ms": [
+            497.9758879999281,
+            22.0246999997471,
+            21.37319900066359,
+            22.10709999781102,
+            22.57329900021432,
+            22.11909999823547
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        },
+        {
+          "load_ms": 2465.4877009998017,
+          "ground_ms": [
+            502.69830700199236,
+            21.99589999872842,
+            21.46129999891855,
+            21.564400998613564,
+            21.379600002546795,
+            21.63750000181608
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        }
+      ]
+    },
+    "trt/15_prompts/competition_on_cold_cache": {
+      "first_ground_ms_median": 839.9,
+      "second_ground_ms_median": 21.9,
+      "steady_ground_ms_median": 21.9,
+      "load_ms_median": 2456.0,
+      "runs": [
+        {
+          "load_ms": 2451.889530999324,
+          "ground_ms": [
+            864.6638190002705,
+            21.924800999840954,
+            21.919700000580633,
+            21.79530099965632,
+            21.79949999845121,
+            22.108801000285894
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 307.67080599980545,
+            "_distractor_inputs": 319.40090699936263
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 2456.0210540003027,
+          "ground_ms": [
+            839.8751179993269,
+            21.939500998996664,
+            22.04400000118767,
+            21.786901001178194,
+            21.928300000581658,
+            21.994500999426236
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 294.87510599938105,
+            "_distractor_inputs": 296.8418059972464
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 2478.088773001218,
+          "ground_ms": [
+            838.1032249999407,
+            22.009000000252854,
+            21.672700997442007,
+            21.86769999752869,
+            21.837401000084355,
+            21.83180099746096
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 300.2531079982873,
+            "_distractor_inputs": 309.03480899723945
+          },
+          "cache_files_after": 1
+        }
+      ]
+    },
+    "trt/15_prompts/competition_on_warm_cache": {
+      "first_ground_ms_median": 584.8,
+      "second_ground_ms_median": 22.6,
+      "steady_ground_ms_median": 22.1,
+      "load_ms_median": 2456.0,
+      "runs": [
+        {
+          "load_ms": 2445.925112999248,
+          "ground_ms": [
+            584.8195789985766,
+            22.505999000713928,
+            21.9132999991416,
+            21.97739900293527,
+            21.904099001403665,
+            21.848899003089173
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 35.24579900113167,
+            "_distractor_inputs": 46.67299799984903
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 2468.5968619996856,
+          "ground_ms": [
+            595.6979999973555,
+            22.84470000086003,
+            22.434899998188484,
+            22.07060000000638,
+            21.944000000075903,
+            22.054900000512134
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 34.59659999862197,
+            "_distractor_inputs": 48.264600001857616
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 2456.0045110010833,
+          "ground_ms": [
+            580.2688020012283,
+            22.55409999997937,
+            22.174900001118658,
+            22.22270000129356,
+            22.179201001563342,
+            22.0415999974648
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 34.24970000196481,
+            "_distractor_inputs": 45.73060000257101
+          },
+          "cache_files_after": 1
+        }
+      ]
+    },
+    "trt/64_prompts/competition_off": {
+      "first_ground_ms_median": 495.7,
+      "second_ground_ms_median": 28.7,
+      "steady_ground_ms_median": 28.6,
+      "load_ms_median": 2462.6,
+      "runs": [
+        {
+          "load_ms": 2462.625862001005,
+          "ground_ms": [
+            505.1508719989215,
+            28.74939799949061,
+            28.494197998952586,
+            28.40919899972505,
+            28.72539799864171,
+            28.872098999272566
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        },
+        {
+          "load_ms": 2457.649351999862,
+          "ground_ms": [
+            489.67649300175253,
+            28.70980000079726,
+            28.382898999552708,
+            28.2379000018409,
+            28.214400001161266,
+            28.43839900015155
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        },
+        {
+          "load_ms": 2466.582182998536,
+          "ground_ms": [
+            495.73140800202964,
+            28.685101002338342,
+            28.342400000838097,
+            28.517500999441836,
+            29.71880000040983,
+            28.981401002965868
+          ],
+          "inner_first_call_ms": {},
+          "cache_files_after": 0
+        }
+      ]
+    },
+    "trt/64_prompts/competition_on_cold_cache": {
+      "first_ground_ms_median": 824.2,
+      "second_ground_ms_median": 30.9,
+      "steady_ground_ms_median": 30.2,
+      "load_ms_median": 2454.0,
+      "runs": [
+        {
+          "load_ms": 2452.025243001117,
+          "ground_ms": [
+            988.164817001234,
+            30.1058010009001,
+            29.946900001959875,
+            30.031701000552857,
+            30.177299999195384,
+            29.973700002301484
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 594.1344109996862,
+            "_distractor_inputs": 671.1087120020238
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 2466.01992000069,
+          "ground_ms": [
+            819.2373060010141,
+            30.922599999030354,
+            30.607601001975127,
+            30.09860000020126,
+            30.356300001585623,
+            30.895799998688744
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 590.363105002325,
+            "_distractor_inputs": 666.8918059986026
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 2453.970714002935,
+          "ground_ms": [
+            824.2008050001459,
+            31.265599998732796,
+            30.60840000034659,
+            29.976199999509845,
+            30.27000000292901,
+            30.0478010030929
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 590.3242040003533,
+            "_distractor_inputs": 667.8863039996941
+          },
+          "cache_files_after": 1
+        }
+      ]
+    },
+    "trt/64_prompts/competition_on_warm_cache": {
+      "first_ground_ms_median": 561.0,
+      "second_ground_ms_median": 30.7,
+      "steady_ground_ms_median": 30.6,
+      "load_ms_median": 2497.6,
+      "runs": [
+        {
+          "load_ms": 2461.49131799757,
+          "ground_ms": [
+            561.0432040011801,
+            37.38000099838246,
+            32.64119999948889,
+            31.58890000122483,
+            30.772099999012426,
+            31.06380000099307
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 93.96660099810106,
+            "_distractor_inputs": 402.7474029971927
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 2497.6263139978983,
+          "ground_ms": [
+            550.0367029999325,
+            30.68899999925634,
+            30.41329999905429,
+            30.45399999973597,
+            30.549900999176316,
+            30.882700000802288
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 94.30400100245606,
+            "_distractor_inputs": 408.0289030025597
+          },
+          "cache_files_after": 1
+        },
+        {
+          "load_ms": 2499.362711998401,
+          "ground_ms": [
+            576.3256030004413,
+            30.409399998461595,
+            30.489201002637856,
+            30.71000000272761,
+            30.508100000588456,
+            31.924499999149702
+          ],
+          "inner_first_call_ms": {
+            "_ensure_distractors": 93.64179999829503,
+            "_distractor_inputs": 403.4720020026725
+          },
+          "cache_files_after": 1
+        }
+      ]
+    }
+  },
+  "pipeline": {
+    "classic": {
+      "first_process_frame_ms_median": 513.4,
+      "second_process_frame_ms_median": 4.1,
+      "first_track_frame": [
+        0,
+        0,
+        0
+      ],
+      "first_track_wall_ms": [
+        526.6,
+        511.5,
+        517.6
+      ],
+      "runs": [
+        {
+          "process_frame_ms_first_5": [
+            522.7861029998166,
+            4.791499999555526,
+            4.263999999238877,
+            3.7295000001904555,
+            3.5257000017736573
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 526.579703000607
+          }
+        },
+        {
+          "process_frame_ms_first_5": [
+            507.5836010000785,
+            4.0846000010787975,
+            3.501800001686206,
+            3.2582000021648128,
+            3.0972999993537087
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 511.47300099910353
+          }
+        },
+        {
+          "process_frame_ms_first_5": [
+            513.3558850029658,
+            3.9251000016520265,
+            3.3339000001433305,
+            3.1133999982557725,
+            3.22239899833221
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 517.606285000511
+          }
+        }
+      ]
+    },
+    "new_default_cold_cache": {
+      "first_process_frame_ms_median": 866.4,
+      "second_process_frame_ms_median": 4.2,
+      "first_track_frame": [
+        0,
+        0,
+        0
+      ],
+      "first_track_wall_ms": [
+        882.9,
+        896.9,
+        876.8
+      ],
+      "runs": [
+        {
+          "process_frame_ms_first_5": [
+            866.3829879988043,
+            4.053700002259575,
+            3.2189000012294855,
+            3.363099996931851,
+            3.2877999983611517
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 882.9308880012832
+          }
+        },
+        {
+          "process_frame_ms_first_5": [
+            893.7626010010717,
+            4.179800002020784,
+            3.289799999038223,
+            3.2632000002195127,
+            3.5113999983877875
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 896.9169010015321
+          }
+        },
+        {
+          "process_frame_ms_first_5": [
+            861.3475990023289,
+            8.315099999890663,
+            6.616100003157044,
+            6.687900000542868,
+            7.118900000932626
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 876.8171990013798
+          }
+        }
+      ]
+    },
+    "new_default_warm_cache": {
+      "first_process_frame_ms_median": 591.4,
+      "second_process_frame_ms_median": 4.0,
+      "first_track_frame": [
+        0,
+        0,
+        0
+      ],
+      "first_track_wall_ms": [
+        587.2,
+        594.8,
+        612.1
+      ],
+      "runs": [
+        {
+          "process_frame_ms_first_5": [
+            584.0260840013798,
+            3.874300000461517,
+            3.2006000001274515,
+            3.1888999983493704,
+            3.2252999990305398
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 587.2081839988823
+          }
+        },
+        {
+          "process_frame_ms_first_5": [
+            591.3941920007346,
+            4.056900001160102,
+            3.257399999711197,
+            3.2721999996283557,
+            3.123299997241702
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 594.8482919993694
+          }
+        },
+        {
+          "process_frame_ms_first_5": [
+            596.1882949995925,
+            3.951899998355657,
+            3.2080000019050203,
+            3.168700000969693,
+            3.218499998183688
+          ],
+          "first_track": {
+            "frame": 0,
+            "wall_ms_since_first_frame_started": 612.0562950018211
+          }
+        }
+      ]
+    }
+  }
+}
