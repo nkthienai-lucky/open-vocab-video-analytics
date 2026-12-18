@@ -140,19 +140,25 @@ class _Engine:
         return _Context()
 
 
-def _executor(*, cuda_graph: bool = False) -> tuple[Owlv2GraphExecutor, _Torch, _Engine]:
-    torch_mod, engine = _Torch(), _Engine()
-    runner = SimpleNamespace(
-        _engine=engine,
-        _trt=SimpleNamespace(
+class _Runner:
+    """A runner whose `close` is an ordinary method, as the real TensorRT runner's is."""
+
+    def __init__(self) -> None:
+        self._engine = _Engine()
+        self._trt = SimpleNamespace(
             ExecutionContextAllocationStrategy=SimpleNamespace(USER_MANAGED="user_managed")
-        ),
-        close=lambda: None,
-        input_names=("pixel_values",),
-        output_names=("image_feats", "pred_boxes"),
-        _output_dtypes={"image_feats": "float32", "pred_boxes": "float32"},
-    )
-    executor = Owlv2GraphExecutor(
+        )
+        self.input_names = ("pixel_values",)
+        self.output_names = ("image_feats", "pred_boxes")
+        self._output_dtypes = {"image_feats": "float32", "pred_boxes": "float32"}
+        self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def _executor_on(runner: Any, torch_mod: _Torch, *, cuda_graph: bool = False) -> Owlv2GraphExecutor:
+    return Owlv2GraphExecutor(
         torch_mod=torch_mod,
         runner=runner,
         model=SimpleNamespace(class_predictor=lambda *_a: (_Tensor(), None)),
@@ -161,7 +167,12 @@ def _executor(*, cuda_graph: bool = False) -> tuple[Owlv2GraphExecutor, _Torch, 
         box_dtype="bfloat16",
         use_cuda_graph=cuda_graph,
     )
-    return executor, torch_mod, engine
+
+
+def _executor(*, cuda_graph: bool = False) -> tuple[Owlv2GraphExecutor, _Torch, _Engine]:
+    torch_mod, runner = _Torch(), _Runner()
+    executor = _executor_on(runner, torch_mod, cuda_graph=cuda_graph)
+    return executor, torch_mod, runner._engine
 
 
 def _run(executor: Owlv2GraphExecutor, prompts: int, rows: int = 60) -> None:
@@ -314,6 +325,40 @@ def test_closing_the_runner_releases_the_spare_contexts() -> None:
     runner.close()
     gc.collect()
     assert closed == [True]
+    assert runner._ov_spare_contexts == []
+    assert all(ref() is None for ref in contexts)
+
+
+def test_a_runner_dropped_without_close_is_freed_without_the_cyclic_collector() -> None:
+    # The TensorRT engine's device memory lives as long as the runner does, so a reference cycle
+    # through the runner keeps it until the cyclic collector happens to run.
+    gc.collect()
+    gc.disable()
+    try:
+        torch_mod, runner = _Torch(), _Runner()
+        executor = _executor_on(runner, torch_mod)
+        for rows in (32, 34):
+            _run(executor, 15, rows)
+        executor.close()
+        assert len(runner._ov_spare_contexts) == 2
+        probe = weakref.ref(runner)
+        del executor, runner
+        assert probe() is None
+    finally:
+        gc.enable()
+
+
+def test_closing_a_method_runner_still_releases_spares_and_closes_once() -> None:
+    torch_mod, runner = _Torch(), _Runner()
+    executor = _executor_on(runner, torch_mod)
+    for rows in (32, 34):
+        _run(executor, 15, rows)
+    contexts = [weakref.ref(s.context) for s in executor._shapes.values()]
+    executor.close()
+
+    runner.close()
+    gc.collect()
+    assert runner.closed == 1
     assert runner._ov_spare_contexts == []
     assert all(ref() is None for ref in contexts)
 

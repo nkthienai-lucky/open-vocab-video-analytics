@@ -1,0 +1,28 @@
+{
+  "benchmark": "A TensorRT runner dropped without close(): freed by refcount alone, outputs unchanged, capture in another thread",
+  "provenance": {
+    "base": "fc2ae27",
+    "fix": "weakref in the close wrapper of _spare_contexts, measured on the tree of the commit that adds this file (uncommitted at measurement)",
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "gc": "disabled in the memory process; only torch.cuda.empty_cache() before each reading"
+  },
+  "memory_after_dropping_runner_without_close": {
+    "protocol": "variable-height FP16 engine, one adapter, 10 input shapes (480..624 x 960), 15 prompts, adapter.unload(), then del of adapter and runner. Device-wide memory in use (cudaMemGetInfo) minus the same before the runner was opened.",
+    "fc2ae27": {"runner_alive_after_drop": true, "grounded_mib": 1040, "after_drop_no_gc_mib": 354, "after_gc_collect_mib": 92},
+    "fix": {"runner_alive_after_drop": false, "grounded_mib": 1040, "after_drop_no_gc_mib": 92, "after_gc_collect_mib": 92}
+  },
+  "outputs_vs_fc2ae27": {
+    "protocol": "first 12 dev videos of split_recall.json, 10 evenly spaced frames each (120 frames), prompt counts 15 and 9, square and variable-height FP16 engines, repr of every OpenVocabDetection compared, fast path never disabled",
+    "calls_per_engine": 240,
+    "square_identical": true,
+    "square_detections": 437,
+    "rect_identical": true,
+    "rect_detections": 496
+  },
+  "open_capture_in_second_thread": {
+    "harness": "eval/bench_owlv2_fast_path_capture.py",
+    "seventh_prompt_count": {"other_thread_capture_survived": true, "calling_thread_error": null, "fast_path_disabled_afterwards": false},
+    "seventh_input_shape": {"other_thread_capture_survived": true, "calling_thread_error": null, "fast_path_disabled_afterwards": false},
+    "executor_close": {"other_thread_capture_survived": true, "calling_thread_error": null, "fast_path_disabled_afterwards": false}
+  }
+}
