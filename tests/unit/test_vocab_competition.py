@@ -449,3 +449,41 @@ def test_a_grounder_that_reports_margins_by_itself_is_not_filtered_twice() -> No
     """The filter reads the margin and nothing else, so reported values pass through."""
     det = _det(0.12, 0.7)
     assert apply_vocab_competition([det], ON) == [det]
+
+
+# --- profiles and call sites ---------------------------------------------------------------
+
+
+def test_search_profile_has_competition_on_top_of_the_default() -> None:
+    search = PipelineConfig.for_open_vocab_search("cam")
+    assert search.vocab_competition == PipelineConfig.for_open_vocab("cam").vocab_competition
+    assert search.vocab_competition.enabled is True
+    assert search.objectness_recovery.enabled is True
+
+
+def test_the_opt_out_is_a_one_liner_and_changes_nothing_else() -> None:
+    off = PipelineConfig.for_open_vocab("cam", vocab_competition=VocabCompetitionConfig())
+    assert off.vocab_competition.enabled is False
+    assert off.objectness_recovery.enabled is True
+
+
+def test_folder_ingest_of_a_detector_without_margins_turns_competition_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ops import folder_demo
+
+    from .test_omdet_optional import _Omdet
+
+    monkeypatch.setattr(folder_demo, "omdet_unavailable_reason", lambda: None)
+    monkeypatch.setattr(folder_demo, "OmDetTurboGrounder", lambda: _Omdet(None))
+    _grounder, make_config, name = folder_demo.choose_grounder("omdet-turbo", log=lambda _m: None)
+    config = make_config(cam_id="a", embedding_dim=8)
+    assert name == "omdet-turbo"
+    assert config.vocab_competition.enabled is False
+    assert config.objectness_recovery.enabled is False
+
+
+def test_the_index_manifest_version_moved_with_the_search_profile() -> None:
+    from ops import folder_demo
+
+    assert folder_demo._MANIFEST_VERSION == 3

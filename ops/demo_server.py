@@ -952,6 +952,12 @@ def main() -> None:
     parser.add_argument("--no-trt-owlv2", action="store_true")
     parser.add_argument("--no-trt-siglip2", action="store_true")
     parser.add_argument("--no-async-grounding", action="store_true")
+    parser.add_argument(
+        "--classic-profile",
+        action="store_true",
+        help="use PipelineConfig.for_open_vocab_classic: no objectness recovery, no vocabulary "
+        "competition, two-hit confirmation (the live profile before STATUS 2.15)",
+    )
     parser.add_argument("--vn-traffic-src", type=Path, default=DEFAULT_VN_TRAFFIC_SRC)
     parser.add_argument(
         "--videos",
@@ -1017,7 +1023,12 @@ def main() -> None:
         active_scene = {"id": "vn_traffic"}
         scene_lock = threading.RLock()
 
-        cfg = PipelineConfig.for_open_vocab(
+        make_config = (
+            PipelineConfig.for_open_vocab_classic
+            if args.classic_profile
+            else PipelineConfig.for_open_vocab
+        )
+        cfg = make_config(
             cam_id="ov_demo_cam0",
             keyframe_interval=5,
             max_crops_per_keyframe=6,

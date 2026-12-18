@@ -213,7 +213,8 @@ def test_compiled_grounder_refuses_a_prompt_set_that_was_not_compiled(tmp_path: 
 
 def test_cpu_edge_profile_is_opt_in() -> None:
     edge = PipelineConfig.for_cpu_edge("cam")
-    default = PipelineConfig.for_open_vocab("cam")
+    # The CPU grounder reports no objectness or margin: its base is the classic profile.
+    default = PipelineConfig.for_open_vocab_classic("cam")
     assert (edge.keyframe_interval, edge.async_grounding, edge.async_embedding) == (2, True, True)
     assert (default.keyframe_interval, default.async_grounding, default.async_embedding) == (
         5,

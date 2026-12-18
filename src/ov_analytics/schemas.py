@@ -547,7 +547,10 @@ class PipelineConfig(_StrictModel):
             # Chosen on the DAVIS dev split (docs/benchmarks/quality_tracking_dev_*.json).
             # Only has an effect together with async_grounding=True.
             "async_object_motion": True,
-            "tracker": open_vocab_tracker_preset(),
+            # Selected together with recovery and competition, STATUS.md section 2.15.
+            "tracker": open_vocab_tracker_preset(min_consecutive_frames=3),
+            "objectness_recovery": ObjectnessRecoveryConfig(enabled=True),
+            "vocab_competition": VocabCompetitionConfig(enabled=True),
         }
         defaults.update(overrides)
         return cls(**defaults)

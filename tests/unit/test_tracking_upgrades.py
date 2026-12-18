@@ -895,7 +895,8 @@ def test_wave1_remaining_contracts(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             seen_thresholds.append(float(score_threshold))
             return []
 
-    cfg = PipelineConfig.for_open_vocab(
+    # The classic profile has no objectness recovery, which would lower the threshold to 0.10.
+    cfg = PipelineConfig.for_open_vocab_classic(
         "cam-spy",
         keyframe_interval=2,
         motion_gate=MotionGateConfig(enabled=True, hold_frames=0, max_skip_frames=20),
