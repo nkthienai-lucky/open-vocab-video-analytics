@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nkthienai-lucky/cv-edge-sdk
-          ref: v0.6.1
+          ref: v0.6.2
           path: .sdk-src
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
