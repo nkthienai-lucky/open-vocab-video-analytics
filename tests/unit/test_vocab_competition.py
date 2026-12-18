@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -14,11 +15,12 @@ from cv_edge_sdk.ingest.motion_gate import MotionGateConfig
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from pydantic import ValidationError
 
+from eval.davis_quality_common import FixedLagGrounder
 from ov_analytics.adapters import vocab_competition as vc
 from ov_analytics.adapters.owlv2 import Owlv2Adapter
 from ov_analytics.adapters.owlv2_fast import FastGroundingOutput
 from ov_analytics.index.semantic_store import SemanticVideoIndex
-from ov_analytics.pipeline import HotPathPipeline
+from ov_analytics.pipeline import HotPathPipeline, hot_path
 from ov_analytics.pipeline.multi_stream import BatchedGrounderProxy
 from ov_analytics.pipeline.vocab_competition import apply_vocab_competition
 from ov_analytics.schemas import OpenVocabDetection, PipelineConfig, VocabCompetitionConfig
@@ -255,18 +257,27 @@ def _config(enabled: bool) -> PipelineConfig:
     )
 
 
-def _run(tmp_path: Path, grounder: Any, enabled: bool, frames: int = 12) -> list[int]:
+def _run(tmp_path: Path, grounder: Any, enabled: bool, frames: int = 12, lag: int = 0) -> list[int]:
     index = SemanticVideoIndex(tmp_path / "idx.sqlite3", embedding_dim=4)
     frame = np.zeros((360, 480, 3), dtype=np.uint8)
     emitted: list[int] = []
+    now = 0
+    config = _config(enabled).model_copy(update={"async_grounding": lag > 0})
     try:
-        with HotPathPipeline(
-            _config(enabled),
-            grounder=grounder,
-            encoder=_Encoder(),
-            index=index,
-            publish_jpeg=False,
-        ) as pipeline:
+        with (
+            mock.patch.object(
+                hot_path,
+                "AsyncKeyframeGrounder",
+                lambda inner, **_kw: FixedLagGrounder(inner, lag=max(lag, 1), clock=lambda: now),
+            ),
+            HotPathPipeline(
+                config,
+                grounder=grounder,
+                encoder=_Encoder(),
+                index=index,
+                publish_jpeg=False,
+            ) as pipeline,
+        ):
             for now in range(frames):
                 result = pipeline.process_frame(
                     VideoFrame(frame_idx=now, ts_ms=now * 40, frame_bgr=frame, cam_id="cam"),
@@ -279,13 +290,14 @@ def _run(tmp_path: Path, grounder: Any, enabled: bool, frames: int = 12) -> list
     return emitted
 
 
-def test_a_box_a_distractor_explains_better_never_becomes_a_track(tmp_path: Path) -> None:
+@pytest.mark.parametrize("lag", [0, 2], ids=["sync", "async"])
+def test_a_box_a_distractor_explains_better_never_becomes_a_track(tmp_path: Path, lag: int) -> None:
     losing = _Grounder([_det(0.2, -1.0)])
     winning = _Grounder([_det(0.2, 1.0)])
-    assert _run(tmp_path / "a", losing, enabled=True) == []
-    assert _run(tmp_path / "b", winning, enabled=True) != []
+    assert _run(tmp_path / "a", losing, enabled=True, lag=lag) == []
+    assert _run(tmp_path / "b", winning, enabled=True, lag=lag) != []
     # With the switch off the same detections are used as before.
-    assert _run(tmp_path / "c", _Grounder([_det(0.2, -1.0)]), enabled=False) != []
+    assert _run(tmp_path / "c", _Grounder([_det(0.2, -1.0)]), enabled=False, lag=lag) != []
 
 
 def test_kept_tracks_carry_the_raw_class_score(tmp_path: Path) -> None:
