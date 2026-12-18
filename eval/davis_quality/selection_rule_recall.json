@@ -1,0 +1,23 @@
+{
+  "description": "How dev results decide which detection-recall configuration, if any, is taken to the held-out test of split_recall.json and whether it becomes a default. Committed after the baseline run and the dev funnel (where recall is lost), before any recovery arm was run or compared.",
+  "data": "All dev decisions use the 50 dev sequences of split_recall.json, all frames, the 15-prompt index_vocabulary, class-agnostic matching at IoU 0.5, eval.bench_davis_tracking metrics. Test sequences are not run until the selected configuration is frozen.",
+  "baseline": "docs/benchmarks/recall_tracking_dev_baseline.json (L=0 recall 0.2908 precision 0.6318; L=3 recall 0.2122 precision 0.5035) and docs/benchmarks/recall_latency_baseline.json.",
+  "eligible_if": [
+    "dev precision at L=0 is >= baseline dev precision at L=0",
+    "dev precision at L=3 is >= baseline dev precision at L=3",
+    "dev recall at L=3 is > baseline dev recall at L=3",
+    "dev id_switches_per_1k_gt at L=0 is <= baseline + 2.0",
+    "mean hot-path ms/frame on the TRT FP16 latency benchmark is <= 1.5x the baseline measured in the same session",
+    "dev moment MRR of eval.bench_davis_retrieval (32 dev queries) is >= baseline MRR - 0.03",
+    "existing unit and integration tests pass unmodified"
+  ],
+  "choose": "Among eligible arms take the highest dev recall at L=0. Arms within 0.01 recall of the best are tied; a tie goes to the arm with the higher dev F1 at L=0. Latency and retrieval are checked on the arm chosen by the tracking criteria, and if it fails them the next eligible arm is checked.",
+  "no_selection": "If no eligible arm improves dev recall at L=0 by at least 0.02, nothing is taken to default; the best precision-neutral arm may still be run on test and reported as a negative or minor result.",
+  "test": "Baseline and the selected configuration are each run once on the 28 test sequences at L=0 and L=3. Paired 95% percentile bootstrap over sequences. Nothing is changed in response to test numbers.",
+  "default_on_if": [
+    "test recall delta at L=0 has a 95% CI whose lower bound is > 0",
+    "test precision delta at L=0 is >= -0.03 (point estimate)",
+    "test F1 delta at L=0 and at L=3 is >= 0 (point estimates)"
+  ],
+  "secondary": "F1, FP/frame, ID switches, L=3, retrieval, latency and the 15-video dev half of split.json (the 0.402 reference) are reported for the selected arm and do not change the selection beyond the rules above."
+}

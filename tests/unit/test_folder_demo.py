@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -16,7 +18,7 @@ from ops import folder_demo
 from ov_analytics.api import ServiceState
 from ov_analytics.errors import ov_error
 from ov_analytics.index.semantic_store import ObservationBatchItem, SemanticVideoIndex
-from ov_analytics.schemas import OpenVocabDetection
+from ov_analytics.schemas import NaturalLanguageQuery, OpenVocabDetection, PipelineConfig
 
 
 def _write_mp4(path: Path, *, frames: int = 30) -> Path:
@@ -533,3 +535,123 @@ def test_model_and_vram_errors_still_abort_the_run(
     with pytest.raises(type(error())):
         _ingest(videos, tmp_path / "idx", grounder=grounder)
     assert grounder.calls == 4, "nothing may be indexed after the failure"
+
+
+def _rows(index_dir: Path) -> list[tuple[str, int]]:
+    """Every persisted observation as `(uid, frame_idx)`, straight from the database."""
+    with sqlite3.connect(index_dir / "index.sqlite3") as db:
+        rows = db.execute("SELECT uid, frame_idx FROM observations ORDER BY uid").fetchall()
+    return [(str(uid), int(frame)) for uid, frame in rows]
+
+
+def _rows_of(index_dir: Path, cam: str) -> list[tuple[str, int]]:
+    return [row for row in _rows(index_dir) if row[0].startswith(f"{cam}:")]
+
+
+def test_an_interrupted_rebuild_keeps_every_video_searchable(
+    videos: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index_dir = tmp_path / "idx"
+    monkeypatch.setattr(folder_demo, "_MANIFEST_VERSION", 1)
+    _ingest(videos, index_dir)
+    before = _rows(index_dir)
+    assert before
+
+    monkeypatch.setattr(folder_demo, "_MANIFEST_VERSION", 999)
+    with pytest.raises(KeyboardInterrupt):
+        _ingest(videos, index_dir, grounder=_Grounder(fail_after=3))
+    after = _rows(index_dir)
+    assert set(before) <= set(after), "Ctrl+C during the first re-ingest must not drop old rows"
+
+    report, _ = _ingest(videos, index_dir)
+    assert report.ingested == ["a.mp4", "trip/b.MP4"]
+    _ingest(videos, tmp_path / "clean")
+    assert _snapshot(index_dir) == _snapshot(tmp_path / "clean"), "no old or partial rows remain"
+
+
+def test_a_rebuild_interrupted_in_its_second_video_keeps_the_first_videos_new_rows(
+    videos: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index_dir = tmp_path / "idx"
+    monkeypatch.setattr(folder_demo, "_MANIFEST_VERSION", 1)
+    _ingest(videos, index_dir)
+    old_a, old_b = _rows_of(index_dir, "a.mp4"), _rows_of(index_dir, "trip/b.MP4")
+
+    probe = _Grounder()
+    only_a = tmp_path / "only-a"
+    _write_mp4(only_a / "a.mp4")
+    _ingest(only_a, tmp_path / "probe-idx", grounder=probe)
+
+    monkeypatch.setattr(folder_demo, "_MANIFEST_VERSION", 999)
+    with pytest.raises(KeyboardInterrupt):
+        _ingest(videos, index_dir, grounder=_Grounder(fail_after=probe.calls + 3))
+    new_a = _rows_of(index_dir, "a.mp4")
+    assert new_a and not set(new_a) & set(old_a), "a.mp4 finished, so its rows are replaced"
+    assert _rows_of(index_dir, "trip/b.MP4") == old_b, "b.MP4 did not finish, so its rows stay"
+
+    report, _ = _ingest(videos, index_dir)
+    assert report.reused == ["a.mp4"]
+    assert report.ingested == ["trip/b.MP4"]
+    _ingest(videos, tmp_path / "clean")
+    assert _snapshot(index_dir) == _snapshot(tmp_path / "clean")
+
+
+def test_a_rebuild_that_fails_on_an_unchanged_video_keeps_its_old_rows(
+    videos: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index_dir = tmp_path / "idx"
+    monkeypatch.setattr(folder_demo, "_MANIFEST_VERSION", 1)
+    _ingest(videos, index_dir)
+    old_a = _rows_of(index_dir, "a.mp4")
+
+    monkeypatch.setattr(folder_demo, "_MANIFEST_VERSION", 999)
+    failing = _FailingOnceGrounder(lambda: ValueError("decoder hiccup"))
+    report, _ = _ingest(videos, index_dir, grounder=failing)
+    assert list(report.failed) == ["a.mp4"]
+    assert _rows_of(index_dir, "a.mp4") == old_a
+    assert folder_demo.open_index(index_dir, embedding_dim=8).camera_ids() == [
+        "a.mp4",
+        "trip/b.MP4",
+    ]
+
+    again, _ = _ingest(videos, index_dir)
+    assert again.ingested == ["a.mp4"], "it is still retried on the next run"
+
+
+def test_folder_ingest_uses_the_search_profile(
+    videos: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configs: list[PipelineConfig] = []
+    real = folder_demo.HotPathPipeline
+
+    def _spy(config: PipelineConfig, **kwargs: Any) -> Any:
+        configs.append(config)
+        return real(config, **kwargs)
+
+    monkeypatch.setattr(folder_demo, "HotPathPipeline", _spy)
+    _ingest(videos, tmp_path / "idx")
+    assert configs
+    for config in configs:
+        assert config == PipelineConfig.for_open_vocab_search(
+            cam_id=config.cam_id, embedding_dim=8, store_thumbnails=True
+        )
+
+
+def test_replace_camera_is_visible_to_search_without_reopening(tmp_path: Path) -> None:
+    index = SemanticVideoIndex(tmp_path / "i.sqlite3", embedding_dim=8, gallery_backend="python")
+    emb = np.eye(8, dtype=np.float32)[0]
+
+    def _item(cam: str, frame: int) -> ObservationBatchItem:
+        return ObservationBatchItem(1, cam, "dog", frame, frame * 40, (0, 0, 9, 9), 0.9, emb)
+
+    index.upsert_observations_batch([_item("a.mp4", 0), _item("a.mp4", 5), _item("b.mp4", 0)])
+    index.upsert_observations_batch([_item(".reindexing/a.mp4", 7)])
+    try:
+        index.replace_camera(".reindexing/a.mp4", "a.mp4")
+        matches = index.query(
+            NaturalLanguageQuery(query_text="a dog", top_k=10), emb.astype(np.float32)
+        )
+        assert sorted((m.cam_id, m.frame_idx) for m in matches) == [("a.mp4", 7), ("b.mp4", 0)]
+        assert (len(index), index.observation_count(), index.track_count()) == (2, 2, 2)
+    finally:
+        index.close()

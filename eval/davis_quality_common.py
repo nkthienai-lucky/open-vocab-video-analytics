@@ -26,6 +26,7 @@ from unittest import mock
 import cv2
 import numpy as np
 from cv_edge_sdk.ingest.protocol import VideoFrame
+from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
 
 from ov_analytics.adapters.owlv2 import DEFAULT_OWLV2_MODEL, Owlv2Adapter
 from ov_analytics.adapters.siglip2 import DEFAULT_SIGLIP2_MODEL, Siglip2Encoder
@@ -33,22 +34,22 @@ from ov_analytics.eval_metrics.moment_retrieval import Box, gt_boxes_by_object_i
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.pipeline import hot_path
 from ov_analytics.pipeline.async_grounder import AsyncGroundResult
-from ov_analytics.schemas import (
-    OpenVocabDetection,
-    PipelineConfig,
-    open_vocab_tracker_preset,
-)
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DAVIS_ROOT = REPO_ROOT / "data" / "raw" / "davis2017" / "DAVIS"
 CACHE_DIR = REPO_ROOT / "data" / "cache" / "davis_quality"
 SPLIT_PATH = REPO_ROOT / "eval" / "davis_quality" / "split.json"
+PROFILES = {
+    "default": PipelineConfig.for_open_vocab,
+    "search": PipelineConfig.for_open_vocab_search,
+}
 QUERIES_PATH = REPO_ROOT / "eval" / "davis_quality" / "retrieval_queries.json"
 DAVIS_FPS = 24.0
 
 
-def load_split() -> dict[str, list[str]]:
-    raw = json.loads(SPLIT_PATH.read_text(encoding="utf-8"))
+def load_split(path: Path = SPLIT_PATH) -> dict[str, list[str]]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
     return {"dev": list(raw["dev"]), "test": list(raw["test"])}
 
 
@@ -362,13 +363,18 @@ def build_pipeline_config(
     lag: int,
     pipeline_overrides: Mapping[str, Any],
     tracker_overrides: Mapping[str, Any],
+    profile: str = "default",
 ) -> PipelineConfig:
+    factory = PROFILES[profile]
     kwargs = dict(pipeline_overrides)
     if tracker_overrides:
-        kwargs["tracker"] = open_vocab_tracker_preset(**tracker_overrides)
+        base_tracker = factory(cam_id).tracker
+        kwargs["tracker"] = UnifiedTrackerConfig(
+            **{**base_tracker.model_dump(), **tracker_overrides}
+        )
     kwargs["async_grounding"] = lag > 0
     kwargs["async_embedding"] = False
-    return PipelineConfig.for_open_vocab(cam_id=cam_id, **kwargs)
+    return factory(cam_id, **kwargs)
 
 
 def run_sequence(
@@ -429,7 +435,7 @@ def _git(cwd: Path, *argv: str) -> str:
     ).stdout.strip()
 
 
-def provenance() -> dict[str, Any]:
+def provenance(split_path: Path = SPLIT_PATH) -> dict[str, Any]:
     """Git state of this harness and of the `ov_analytics` sources that are actually imported."""
     src_dir = Path(hot_path.__file__).resolve().parent
     out: dict[str, Any] = {}
@@ -438,7 +444,7 @@ def provenance() -> dict[str, Any]:
             "sha": _git(where, "rev-parse", "HEAD"),
             "dirty": bool(_git(where, "status", "--porcelain", "--untracked-files=no")),
         }
-    out["split_sha256"] = hashlib.sha256(SPLIT_PATH.read_bytes()).hexdigest()
+    out["split_sha256"] = hashlib.sha256(split_path.read_bytes()).hexdigest()
     out["queries_sha256"] = hashlib.sha256(QUERIES_PATH.read_bytes()).hexdigest()
     return out
 

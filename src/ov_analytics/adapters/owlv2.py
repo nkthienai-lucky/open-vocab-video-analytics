@@ -794,6 +794,30 @@ class Owlv2Adapter:
                         return max_b
         return 1
 
+    def _with_objectness(
+        self,
+        results: Any,
+        *,
+        image_feats: Any,
+        logits: Any,
+        score_threshold: float,
+        torch_mod: Any,
+    ) -> Any:
+        """Attach each kept box's objectness probability to the post-processed results."""
+        predictor = getattr(self._model, "objectness_predictor", None)
+        if predictor is None or not results:
+            return results
+        objectness = torch_mod.sigmoid(predictor(image_feats).float())
+        out: list[Any] = []
+        for b_idx, res in enumerate(results):
+            # Same selection as the HF post-processor, which keeps boxes in index order.
+            keep = torch_mod.sigmoid(torch_mod.max(logits[b_idx], dim=-1).values) > float(
+                score_threshold
+            )
+            kept = objectness[b_idx].reshape(-1)[keep]
+            out.append({**res, "objectness": kept} if len(kept) == len(res["scores"]) else res)
+        return out
+
     def _append_post_result_detections(
         self,
         res_item: Any,
@@ -808,8 +832,16 @@ class Owlv2Adapter:
         boxes = res_item["boxes"].detach().float().cpu().numpy()
         scores = res_item["scores"].detach().float().cpu().numpy()
         raw_labels = res_item.get("text_labels", res_item.get("labels", []))
+        objectness_t = res_item.get("objectness")
+        objectness: list[float | None] = (
+            [None] * len(scores)
+            if objectness_t is None
+            else [float(v) for v in objectness_t.detach().float().cpu().numpy()]
+        )
 
-        for box, score_val, raw_lbl in zip(boxes, scores, raw_labels, strict=False):
+        for box, score_val, raw_lbl, obj_val in zip(
+            boxes, scores, raw_labels, objectness, strict=False
+        ):
             score = float(score_val)
             if score < score_threshold:
                 continue
@@ -837,6 +869,7 @@ class Owlv2Adapter:
                     conf=min(1.0, max(0.0, score)),
                     label=canonical_label,
                     prompt_index=chunk_start + local_idx,
+                    objectness=None if obj_val is None else min(1.0, max(0.0, obj_val)),
                 )
             )
 
@@ -1037,6 +1070,14 @@ class Owlv2Adapter:
             results = post_fn(outputs=outputs, **post_kwargs)
             if not results:
                 continue
+            if supports_decoupled and image_feats is not None and pred_boxes is not None:
+                results = self._with_objectness(
+                    results,
+                    image_feats=image_feats,
+                    logits=pred_logits,
+                    score_threshold=score_threshold,
+                    torch_mod=torch_mod,
+                )
             self._append_post_result_detections(
                 results[0],
                 chunk=chunk,
@@ -1161,6 +1202,13 @@ class Owlv2Adapter:
             results = post_fn(outputs=outputs, **post_kwargs)
             if not results:
                 continue
+            results = self._with_objectness(
+                results,
+                image_feats=image_feats,
+                logits=pred_logits,
+                score_threshold=score_threshold,
+                torch_mod=torch_mod,
+            )
             for b_idx in range(min(batch_sz, len(results))):
                 h_b, w_b = hw_list[b_idx]
                 self._append_post_result_detections(

@@ -201,3 +201,89 @@ Observed:
 - The search page at `/` was loaded in headless Chromium and showed the cards with thumbnails and time ranges.
 - Second run printed `0 indexed now, 4 reused` and never loaded OWLv2. The top-3 results of all four queries were identical to the first run, and the four top-1 thumbnails were byte-identical.
 - Not covered: a fresh clone through `uv run --extra gpu` including package and weight downloads, long videos, and retrieval quality (see §2.9 for that).
+
+### 2.11. Detection recall: admitting low-score boxes by OWLv2 objectness
+
+`RTX 5060` + `i7-10700`, clean trees. DAVIS-2017 trainval, `480p`, all frames, the 15-prompt vocabulary of §2.9, class-agnostic matching at IoU `0.5`; `L` = frames between requesting detections and receiving them. Protocol: `50` dev videos (all of val plus train videos related to val) and `28` held-out test videos, [frozen before any model ran on the test videos](./eval/davis_quality/split_recall.json) (`dd77888`); [selection rule](./eval/davis_quality/selection_rule_recall.json) committed before any arm was compared (`33d4c9b`); [selected configuration](./eval/davis_quality/selected_recall.json) committed before the test run (`186d39c`). Each configuration was run on the test videos once to produce the result below; after code-review fixes both were re-run at `d215e6b` as verification only, with nothing re-tuned, and reproduce every per-video count at both lags ([default profile](./docs/benchmarks/recall_tracking_test_default_verify.json), [search profile](./docs/benchmarks/recall_tracking_test_search_verify.json)).
+
+**The result is an opt-in profile, not a default.** `PipelineConfig.for_open_vocab` is unchanged. `PipelineConfig.for_open_vocab_search` turns on objectness recovery, keyframe interval `3` and four-hit confirmation, and only folder ingest uses it. It raises false tracks for prompted classes that are not in the video (measured below), and four-hit confirmation delays short tracks or drops them, which is the wrong trade for live monitoring.
+
+**Where recall was lost before the change** (dev, synchronous; `33d4c9b`, [artifact](./docs/benchmarks/recall_funnel_dev.json); stages are switched on top to bottom):
+
+| Stage | Recall | Precision | Recall lost here |
+|---|---|---|---|
+| OWLv2 boxes with score `>= 0.05`, no NMS | `0.857` | `0.055` | `14.3` points never localised |
+| + adapter NMS and area filter | `0.781` | `0.116` | `7.6` |
+| + score `>= 0.10` | `0.750` | `0.177` | `3.1` |
+| + score `>= 0.18` (grounding threshold, `tracker.conf_low`) | `0.549` | `0.377` | **`20.1`** |
+| + tracker: matching, dedup, spawn guard (spawn at `0.18`, instant confirmation) | `0.539` | `0.374` | `1.0` |
+| + spawn threshold `0.30` | `0.340` | `0.530` | **`19.9`** |
+| + two-hit confirmation | `0.327` | `0.564` | `1.3` |
+| + keyframe interval `5` with adaptive stride | `0.291` | `0.622` | `3.6` |
+| + motion gate (= old defaults) | `0.291` | `0.632` | `0.0` |
+
+Class handling is not a factor: removing cross-class NMS at `0.18` changes recall by `+0.5` points, `class_aware_tracks` by `-0.1`.
+
+**The search profile.** `PipelineConfig.objectness_recovery` ([code](./src/ov_analytics/pipeline/objectness_recovery.py)): the adapter reports the probability of OWLv2's objectness head for each box. A box with class score in `[0.10, 0.18)` and objectness `>= 0.20` may extend an existing track; the box with the highest objectness in a frame (or within `3%` of it) may start a tentative track from class score `0.10`. No box that reached the tracker before is removed or weakened. Selected together with it: keyframe interval `3`, four-hit confirmation. No tracker or SDK change. The raised score a box is promoted with is tracker input only: emitted tracks and index rows keep the detector's class score, and recovered detections are marked (`recovered_track_ids`, `QueryMatch.recovered`).
+
+**Held-out test**, `28` videos, `1962` frames, `4841` GT boxes, `186d39c`. Artifacts: [before](./docs/benchmarks/recall_tracking_test_baseline.json), [after](./docs/benchmarks/recall_tracking_test_selected.json), [paired CIs](./docs/benchmarks/recall_tracking_test_selected_vs_baseline.json) (bootstrap over videos).
+
+| Metric | `L=0` before | `L=0` after | `L=0` delta [95% CI] | `L=3` before | `L=3` after | `L=3` delta [95% CI] |
+|---|---|---|---|---|---|---|
+| Recall | `0.084` | **`0.266`** | `+0.183` [`+0.121`, `+0.256`] | `0.066` | **`0.206`** | `+0.141` [`+0.092`, `+0.198`] |
+| Precision | `0.387` | `0.588` | `+0.201` [`+0.083`, `+0.421`] | `0.329` | `0.491` | `+0.163` [`+0.046`, `+0.390`] |
+| F1 | `0.137` | `0.367` | `+0.229` [`+0.143`, `+0.334`] | `0.109` | `0.290` | `+0.181` [`+0.112`, `+0.265`] |
+| False positives / frame | `0.327` | `0.460` | `+0.134` [`+0.039`, `+0.242`] | `0.330` | `0.527` | `+0.196` [`+0.084`, `+0.319`] |
+| ID switches / 1k GT | `0.00` | `0.62` | `+0.62` [`0.00`, `+1.70`] | `0.00` | `0.41` | `+0.41` [`0.00`, `+1.11`] |
+| MOTA | `-0.049` | `0.079` | `+0.128` [`+0.058`, `+0.208`] | `-0.068` | `-0.008` | `+0.061` [`-0.004`, `+0.125`] |
+
+At `L=0` recall rose on `22` of the `28` videos and fell on `2`; with any single video left out the recall delta stays `>= +0.172`. Recall, precision and F1 pass the committed test rule. The configuration was made the `for_open_vocab` default in `deeaecc` and that was reverted after review (`a51a716`), for the reasons above.
+
+> **Disclosure.** The frozen selection rule required "existing unit and integration tests pass unmodified". That held while the change was behind a flag, but the default flip in `deeaecc` passed only after editing an existing test (`test_tracking_upgrades.py`) to pin recovery off, so the criterion was bypassed at that point. With the profile opt-in, that file is back to its original content and passes unmodified.
+
+**False tracks for classes that are not in the video.** Matching above is class-agnostic, so a track on a real object under the wrong label counts as correct. Held-out `28` videos, `1962` frames, prompted only with 10 classes that are not in them, so every emitted box is false (`d215e6b`, synchronous, [artifact](./docs/benchmarks/recall_absent_prompts_test.json)):
+
+| Configuration | False boxes / frame | False tracks | Videos with a false track |
+|---|---|---|---|
+| Default profile | `0.009` | `1` | `1` |
+| Search profile | **`0.049`** | **`6`** | **`6`** |
+| Search profile with recovery off | `0.007` | `1` | `1` |
+
+The increase comes from objectness recovery, not from the keyframe interval or the confirmation length. On the 15 dev videos of §2.9 the same check gave `0.063 -> 0.195` false boxes per frame and `1 -> 4` tracks (`e25fdbe`, [artifact](./docs/benchmarks/recall_absent_prompts_dev.json)).
+
+**Dev** (`50` videos, used for selection; `585144c`). Rows below the first two are ablations or rejected arms; artifacts `docs/benchmarks/recall_tracking_dev_*.json`, [paired CIs for the selected arm](./docs/benchmarks/recall_tracking_dev_selected_vs_baseline.json).
+
+| Configuration | `L=0` recall | `L=0` precision | `L=0` F1 | `L=3` recall | `L=3` precision | Outcome |
+|---|---|---|---|---|---|---|
+| Default profile | `0.291` | `0.632` | `0.398` | `0.212` | `0.504` | baseline |
+| Recovery (`0.97`), interval `3`, `4` hits | **`0.427`** | `0.667` | `0.520` | `0.290` | `0.510` | **selected** |
+| Recovery (`0.95`), interval `3`, `4` hits | `0.429` | `0.660` | `0.520` | `0.294` | `0.508` | eligible, tied, lower F1 |
+| Recovery (`0.97`), interval `5`, `3` hits | `0.399` | `0.657` | `0.497` | `0.279` | `0.508` | eligible, lower recall |
+| Recovery (`0.90`), interval `3`, `4` hits | `0.440` | `0.624` | `0.516` | `0.299` | `0.477` | rejected: precision |
+| Recovery (`0.95`), interval `2`, `4` hits | `0.454` | `0.654` | `0.536` | `0.275` | `0.475` | rejected: precision at `L=3` |
+| No recovery, interval `3`, `4` hits | `0.296` | `0.668` | `0.411` | `0.212` | `0.536` | ablation: stride alone gains nothing |
+| No recovery, `conf_low` `0.12`, spawn `0.22` | `0.358` | `0.450` | `0.399` | `0.252` | `0.349` | ablation: lower thresholds alone cost precision |
+
+On the 15-video dev half of §2.9 (the `0.402` reference) the selected arm is recall `0.450`, precision `0.542` (before `0.402` / `0.531`): the target of `0.60` recall on that set was **not** reached.
+
+**Text -> moment retrieval, in-sample.** These numbers are not held-out evidence and are not part of the result above: all 30 indexed videos belong to the dev split the configuration was selected on, and retrieval on this same index (dev queries) was one of the selection gates. Only the 30 query strings in the first three rows were unused during selection. Artifacts `docs/benchmarks/recall_retrieval_*.json`, [paired CIs](./docs/benchmarks/recall_retrieval_test_selected_vs_baseline.json).
+
+| Queries (same in-sample index) | Video R@1 | Video R@5 | Moment R@1 | Moment R@5 | Moment MRR |
+|---|---|---|---|---|---|
+| 30 test-half queries, default profile | `0.500` | `0.633` | `0.467` | `0.500` | `0.483` |
+| 30 test-half queries, search profile | `0.800` | `0.900` | `0.733` | `0.767` | `0.755` |
+| Delta [95% CI] | `+0.300` [`+0.067`, `+0.552`] | `+0.267` [`+0.042`, `+0.500`] | `+0.267` [`+0.043`, `+0.516`] | `+0.267` [`+0.039`, `+0.517`] | `+0.272` [`+0.061`, `+0.519`] |
+| 32 dev-half queries (a selection gate), default -> search | `0.688 -> 0.844` | `0.938 -> 0.969` | `0.500 -> 0.500` | `0.563 -> 0.625` | `0.534 -> 0.558` |
+
+**Cost of the search profile.** Grounding calls rise by `39%`. TensorRT FP16 path (OWLv2 + SigLIP 2 vision), one stream, synchronous grounding and embedding, `955` frames, median of `3` interleaved repeats, `7ede3bd` ([artifact](./docs/benchmarks/recall_latency_dev_selected.json); the old defaults measured alone before any change: [artifact](./docs/benchmarks/recall_latency_baseline.json)):
+
+| | Grounding calls / frame | p50 | p95 | Mean | FPS |
+|---|---|---|---|---|---|
+| Default profile | `0.261` | `5.19 ms` | `34.45 ms` | `12.01 ms` | `83.3` |
+| Search profile | `0.363` | `5.40 ms` | `36.47 ms` | `14.97 ms` | `66.8` |
+
+These are unpaced single-stream numbers, measured before the raw-score fix. No paced or multi-stream run (§2.8) was done with the search profile, so they say nothing about live capacity.
+
+> **How to read it.** DAVIS annotates foreground objects only, so precision is a lower bound, and the rule "only the most object-like low-score box may start a track" suits videos with a few salient objects; crowded test videos gained little (`schoolgirls` `+0.01` recall, `longboard` `0.00`). Accuracy was measured with OWLv2 in PyTorch BF16; the TensorRT engine was used for latency only. The test videos are harder than dev (baseline recall `0.084` vs `0.291`), so absolute levels do not transfer between the two. Twelve trainval videos whose main objects are outside the 15-prompt vocabulary are in neither split. The mechanism was found by exploring the dev videos; only the held-out numbers are unbiased for it.
+
+Reproduce: `PYTHONPATH=src:. python -m eval.bench_davis_tracking --split test --split-file eval/davis_quality/split_recall.json --lags 0 3 --out <new.json>` runs the default profile; add `--profile search` for the search profile.

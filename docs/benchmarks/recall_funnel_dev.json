@@ -1,0 +1,544 @@
+{
+  "benchmark": "davis2017-trainval recall funnel, synchronous path",
+  "split": "dev",
+  "provenance": {
+    "harness": {
+      "sha": "33d4c9b6476d2ab0af737dbeb04b94e21ef2cde4",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "33d4c9b6476d2ab0af737dbeb04b94e21ef2cde4",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "vocabulary": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "matching": "class-agnostic, IoU >= 0.5, every frame",
+    "raw_rungs": {
+      "owlv2_0.05_no_nms": {
+        "threshold": 0.05,
+        "nms": null
+      },
+      "owlv2_0.05": {
+        "threshold": 0.05,
+        "nms": {}
+      },
+      "owlv2_0.10": {
+        "threshold": 0.1,
+        "nms": {}
+      },
+      "owlv2_0.18": {
+        "threshold": 0.18,
+        "nms": {}
+      },
+      "owlv2_0.18_no_cross_class_nms": {
+        "threshold": 0.18,
+        "nms": {
+          "class_agnostic_nms_iou": 1.0
+        }
+      },
+      "owlv2_0.30": {
+        "threshold": 0.3,
+        "nms": {}
+      }
+    },
+    "tracker_rungs": {
+      "tracker_every_frame_open": {
+        "pipeline": {
+          "keyframe_interval": 1,
+          "adaptive_keyframe_stride": false,
+          "motion_gate": {
+            "enabled": false
+          }
+        },
+        "tracker": {
+          "activation_thres": 0.18,
+          "high_conf": 0.18,
+          "min_consecutive_frames": 1
+        }
+      },
+      "tracker_every_frame_no_confirmation": {
+        "pipeline": {
+          "keyframe_interval": 1,
+          "adaptive_keyframe_stride": false,
+          "motion_gate": {
+            "enabled": false
+          }
+        },
+        "tracker": {
+          "min_consecutive_frames": 1
+        }
+      },
+      "tracker_every_frame": {
+        "pipeline": {
+          "keyframe_interval": 1,
+          "adaptive_keyframe_stride": false,
+          "motion_gate": {
+            "enabled": false
+          }
+        },
+        "tracker": {}
+      },
+      "tracker_stride_no_gate": {
+        "pipeline": {
+          "motion_gate": {
+            "enabled": false
+          }
+        },
+        "tracker": {}
+      },
+      "default": {
+        "pipeline": {},
+        "tracker": {}
+      },
+      "default_class_aware_tracks": {
+        "pipeline": {
+          "class_aware_tracks": true
+        },
+        "tracker": {}
+      }
+    },
+    "note": "Raw rungs match detector boxes of each frame one-to-one. Tracker rungs run HotPathPipeline without Re-ID and with a constant encoder; neither changes boxes."
+  },
+  "rungs": {
+    "owlv2_0.05_no_nms": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 6106,
+      "false_positives": 104526,
+      "recall": {
+        "value": 0.8565,
+        "ci95": [
+          0.7847,
+          0.9199
+        ]
+      },
+      "precision": {
+        "value": 0.0552,
+        "ci95": [
+          0.0402,
+          0.0784
+        ]
+      },
+      "f1": {
+        "value": 0.1037,
+        "ci95": [
+          0.077,
+          0.1441
+        ]
+      },
+      "fp_per_frame": {
+        "value": 31.0904,
+        "ci95": [
+          20.5732,
+          43.0862
+        ]
+      }
+    },
+    "owlv2_0.05": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 5567,
+      "false_positives": 42465,
+      "recall": {
+        "value": 0.7809,
+        "ci95": [
+          0.7128,
+          0.8443
+        ]
+      },
+      "precision": {
+        "value": 0.1159,
+        "ci95": [
+          0.0878,
+          0.1566
+        ]
+      },
+      "f1": {
+        "value": 0.2018,
+        "ci95": [
+          0.1577,
+          0.2604
+        ]
+      },
+      "fp_per_frame": {
+        "value": 12.6309,
+        "ci95": [
+          8.9756,
+          16.5553
+        ]
+      }
+    },
+    "owlv2_0.10": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 5347,
+      "false_positives": 24888,
+      "recall": {
+        "value": 0.75,
+        "ci95": [
+          0.6805,
+          0.8152
+        ]
+      },
+      "precision": {
+        "value": 0.1768,
+        "ci95": [
+          0.1282,
+          0.2505
+        ]
+      },
+      "f1": {
+        "value": 0.2862,
+        "ci95": [
+          0.2194,
+          0.3745
+        ]
+      },
+      "fp_per_frame": {
+        "value": 7.4027,
+        "ci95": [
+          4.878,
+          10.3313
+        ]
+      }
+    },
+    "owlv2_0.18": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 3913,
+      "false_positives": 6474,
+      "recall": {
+        "value": 0.5489,
+        "ci95": [
+          0.4529,
+          0.6373
+        ]
+      },
+      "precision": {
+        "value": 0.3767,
+        "ci95": [
+          0.2823,
+          0.4936
+        ]
+      },
+      "f1": {
+        "value": 0.4468,
+        "ci95": [
+          0.3575,
+          0.5427
+        ]
+      },
+      "fp_per_frame": {
+        "value": 1.9256,
+        "ci95": [
+          1.2345,
+          2.7089
+        ]
+      }
+    },
+    "owlv2_0.18_no_cross_class_nms": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 3947,
+      "false_positives": 6580,
+      "recall": {
+        "value": 0.5537,
+        "ci95": [
+          0.4563,
+          0.6423
+        ]
+      },
+      "precision": {
+        "value": 0.3749,
+        "ci95": [
+          0.2818,
+          0.4904
+        ]
+      },
+      "f1": {
+        "value": 0.4471,
+        "ci95": [
+          0.3569,
+          0.5428
+        ]
+      },
+      "fp_per_frame": {
+        "value": 1.9572,
+        "ci95": [
+          1.2548,
+          2.7556
+        ]
+      }
+    },
+    "owlv2_0.30": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 2164,
+      "false_positives": 1402,
+      "recall": {
+        "value": 0.3035,
+        "ci95": [
+          0.1992,
+          0.412
+        ]
+      },
+      "precision": {
+        "value": 0.6068,
+        "ci95": [
+          0.4455,
+          0.7675
+        ]
+      },
+      "f1": {
+        "value": 0.4047,
+        "ci95": [
+          0.2841,
+          0.5157
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.417,
+        "ci95": [
+          0.1903,
+          0.7066
+        ]
+      }
+    },
+    "tracker_every_frame_open": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 3844,
+      "false_positives": 6421,
+      "recall": {
+        "value": 0.5392,
+        "ci95": [
+          0.4457,
+          0.6272
+        ]
+      },
+      "precision": {
+        "value": 0.3745,
+        "ci95": [
+          0.2809,
+          0.4911
+        ]
+      },
+      "f1": {
+        "value": 0.442,
+        "ci95": [
+          0.3529,
+          0.5378
+        ]
+      },
+      "fp_per_frame": {
+        "value": 1.9099,
+        "ci95": [
+          1.2229,
+          2.6818
+        ]
+      }
+    },
+    "tracker_every_frame_no_confirmation": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 2420,
+      "false_positives": 2144,
+      "recall": {
+        "value": 0.3395,
+        "ci95": [
+          0.235,
+          0.4463
+        ]
+      },
+      "precision": {
+        "value": 0.5302,
+        "ci95": [
+          0.3926,
+          0.6715
+        ]
+      },
+      "f1": {
+        "value": 0.4139,
+        "ci95": [
+          0.3044,
+          0.5107
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.6377,
+        "ci95": [
+          0.3583,
+          0.9728
+        ]
+      }
+    },
+    "tracker_every_frame": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 2330,
+      "false_positives": 1799,
+      "recall": {
+        "value": 0.3268,
+        "ci95": [
+          0.2225,
+          0.4339
+        ]
+      },
+      "precision": {
+        "value": 0.5643,
+        "ci95": [
+          0.4195,
+          0.7136
+        ]
+      },
+      "f1": {
+        "value": 0.4139,
+        "ci95": [
+          0.3007,
+          0.5144
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.5351,
+        "ci95": [
+          0.285,
+          0.8392
+        ]
+      }
+    },
+    "tracker_stride_no_gate": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 2073,
+      "false_positives": 1258,
+      "recall": {
+        "value": 0.2908,
+        "ci95": [
+          0.1945,
+          0.392
+        ]
+      },
+      "precision": {
+        "value": 0.6223,
+        "ci95": [
+          0.471,
+          0.7668
+        ]
+      },
+      "f1": {
+        "value": 0.3964,
+        "ci95": [
+          0.2831,
+          0.5006
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.3742,
+        "ci95": [
+          0.1846,
+          0.6028
+        ]
+      }
+    },
+    "default": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 2073,
+      "false_positives": 1208,
+      "recall": {
+        "value": 0.2908,
+        "ci95": [
+          0.1945,
+          0.392
+        ]
+      },
+      "precision": {
+        "value": 0.6318,
+        "ci95": [
+          0.4786,
+          0.7803
+        ]
+      },
+      "f1": {
+        "value": 0.3983,
+        "ci95": [
+          0.2847,
+          0.5014
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.3593,
+        "ci95": [
+          0.171,
+          0.5884
+        ]
+      }
+    },
+    "default_class_aware_tracks": {
+      "sequences": 50,
+      "frames": 3362,
+      "gt_boxes": 7129,
+      "true_positives": 2067,
+      "false_positives": 1202,
+      "recall": {
+        "value": 0.2899,
+        "ci95": [
+          0.194,
+          0.3901
+        ]
+      },
+      "precision": {
+        "value": 0.6323,
+        "ci95": [
+          0.4799,
+          0.7812
+        ]
+      },
+      "f1": {
+        "value": 0.3976,
+        "ci95": [
+          0.2841,
+          0.5008
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.3575,
+        "ci95": [
+          0.1684,
+          0.5854
+        ]
+      }
+    }
+  },
+  "wall_seconds": 364.9
+}

@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS observations (
     embedding BLOB,
     encoder_model TEXT,
     encoder_revision TEXT,
-    thumbnail BLOB
+    thumbnail BLOB,
+    recovered INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS index_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT
@@ -162,6 +163,8 @@ class ObservationBatchItem:
     embedding: np.ndarray
     # JPEG of the pixels `embedding` was computed from, if the caller wants to show the hit later.
     thumbnail_jpeg: bytes | None = None
+    # The detection behind this observation was only used because of objectness recovery.
+    recovered: bool = False
 
 
 class SemanticVideoIndex:
@@ -301,6 +304,10 @@ class SemanticVideoIndex:
                 self._db.execute("ALTER TABLE observations ADD COLUMN encoder_revision TEXT")
             if "thumbnail" not in columns:
                 self._db.execute("ALTER TABLE observations ADD COLUMN thumbnail BLOB")
+            if "recovered" not in columns:
+                self._db.execute(
+                    "ALTER TABLE observations ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0"
+                )
             if self._db.fetchone("SELECT 1 FROM index_runs LIMIT 1") is None:
                 has_rows = self._db.fetchone(
                     """
@@ -680,8 +687,9 @@ class SemanticVideoIndex:
                         """
                         INSERT OR REPLACE INTO observations (
                             uid, track_uid, frame_idx, ts_ms, x1, y1, x2, y2, conf,
-                            class_label, embedding, encoder_model, encoder_revision, thumbnail
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            class_label, embedding, encoder_model, encoder_revision, thumbnail,
+                            recovered
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             obs_uid,
@@ -697,6 +705,7 @@ class SemanticVideoIndex:
                             _embedding_to_blob(emb_arr),
                             *(self._encoder_key or (None, None)),
                             item.thumbnail_jpeg,
+                            1 if item.recovered else 0,
                         ),
                     )
                 evicted_uids, trk_deleted = self._enforce_observation_retention_sql_locked(
@@ -967,6 +976,47 @@ class SemanticVideoIndex:
                 self._gallery.delete_by_uids(uids)
         return len(uids)
 
+    def replace_camera(self, source_cam_id: str, target_cam_id: str) -> None:
+        """Atomically make the rows of `source_cam_id` the only rows of `target_cam_id`.
+
+        Deletes everything indexed under `target_cam_id` and renames everything under
+        `source_cam_id` to it, in one transaction: a reader or a crash sees either the old rows
+        or the new ones. With nothing under `source_cam_id` this just deletes the target.
+        """
+        if source_cam_id == target_cam_id:
+            raise ValueError("source_cam_id and target_cam_id must differ")
+        with self._lock:
+            with self._db.transaction():
+                owned = "SELECT track_uid FROM tracks WHERE cam_id = ?"
+                for table in ("mask_events", "observations"):
+                    self._db.execute(
+                        f"DELETE FROM {table} WHERE track_uid IN ({owned})", (target_cam_id,)
+                    )
+                self._db.execute("DELETE FROM tracks WHERE cam_id = ?", (target_cam_id,))
+                rows = self._db.fetchall(
+                    "SELECT track_uid, track_id FROM tracks WHERE cam_id = ?", (source_cam_id,)
+                )
+                for old_uid, track_id in rows:
+                    old = str(old_uid)
+                    new = _track_uid(target_cam_id, int(track_id), _track_scope(old)[1])
+                    self._db.execute(
+                        """
+                        UPDATE observations SET track_uid = ?, uid = ? || substr(uid, ?)
+                        WHERE track_uid = ?
+                        """,
+                        (new, new, len(old) + 1, old),
+                    )
+                    self._db.execute(
+                        "UPDATE mask_events SET track_uid = ? WHERE track_uid = ?", (new, old)
+                    )
+                    self._db.execute(
+                        "UPDATE tracks SET track_uid = ?, cam_id = ? WHERE track_uid = ?",
+                        (new, target_cam_id, old),
+                    )
+            self._sync_counts_locked()
+            self._gallery.clear()
+            self._rehydrate_gallery_locked()
+
     def get_thumbnail(self, uid: str) -> bytes | None:
         """JPEG stored with observation `uid`, or None. Never substitutes another observation."""
         with self._lock:
@@ -982,7 +1032,8 @@ class SemanticVideoIndex:
         placeholders = ",".join("?" for _ in matches)
         rows = self._db.fetchall(
             f"""
-            SELECT o.uid, o.frame_idx, o.x1, o.y1, o.x2, o.y2, t.first_ts_ms, t.last_ts_ms
+            SELECT o.uid, o.frame_idx, o.x1, o.y1, o.x2, o.y2, t.first_ts_ms, t.last_ts_ms,
+                   o.conf, o.recovered
             FROM observations AS o
             JOIN tracks AS t ON t.track_uid = o.track_uid
             WHERE o.uid IN ({placeholders})
@@ -1003,6 +1054,8 @@ class SemanticVideoIndex:
                         "bbox_xyxy": (float(row[2]), float(row[3]), float(row[4]), float(row[5])),
                         "track_t_start_ms": int(row[6]),
                         "track_t_end_ms": int(row[7]),
+                        "conf": float(row[8]),
+                        "recovered": bool(row[9]),
                     }
                 )
             )

@@ -31,6 +31,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--split", choices=("dev", "test"), required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--split-file",
+        type=Path,
+        default=common.SPLIT_PATH,
+        help="split definition; split_recall.json is the 90-sequence recall protocol",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=sorted(common.PROFILES),
+        default="default",
+        help="PipelineConfig factory the overrides are applied to",
+    )
     parser.add_argument("--lags", type=int, nargs="+", default=[0, 3, 6])
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--iou-threshold", type=float, default=0.5)
@@ -46,7 +58,7 @@ def main() -> None:
 
     cv2.setNumThreads(1)
     t0 = time.perf_counter()
-    names = sorted(common.load_split()[args.split])
+    names = sorted(common.load_split(args.split_file)[args.split])
     vocabulary = tuple(common.load_queries()["index_vocabulary"])
     grounder = common.CachedGrounder(
         kwargs=args.grounder_json,
@@ -67,6 +79,7 @@ def main() -> None:
                     lag=lag,
                     pipeline_overrides=args.pipeline_json,
                     tracker_overrides=args.tracker_json,
+                    profile=args.profile,
                 )
                 with common.scratch_dir() as tmp:
                     index = SemanticVideoIndex(Path(tmp) / "index.sqlite3", max_entries=None)
@@ -93,12 +106,17 @@ def main() -> None:
         encoder.close()
 
     report: dict[str, Any] = {
-        "benchmark": "davis2017-val tracking, fixed detection lag",
+        "benchmark": (
+            "davis2017-val tracking, fixed detection lag"
+            if args.split_file.resolve() == common.SPLIT_PATH
+            else "davis2017-trainval tracking, fixed detection lag"
+        ),
         "split": args.split,
-        "provenance": common.provenance(),
+        "provenance": common.provenance(args.split_file),
         "protocol": {
             "vocabulary": list(vocabulary),
             "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab, sync embedding",
+            "profile": args.profile,
             "lag": "L=0 sync grounding; L>0 async path, detections delivered L frames late",
             "overrides": {
                 "pipeline": args.pipeline_json,
