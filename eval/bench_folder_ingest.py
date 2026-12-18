@@ -37,6 +37,10 @@ VRAM_LIMIT_MIB = 6656
 ARMS: dict[str, tuple[Callable[[], Any], Callable[..., PipelineConfig]]] = {
     "ref": (Owlv2Adapter, PipelineConfig.for_open_vocab_search),
     "omdet_default": (OmDetTurboGrounder, PipelineConfig.for_open_vocab),
+    "union": (
+        functools.partial(common.UnionGrounder, device="cuda:0", compute_objectness=True),
+        PipelineConfig.for_open_vocab_search,
+    ),
     "omdet_search": (
         OmDetTurboGrounder,
         functools.partial(

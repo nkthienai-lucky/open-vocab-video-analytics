@@ -51,5 +51,14 @@
   "unseen_extra": {
     "scope": "the 12 excluded sequences of split_recall.json (bear, boat, bus, elephant, koala, planes-water, rhino, sheep, soccerball, tractor-sand, train, varanus-cage): never run by any benchmark; bear and bus appeared in earlier soak or demo runs. They are outside the 15-prompt vocabulary by construction, so their vocabulary is declared here: bear, boat, bus, elephant, koala, airplane, rhino, sheep, ball, tractor, train, lizard, person, car, dog (15 bare names, formatted per model as above). Run once for ref and the selected arm, after selected_ingest.json is frozen; report only. It cannot select, and cannot change any default."
   },
-  "report": "Dev table for all arms, test table with paired CIs, throughput, VRAM, what changed by default, what did not work, what was not measured. State that the 28 test videos are seen data."
+  "report": "Dev table for all arms, test table with paired CIs, throughput, VRAM, what changed by default, what did not work, what was not measured. State that the 28 test videos are seen data.",
+  "amendments": [
+    {
+      "written": "2026-12-18, after all dev runs of ref, omdet_default, omdet_search and before any union run and before any test run",
+      "dev_facts_seen": "Both OmDet-Turbo arms pass E2, E3 (slice), E4 and fail E1 on precision at L=0 (-0.063 and -0.087 against a floor of -0.030). No arm replaces ref under the rule as written, and the rule is NOT changed.",
+      "1": "Retrieval was run for omdet_search although it fails E1, because union_gate needs E5 for the best OmDet arm. This is the only departure from the early_exit sentence. The union gate then holds on the stated numbers (per-video complementarity 0.054 >= 0.03), so the union arm is run on dev (tracking, absent, retrieval, ingest throughput).",
+      "2": "The rule says the test videos are run only for an arm that replaces ref. If none does, there is no test run for the decision. To give the owner held-out evidence for the frontier, omdet_search and the union (and ref) are run once each on the 28 test videos as REPORT-ONLY arms. They cannot change any default, whatever the numbers are. Test videos are seen data.",
+      "3": "Because no arm replaces ref, nothing becomes a folder-ingest default. OmDet-Turbo ingest ships as an opt-in (--grounder omdet-turbo) with the clean fallback required by E6."
+    }
+  ]
 }
