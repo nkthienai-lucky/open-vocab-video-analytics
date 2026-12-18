@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import inspect
+import json
 import math
 import threading
 from collections import OrderedDict
@@ -29,7 +30,11 @@ from ov_analytics.adapters.owlv2 import (
     filter_and_nms_detections,
 )
 from ov_analytics.errors import ov_error
-from ov_analytics.runtime import BaseMultiTensorRunner, VramBudgetGovernor
+from ov_analytics.runtime import (
+    BaseMultiTensorRunner,
+    OpenVinoMultiTensorRunner,
+    VramBudgetGovernor,
+)
 from ov_analytics.schemas import OpenVocabDetection
 
 DEFAULT_EDGE_GROUNDER_MODEL = "google/owlvit-base-patch32"
@@ -676,4 +681,338 @@ class EdgeOpenVocabAdapter:
         )
 
 
-__all__ = ["DEFAULT_EDGE_GROUNDER_MODEL", "EdgeOpenVocabAdapter", "_preprocess_owlvit_bgr_to_nchw"]
+def _decode_query_scores(
+    scores: np.ndarray,
+    boxes_cxcywh: np.ndarray,
+    prompts: Sequence[str],
+    frame_wh: tuple[int, int],
+    score_threshold: float,
+) -> list[OpenVocabDetection]:
+    """Detections from `scores [Q, K]` and normalised `boxes [Q, 4]` of a DETR-style head.
+
+    The Q best (query, prompt) pairs are kept, as in the published post-processors of D-FINE and
+    OmDet-Turbo, so one box can be reported for more than one prompt before NMS.
+    """
+    num_queries, num_prompts = scores.shape
+    if num_prompts != len(prompts):
+        raise ov_error(
+            "CV_MODEL_002", f"Model returned scores for {num_prompts} prompts, got {len(prompts)}"
+        )
+    w, h = frame_wh
+    flat = scores.reshape(-1)
+    best = np.argsort(-flat, kind="stable")[:num_queries]
+    best = best[flat[best] >= score_threshold]
+    out: list[OpenVocabDetection] = []
+    for index in best.tolist():
+        query, prompt_index = divmod(index, num_prompts)
+        cx, cy, bw, bh = (float(v) for v in boxes_cxcywh[query])
+        x1 = max(0.0, min(float(w), (cx - bw / 2) * w))
+        y1 = max(0.0, min(float(h), (cy - bh / 2) * h))
+        x2 = max(0.0, min(float(w), (cx + bw / 2) * w))
+        y2 = max(0.0, min(float(h), (cy + bh / 2) * h))
+        if x2 - x1 < 1.0 or y2 - y1 < 1.0:
+            continue
+        out.append(
+            OpenVocabDetection(
+                xyxy=(x1, y1, x2, y2),
+                conf=min(1.0, max(0.0, float(flat[index]))),
+                label=prompts[prompt_index],
+                prompt_index=prompt_index,
+            )
+        )
+    return filter_and_nms_detections(out, (w, h))
+
+
+class ScoreMap:
+    """Monotone piecewise-linear map from a model's raw scores to reported scores."""
+
+    def __init__(self, anchors: Sequence[Sequence[float]]) -> None:
+        points = np.asarray(anchors, dtype=np.float64)
+        if (
+            points.ndim != 2
+            or points.shape[0] < 2
+            or points.shape[1] != 2
+            or not np.all(np.diff(points, axis=0) > 0)
+            or not np.array_equal(points[0], [0.0, 0.0])
+            or not np.array_equal(points[-1], [1.0, 1.0])
+        ):
+            raise ValueError(
+                "score map anchors must be (raw, reported) pairs, strictly increasing in both, "
+                f"from (0, 0) to (1, 1); got {list(anchors)!r}"
+            )
+        self._raw = points[:, 0]
+        self._reported = points[:, 1]
+
+    def reported(self, raw_score: float) -> float:
+        return float(np.interp(raw_score, self._raw, self._reported))
+
+    def raw(self, reported_score: float) -> float:
+        return float(np.interp(reported_score, self._reported, self._raw))
+
+
+_LEADING_ARTICLES = ("a ", "an ", "the ")
+
+
+def bare_class_name(prompt: str) -> str:
+    """`"a camel"` -> `"camel"`."""
+    text = " ".join(prompt.split())
+    for article in _LEADING_ARTICLES:
+        if text.lower().startswith(article) and len(text) > len(article):
+            return text[len(article) :]
+    return text
+
+
+class _OpenVinoDetrGrounder:
+    """Shared plumbing of the OpenVINO CPU grounders with a `(scores, boxes)` output."""
+
+    estimated_vram_mb = 0
+
+    def __init__(self, num_threads: int, score_map: ScoreMap | None) -> None:
+        if isinstance(num_threads, bool) or not isinstance(num_threads, int) or num_threads < 1:
+            raise ValueError(f"num_threads must be a strict int >= 1, got {num_threads!r}")
+        self.num_threads = num_threads
+        self._score_map = score_map
+        self._lock = threading.RLock()
+        self._runners: dict[Path, Any] = {}
+
+    def _runner(self, path: Path) -> Any:
+        runner = self._runners.get(path)
+        if runner is None:
+            if not path.is_file():
+                raise ov_error("CV_MODEL_001", f"Model file not found: {path}")
+            runner = OpenVinoMultiTensorRunner(
+                path,
+                performance_hint="LATENCY",
+                num_threads=self.num_threads,
+                enable_hyper_threading=False,
+                verify_sha256=False,
+            )
+            runner.load()
+            self._runners[path] = runner
+        return runner
+
+    def unload(self) -> None:
+        with self._lock:
+            for runner in self._runners.values():
+                runner.close()
+            self._runners.clear()
+
+    def _infer(
+        self, frame_bgr: np.ndarray, prompts: Sequence[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        raise NotImplementedError
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        _validate_owlv2_bgr_frame(frame_bgr, label="frame_bgr")
+        if (
+            isinstance(score_threshold, bool)
+            or not isinstance(score_threshold, (int, float))
+            or not math.isfinite(float(score_threshold))
+            or not 0.0 <= float(score_threshold) <= 1.0
+        ):
+            raise ov_error(
+                "CV_GROUND_003",
+                f"score_threshold must be finite in [0.0, 1.0], got {score_threshold!r}",
+            )
+        if (
+            isinstance(prompts, (str, bytes))
+            or not prompts
+            or not all(isinstance(p, str) and p.strip() for p in prompts)
+        ):
+            raise ov_error("CV_GROUND_003", "prompts must be a non-empty sequence of strings")
+        cleaned = [p.strip() for p in prompts]
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        score_map = self._score_map
+        raw_threshold = float(score_threshold)
+        if score_map is not None:
+            raw_threshold = score_map.raw(raw_threshold)
+        with self._lock:
+            try:
+                scores, boxes = self._infer(frame_bgr, cleaned)
+            except AppError:
+                raise
+            except Exception as exc:
+                raise ov_error("CV_GROUND_002", f"CPU grounder inference failed: {exc}") from exc
+        found = _decode_query_scores(scores, boxes, cleaned, (w, h), raw_threshold)
+        if score_map is None:
+            return found
+        return [d.model_copy(update={"conf": score_map.reported(d.conf)}) for d in found]
+
+
+class TextConditionedCpuGrounder(_OpenVinoDetrGrounder):
+    """Small text-conditioned detector on OpenVINO CPU: the opt-in `cpu-edge` grounder.
+
+    `model_dir` is what `training/cpu_edge/export_student.py` writes: a detector IR that takes the
+    image and the prompt embeddings as inputs, a text-encoder IR, its tokenizer and `profile.json`.
+    Prompts enter at run time as text and the text encoder runs once per new prompt set, but the
+    detector is only reliable for the names it was trained on (`training/cpu_edge/vocabulary.py`,
+    213 names): on LVIS names it never saw it scored AP50 0.06 against 0.36 for OWL-ViT
+    (STATUS.md §2.13). Treat it as a detector for a trained vocabulary, not as open-vocabulary.
+    No torch is used at run time.
+    """
+
+    def __init__(
+        self,
+        model_dir: Path | str,
+        *,
+        num_threads: int = 8,
+        raw_scores: bool = False,
+        max_prompt_cache: int = 32,
+    ) -> None:
+        self.model_dir = Path(model_dir)
+        profile_path = self.model_dir / "profile.json"
+        if not profile_path.is_file():
+            raise ov_error(
+                "CV_MODEL_001",
+                f"No CPU edge detector at {self.model_dir} (profile.json is missing). Build it "
+                "with training/cpu_edge/, see STATUS.md §2.13.",
+            )
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        anchors = profile.get("score_map")
+        if anchors is None and not raw_scores:
+            raise ov_error(
+                "CV_MODEL_001",
+                f"{profile_path} has no score_map: the pipeline thresholds (0.18, 0.30) are "
+                "meant for mapped scores. Run training/cpu_edge/apply_score_map.py, or pass "
+                "raw_scores=True if you map the scores yourself.",
+            )
+        super().__init__(num_threads, None if raw_scores or anchors is None else ScoreMap(anchors))
+        self._detector = self.model_dir / str(profile["detector"])
+        self._text_encoder = self.model_dir / str(profile["text_encoder"])
+        self.input_size = int(profile["input_size"])
+        self._template = str(profile["text_template"])
+        self._max_length = int(profile["text_max_length"])
+        self._tokenizer: Any = None
+        self._max_prompt_cache = int(max_prompt_cache)
+        self._prompt_cache: OrderedDict[tuple[str, ...], np.ndarray] = OrderedDict()
+
+    def load(self) -> None:
+        with self._lock:
+            self._runner(self._detector)
+
+    def unload(self) -> None:
+        with self._lock:
+            super().unload()
+            self._tokenizer = None
+            self._prompt_cache.clear()
+
+    def text_embeddings(self, prompts: Sequence[str]) -> np.ndarray:
+        key = tuple(prompts)
+        with self._lock:
+            cached = self._prompt_cache.get(key)
+            if cached is not None:
+                self._prompt_cache.move_to_end(key)
+                return cached
+            if self._tokenizer is None:
+                from transformers import AutoTokenizer
+
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    str(self.model_dir / "tokenizer"), local_files_only=True
+                )
+            encoded = self._tokenizer(
+                [self._template.format(bare_class_name(p)) for p in prompts],
+                padding="max_length",
+                max_length=self._max_length,
+                truncation=True,
+                return_tensors="np",
+            )
+            out = self._runner(self._text_encoder).infer(
+                {
+                    "input_ids": encoded["input_ids"].astype(np.int64),
+                    "attention_mask": encoded["attention_mask"].astype(np.int64),
+                },
+                check_finite=False,
+            )
+            embeds = np.array(out["text_embeds"], dtype=np.float32, copy=True)
+            self._prompt_cache[key] = embeds
+            while len(self._prompt_cache) > self._max_prompt_cache:
+                self._prompt_cache.popitem(last=False)
+            return embeds
+
+    def _infer(
+        self, frame_bgr: np.ndarray, prompts: Sequence[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        embeds = self.text_embeddings(prompts)
+        size = self.input_size
+        resized = cv2.resize(frame_bgr, (size, size), interpolation=cv2.INTER_LINEAR)
+        pixels = cv2.dnn.blobFromImage(resized, scalefactor=1.0 / 255.0, swapRB=True)
+        out = self._runner(self._detector).infer(
+            {"pixel_values": pixels, "text_embeds": embeds}, check_finite=False
+        )
+        return np.asarray(out["scores"][0]), np.asarray(out["boxes"][0])
+
+
+class CompiledPromptCpuGrounder(_OpenVinoDetrGrounder):
+    """OmDet-Turbo on OpenVINO CPU, for prompt sets compiled into the graph beforehand.
+
+    `model_dir` is what `training/cpu_edge/export_omdet.py` writes. A prompt set that was not
+    exported cannot be grounded.
+    """
+
+    def __init__(
+        self,
+        model_dir: Path | str,
+        *,
+        num_threads: int = 8,
+        suffix: str = "",
+        score_map: ScoreMap | None = None,
+    ) -> None:
+        super().__init__(num_threads, score_map)
+        self.model_dir = Path(model_dir)
+        self._models: dict[tuple[str, ...], Path] = {}
+        for meta_path in sorted(self.model_dir.glob("*.json")):
+            if meta_path.name.endswith(".meta.json"):
+                continue
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if "prompts" in meta:
+                xml = meta_path.with_name(f"{meta_path.stem}{suffix}.xml")
+                self._models[tuple(meta["prompts"])] = xml
+        if not self._models:
+            raise ov_error("CV_MODEL_001", f"No compiled prompt sets under {self.model_dir}")
+
+    def load(self) -> None:
+        with self._lock:
+            for path in self._models.values():
+                self._runner(path)
+
+    def _infer(
+        self, frame_bgr: np.ndarray, prompts: Sequence[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        path = self._models.get(tuple(prompts))
+        if path is None:
+            raise ov_error(
+                "CV_GROUND_003",
+                f"prompt set {list(prompts)!r} was not compiled into any model in {self.model_dir}",
+            )
+        from PIL import Image
+
+        rgb = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+        resized = np.asarray(rgb.resize((640, 640), Image.Resampling.BILINEAR), dtype=np.float32)
+        pixels = (resized - _OMDET_MEAN_255) / _OMDET_STD_255
+        out = self._runner(path).infer(
+            {"pixel_values": np.ascontiguousarray(pixels.transpose(2, 0, 1)[None])},
+            check_finite=False,
+        )
+        return np.asarray(out["scores"][0]), np.asarray(out["boxes"][0])
+
+
+# From the checkpoint's preprocessor_config.json: mean and std are on the 0..255 scale.
+_OMDET_MEAN_255 = np.asarray([123.675, 116.28, 103.53], dtype=np.float32)
+_OMDET_STD_255 = np.asarray([58.395, 57.12, 57.375], dtype=np.float32)
+
+
+__all__ = [
+    "DEFAULT_EDGE_GROUNDER_MODEL",
+    "CompiledPromptCpuGrounder",
+    "EdgeOpenVocabAdapter",
+    "ScoreMap",
+    "TextConditionedCpuGrounder",
+    "_preprocess_owlvit_bgr_to_nchw",
+    "bare_class_name",
+]

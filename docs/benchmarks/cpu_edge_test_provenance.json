@@ -1,0 +1,52 @@
+{
+  "note": "Written after the test run. The frozen fingerprint (eval/davis_quality/selected_cpu_edge.json) covered only the OpenVINO IR files, so these were NOT enforced at test time; they are recorded here and enforced (strict_fingerprint) for any later test run. The student profile.json is reconstructed: it was edited after the run to add the score map, and the reconstruction is the current file with score_map null and score_map_source removed, in the format export_student.py writes.",
+  "test_code_revision": "bbfebb84c38f0e609a46a2babb9b9d3b6b62ff42",
+  "edge_grounder_py_sha256": {
+    "at_test_code_revision": "fe66dc09b06075be0fd7611fa39014b49b283c904d88418f600ce1eea90561b5",
+    "at_3093198_tracking_cache_fix": "fe66dc09b06075be0fd7611fa39014b49b283c904d88418f600ce1eea90561b5",
+    "at_working_tree_docstring_and_null_score_map_refusal_only": "4bde975537001d7bce30658852050ee6de2536b902e694972bc7265fea7af49f"
+  },
+  "student_512": {
+    "profile_json_sha256_reconstructed": "4cf8564f560762cc22c0425194b92fe8a8956c2d93ac81aae44d28b514d5c577",
+    "profile_without_score_map": {
+      "detector": "detector.xml",
+      "text_encoder": "text_encoder.xml",
+      "input_size": 512,
+      "text_template": "a photo of a {}",
+      "text_max_length": 16,
+      "score_map": null,
+      "precision": "fp32",
+      "provenance": {
+        "base_model": "ustc-community/dfine-nano-coco",
+        "base_revision": "066438d3d8f0da137a37b38fdf3368fd4afceced",
+        "text_model": "google/owlvit-base-patch32",
+        "run": "dfine_n_text",
+        "train_args": {
+          "name": "dfine_n_text",
+          "epochs": 20,
+          "batch": 24,
+          "workers": 10,
+          "lr": 0.00025,
+          "seed": 0
+        },
+        "checkpoint_sha256": "48b104d7e7439b59b8133bc9c2b05772fc4e7881d1a5b721171bb522097d5de2"
+      },
+      "parity_vs_pytorch_on_one_training_image": {
+        "15_prompts_top20_score_max_abs_diff": 1.68532133102417e-05,
+        "15_prompts_top1_box_max_abs_diff": 1.1175870895385742e-08,
+        "7_prompts_top20_score_max_abs_diff": 9.882263839244843e-06,
+        "7_prompts_top1_box_max_abs_diff": 1.4901161193847656e-07
+      }
+    },
+    "tokenizer_files_sha256": {
+      "tokenizer.json": "dd8c9a3b369153e151984b70c3d39fb37405b111d7e5f92acdbda905e4b8e1bf",
+      "tokenizer_config.json": "40cde56ca14f2218f47cde5788e32e6f051b1f06c6625a50d3c2820f4c2c04e4"
+    }
+  },
+  "baseline_owlvit": {
+    "hf_snapshot_of_google_owlvit_base_patch32_tokenizer_and_text_tower": [
+      "cbc355fb364588351c5d51c7f74465e8e7ec6f72"
+    ],
+    "prompt_format": "as the pipeline passes them"
+  }
+}
