@@ -102,6 +102,36 @@ def compare_replay(path: Path, before: str, after: str, vocab: str) -> dict[str,
     return tracking_deltas(counts(b), counts(a))
 
 
+def export_replay(results: Path, dump: Path, out: Path, stage: str) -> None:
+    """Write the replay result lines as one artifact with provenance and the dump's identity."""
+    import hashlib
+
+    from eval import davis_quality_common as common
+
+    meta = json.loads((dump / "meta.json").read_text())
+    files = sorted(p for p in dump.glob("*.npz") if p.name != "text.npz")
+    runs = [json.loads(line) for line in results.read_text().splitlines()]
+    report = {
+        "benchmark": "vocabulary competition, offline replay of the real HotPathPipeline",
+        "stage": stage,
+        "split": "dev of split_recall.json (50 videos)",
+        "provenance": common.provenance(common.SPLIT_PATH.with_name("split_recall.json")),
+        "dump": {
+            "producer": "eval/vocab_competition_dump.py",
+            "floor": meta["floor"],
+            "vocabularies": meta["vocab"],
+            "videos": len(files),
+            "text_sha256": hashlib.sha256((dump / "text.npz").read_bytes()).hexdigest(),
+            "note": "raw class-head output of the real OWLv2 adapter; not committed (about 240 MB)",
+        },
+        "protocol": "Re-ID off, constant encoder, L=0; Pool/exclusion/margin applied as in "
+        "Owlv2Adapter; only used to choose a configuration, see the selection rule",
+        "runs": runs,
+    }
+    with out.open("x", encoding="utf-8") as fh:
+        fh.write(json.dumps(report, separators=(",", ":")) + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -110,6 +140,11 @@ def main() -> None:
     rep.add_argument("--before", required=True)
     rep.add_argument("--after", required=True)
     rep.add_argument("--vocab", default="main")
+    ex = sub.add_parser("export")
+    ex.add_argument("--results", type=Path, required=True)
+    ex.add_argument("--dump", type=Path, required=True)
+    ex.add_argument("--out", type=Path, required=True)
+    ex.add_argument("--stage", required=True)
     ab = sub.add_parser("absent")
     ab.add_argument("--before", type=Path, required=True)
     ab.add_argument("--after", type=Path, required=True)
@@ -117,6 +152,9 @@ def main() -> None:
     ab.add_argument("--after-config", default="default")
     ab.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
+    if args.mode == "export":
+        export_replay(args.results, args.dump, args.out, args.stage)
+        return
     if args.mode == "replay":
         result = compare_replay(args.results, args.before, args.after, args.vocab)
     else:
