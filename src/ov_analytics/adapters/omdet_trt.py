@@ -348,7 +348,7 @@ class OmdetTurboTrtGrounder:
         *,
         engine_path: Path | str | None = None,
         device: str = "cuda:0",
-        estimated_vram_mb: int = 700,
+        estimated_vram_mb: int = 600,
         governor: VramBudgetGovernor | None = None,
         max_labels_per_call: int = MAX_LABELS,
     ) -> None:

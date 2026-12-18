@@ -55,10 +55,12 @@ from ov_analytics.schemas import BoxPromptSpec, PipelineConfig, TrackMaskRecord
 #   SmolVLM2    2600: NF4, 2034 MiB NVML above baseline
 #                     (docs/benchmarks/m4_vlm_distillation_benchmark.json); margin 566 MiB (28%)
 OWLV2_ESTIMATED_VRAM_MB = 800
-#   OmDet-Turbo TRT 400: 276 MiB device-wide for engine, activations and CUDA context, measured on
-#                     a shared GPU (docs/benchmarks/omdet_trt_vram.json); replaces OWLv2 in the
-#                     hot tier when `--detector omdet-turbo-trt` is chosen, so the sum only drops
-OMDET_TRT_ESTIMATED_VRAM_MB = 400
+#   OmDet-Turbo TRT 600: engine 111 MiB + activations 38 MiB (TensorRT's own figures, plus a CUDA
+#                     context and torch buffers on top); a device-wide figure could not be
+#                     measured because the GPU was never idle (docs/benchmarks/omdet_trt_vram.json).
+#                     It replaces OWLv2 (800) in the hot tier when `--detector omdet-turbo-trt`
+#                     is chosen, so the sum only drops
+OMDET_TRT_ESTIMATED_VRAM_MB = 600
 # Detector of the live scenario demo. OmDet-Turbo on TensorRT is opt-in: the frozen rule in
 # eval/davis_quality/selection_rule_omdet_trt.json did not hold (STATUS.md section 2.16).
 LIVE_DETECTOR_DEFAULT = "owlv2"
