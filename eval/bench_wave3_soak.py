@@ -159,7 +159,7 @@ def main() -> None:
         )
 
         retention_cap = 500
-        cfg = PipelineConfig.for_open_vocab(cam_id="ov_w3_cam0", keyframe_interval=5)
+        cfg = PipelineConfig.for_open_vocab_classic(cam_id="ov_w3_cam0", keyframe_interval=5)
         gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
         index = SemanticVideoIndex(
             tmp_dir / "w3_soak.sqlite3",

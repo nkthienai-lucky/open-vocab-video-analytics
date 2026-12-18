@@ -1,0 +1,30 @@
+{
+  "written": "2026-12-18, after the dev replay (stages 1 and 2) and after the real-adapter dev runs of the chosen arm, its L=3 run, the absent-prompt run and the search-profile runs; before any test or unseen frame was run. The real dev run of the synonym vocabulary (V5) was still in progress; V5 passed in the replay (recall +0.050, precision -0.008) and is recorded in the dev verdict when the run ends. It cannot change which configuration is run on test: the selection steps of the rule are complete.",
+  "rule": "eval/davis_quality/selection_rule_vocab_competition.json (amendments 1-6)",
+  "chosen": {
+    "arm": "live_c3",
+    "pipeline_config": "PipelineConfig.for_open_vocab + objectness_recovery.enabled + vocab_competition.enabled (margin 0.0, scope 0.30); tracker min_consecutive_frames 3; keyframe interval 5 and everything else as on main",
+    "pipeline_json": {"objectness_recovery": {"enabled": true}, "vocab_competition": {"enabled": true}},
+    "tracker_json": {"min_consecutive_frames": 3},
+    "adapter": {"competition_pool": "full", "competition_similarity": 0.9},
+    "selected_by": "rule step 'choose.stage_1' on the dev replay: live_c3 satisfies V1-V4 at every tau, live_c2 does not; tau 0.90 by the tie-break (amendment 4)"
+  },
+  "search_profile": {
+    "arm": "search_c",
+    "pipeline_json": {"vocab_competition": {"enabled": true}},
+    "adapter": {"competition_pool": "full", "competition_similarity": 0.9},
+    "selected_by": "rule step 'choose.search_profile', real dev runs: recall -0.015, precision +0.019, absent tracks 9 -> 2, upper bound of the false boxes per frame delta -0.023"
+  },
+  "dev_real_runs": {
+    "artifacts": ["vocab_competition_dev_default_L0.json", "vocab_competition_dev_live_c3_L0.json", "vocab_competition_dev_default_L3.json", "vocab_competition_dev_live_c3_L3.json", "vocab_competition_absent_dev.json", "vocab_competition_dev_search_ref_L0.json", "vocab_competition_dev_search_c_L0.json"],
+    "live_c3_vs_default_L0": {"recall": "0.2908 -> 0.3803, +0.0895 [+0.0441, +0.1405]", "precision": "0.6318 -> 0.6646, +0.0328 [-0.0428, +0.1003]", "f1": "0.3983 -> 0.4838, +0.0855 [+0.0389, +0.1410]"},
+    "live_c3_vs_default_L3": {"recall": "0.2122 -> 0.2716, +0.0593 [+0.0251, +0.0967]", "precision": "0.5035 -> 0.5335, +0.0300 [-0.0322, +0.0956]"},
+    "absent_live_c3_vs_default": "false tracks 3 -> 3, false boxes per frame 0.0336 -> 0.0155, delta -0.0181 [-0.0487, 0.0000]",
+    "replay_vs_real": "the real adapter reproduces the replay to the fourth decimal on recall, precision and absent counts for default, live_c3 and search_ref/search_c"
+  },
+  "test_and_unseen": {
+    "rule": "run default and live_c3 ONCE on the 28 test videos (tracking L=0 and L=3, absent prompts) and once on the 12 unseen videos with vocabulary U; search_ref and search_c once on test (L=0 and absent) as report-only. Commands: the 'test_jobs' list of the run, recorded in the artifacts' protocol.overrides. Never re-run after seeing the numbers.",
+    "criteria": "selection_rule_vocab_competition.json 'test'; verdict by eval/vocab_competition_verdict.py"
+  },
+  "no_retuning": "Thresholds, tau, pool, margin, scope, arm, profile settings and code paths are frozen by this file. Code changes after this commit may not touch the pipeline, the adapter's margin computation or the exclusion logic; a fix to the cache key of the encoded pool (the per-revision cache is never hit because the model config carries no commit hash) is planned after the test runs and must leave every margin unchanged (it is checked against these runs)."
+}

@@ -51,6 +51,7 @@ MODELS_DIR = REPO_ROOT / "data" / "models"
 SPLIT_PATH = REPO_ROOT / "eval" / "davis_quality" / "split.json"
 PROFILES = {
     "default": PipelineConfig.for_open_vocab,
+    "classic": PipelineConfig.for_open_vocab_classic,
     "search": PipelineConfig.for_open_vocab_search,
 }
 QUERIES_PATH = REPO_ROOT / "eval" / "davis_quality" / "retrieval_queries.json"
@@ -167,11 +168,15 @@ def owlv2_module_at(revision: str) -> Any:
     return module
 
 
-def _source_digest(module: str) -> str:
+def _module_origin(module: str) -> str:
     spec = importlib.util.find_spec(module)
     if spec is None or spec.origin is None:
         raise ImportError(f"Cannot locate source of {module}")
-    return hashlib.sha256(Path(spec.origin).read_bytes()).hexdigest()
+    return spec.origin
+
+
+def _source_digest(module: str) -> str:
+    return hashlib.sha256(Path(_module_origin(module)).read_bytes()).hexdigest()
 
 
 class _KeyValueStore:
@@ -214,6 +219,20 @@ def _array_digest(arr: np.ndarray) -> str:
     return _digest(str(arr.shape), str(arr.dtype), np.ascontiguousarray(arr).tobytes())
 
 
+# Optional detection fields that are left out of a memo row while they are None, so that a memo
+# written by this checkout still loads in a checkout whose `OpenVocabDetection` forbids the key.
+_OPTIONAL_MEMO_KEYS = ("margin",)
+
+
+def memo_row(detection: OpenVocabDetection) -> dict[str, Any]:
+    """A detection as stored in the memo: optional keys that are None are omitted."""
+    row = detection.model_dump()
+    for key in _OPTIONAL_MEMO_KEYS:
+        if row.get(key) is None:
+            row.pop(key, None)
+    return row
+
+
 class CachedGrounder:
     """OWLv2 behind an on-disk memo. The model is only loaded on the first cache miss."""
 
@@ -239,6 +258,12 @@ class CachedGrounder:
     def _make_fingerprint(self) -> str:
         parts = [
             _source_digest("ov_analytics.adapters.owlv2"),
+            _source_digest("ov_analytics.adapters.vocab_competition"),
+            _file_digest(
+                Path(_module_origin("ov_analytics.adapters.vocab_competition")).with_name(
+                    "distractor_vocabulary.json"
+                )
+            ),
             DEFAULT_OWLV2_MODEL,
             self._device.split(":")[0],
             json.dumps(self._kwargs, sort_keys=True),
@@ -260,6 +285,15 @@ class CachedGrounder:
         if self._adapter is not None:
             self._adapter.enable_objectness()
 
+    def enable_vocab_competition(self) -> None:
+        """Detections with margins are different cache entries from detections without."""
+        if self._kwargs.get("_competition"):
+            return
+        self._kwargs["_competition"] = True
+        self._fingerprint = self._make_fingerprint()
+        if self._adapter is not None:
+            self._adapter.enable_vocab_competition()
+
     def ground(
         self,
         frame_bgr: np.ndarray,
@@ -279,11 +313,14 @@ class CachedGrounder:
             return [OpenVocabDetection(**row) for row in json.loads(cached)]
         self.misses += 1
         if self._adapter is None:
-            self._adapter = self._factory(device=self._device, **self._kwargs)
+            public = {k: v for k, v in self._kwargs.items() if not k.startswith("_")}
+            self._adapter = self._factory(device=self._device, **public)
+            if self._kwargs.get("_competition"):
+                self._adapter.enable_vocab_competition()
         dets: list[OpenVocabDetection] = list(
             self._adapter.ground(frame_bgr, prompts, score_threshold=score_threshold)
         )
-        self._store.put(key, json.dumps([d.model_dump() for d in dets]).encode())
+        self._store.put(key, json.dumps([memo_row(d) for d in dets]).encode())
         return dets
 
     def close(self) -> None:

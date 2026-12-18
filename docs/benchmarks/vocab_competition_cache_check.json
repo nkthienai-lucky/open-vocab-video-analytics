@@ -1,0 +1,37 @@
+{
+  "check": "encoded distractor pool: cache miss vs cache hit give bitwise equal output",
+  "provenance": {
+    "harness": {
+      "sha": "387e5b49751545f8d410897f566de9290772a724",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "387e5b49751545f8d410897f566de9290772a724",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "frames": 20,
+  "runs": [
+    {
+      "process": "encodes the pool",
+      "cache_files_before": 0,
+      "digest": "4f381f22b65954c3b69393c48dcfcf12d1aa0292e8f837f031274cea9fa779a8",
+      "revision": "10e9a1ab8ace09fda7e4469e"
+    },
+    {
+      "process": "reads the cache",
+      "cache_files_before": 1,
+      "digest": "4f381f22b65954c3b69393c48dcfcf12d1aa0292e8f837f031274cea9fa779a8",
+      "revision": "10e9a1ab8ace09fda7e4469e"
+    },
+    {
+      "process": "reads the cache again",
+      "cache_files_before": 1,
+      "digest": "4f381f22b65954c3b69393c48dcfcf12d1aa0292e8f837f031274cea9fa779a8",
+      "revision": "10e9a1ab8ace09fda7e4469e"
+    }
+  ],
+  "bitwise_equal": true
+}

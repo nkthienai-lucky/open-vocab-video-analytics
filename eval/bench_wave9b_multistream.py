@@ -221,7 +221,7 @@ def _run_paced_pool(
     pipes: dict[str, _RecordingPipeline] = {}
     try:
         for scene, clip in clips.items():
-            cfg = PipelineConfig.for_open_vocab(
+            cfg = PipelineConfig.for_open_vocab_classic(
                 cam_id=scene,
                 keyframe_interval=5,
                 embedding_dim=embedding_dim,
@@ -499,7 +499,7 @@ def _bench_pool_run(
     pipes: list[HotPathPipeline] = []
 
     try:
-        cfg_ref = PipelineConfig.for_open_vocab(
+        cfg_ref = PipelineConfig.for_open_vocab_classic(
             cam_id=f"w9b-{name}",
             keyframe_interval=5,
             async_grounding=async_grounding,
@@ -549,7 +549,7 @@ def _bench_pool_run(
         pool = MultiStreamEdgePool(index=index, batcher=batcher, governor=gov)
 
         for s in scenes:
-            cam_cfg = PipelineConfig.for_open_vocab(
+            cam_cfg = PipelineConfig.for_open_vocab_classic(
                 cam_id=s,
                 keyframe_interval=5,
                 motion_gate=MotionGateConfig(enabled=False),

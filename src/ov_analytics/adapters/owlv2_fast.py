@@ -39,6 +39,8 @@ class FastGroundingOutput:
     prompt_indices: np.ndarray
     boxes_xyxy: np.ndarray
     objectness: np.ndarray | None
+    # Best prompt logit minus best distractor logit, with vocabulary competition on.
+    margin: np.ndarray | None = None
 
 
 @dataclass(slots=True)
@@ -50,7 +52,7 @@ class _Head:
     query_mask: Any
     # Set only with CUDA graphs: the captured work and the tensors it writes.
     graph: Any
-    outputs: tuple[Any, Any, Any, Any] | None
+    outputs: tuple[Any, Any, Any, Any, Any] | None
 
 
 @dataclass(slots=True)
@@ -194,20 +196,32 @@ class Owlv2GraphExecutor:
         )
 
     def _new_head(
-        self, shape: _Shape, query_embeds: Any, query_mask: Any, with_objectness: bool
+        self,
+        shape: _Shape,
+        query_embeds: Any,
+        query_mask: Any,
+        with_objectness: bool,
+        n_prompts: int | None = None,
     ) -> _Head:
         torch = self._torch
         context, outputs, scale = shape.context, shape.engine_outputs, shape.scale
         embeds = query_embeds.clone()
         mask = query_mask.clone()
 
-        def forward() -> tuple[Any, Any, Any, Any]:
+        def forward() -> tuple[Any, Any, Any, Any, Any]:
             if context.execute_async_v3(int(self._stream.cuda_stream)) is False:
                 raise RuntimeError("TensorRT execute_async_v3 returned False")
             feats = outputs["image_feats"].to(self._compute_dtype)
             pred_boxes = outputs["pred_boxes"].to(self._box_dtype)
             logits, _ = self._model.class_predictor(feats, embeds, mask)
+            margin = None
+            if n_prompts is not None:
+                # The first `n_prompts` queries are the prompts, the rest compete with them.
+                competitor = torch.max(logits[..., n_prompts:], dim=-1).values.float()
+                logits = logits[..., :n_prompts]
             best = torch.max(logits, dim=-1)
+            if n_prompts is not None:
+                margin = (best.values.float() - competitor).clamp(-1000.0, 1000.0)
             scores = torch.sigmoid(best.values)
             cx, cy, w, h = pred_boxes.unbind(-1)
             corners = torch.stack([cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h], dim=-1)
@@ -217,7 +231,7 @@ class Owlv2GraphExecutor:
                 if with_objectness
                 else None
             )
-            return scores, best.indices, boxes, objectness
+            return scores, best.indices, boxes, objectness, margin
 
         current = torch.cuda.current_stream(self._device)
         self._stream.wait_stream(current)
@@ -229,7 +243,7 @@ class Owlv2GraphExecutor:
                     forward()
         self._stream.synchronize()
         graph: Any = None
-        captured: tuple[Any, Any, Any, Any] | None = None
+        captured: tuple[Any, Any, Any, Any, Any] | None = None
         if self._use_cuda_graph:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=self._stream, capture_error_mode="thread_local"):
@@ -245,6 +259,7 @@ class Owlv2GraphExecutor:
         query_embeds: Any,
         query_mask: Any,
         with_objectness: bool,
+        n_prompts: int | None,
     ) -> tuple[_Shape, _Head]:
         shape = self._shapes.get(pixel_shape)
         if shape is None:
@@ -257,13 +272,19 @@ class Owlv2GraphExecutor:
         else:
             self._shapes.move_to_end(pixel_shape)
 
-        key = (tuple(int(d) for d in query_embeds.shape), with_objectness)
+        key = (tuple(int(d) for d in query_embeds.shape), with_objectness, n_prompts)
         head = shape.heads.get(key)
         if head is None:
             while len(shape.heads) >= _MAX_CACHED_HEADS_PER_SHAPE:
                 self._stream.synchronize()
                 shape.heads.popitem(last=False)
-            head = self._new_head(shape, query_embeds, query_mask, with_objectness)
+            head = (
+                self._new_head(shape, query_embeds, query_mask, with_objectness)
+                if n_prompts is None
+                else self._new_head(
+                    shape, query_embeds, query_mask, with_objectness, n_prompts=n_prompts
+                )
+            )
             shape.heads[key] = head
         else:
             shape.heads.move_to_end(key)
@@ -278,10 +299,15 @@ class Owlv2GraphExecutor:
         frame_hw: tuple[int, int],
         score_threshold: float,
         with_objectness: bool,
+        n_prompts: int | None = None,
     ) -> FastGroundingOutput:
+        """`query_embeds` holds the prompts and, if `n_prompts` is given, the distractors after
+        the first `n_prompts` rows; the result then carries each box's margin over them."""
         torch = self._torch
         pixel_shape = tuple(int(d) for d in pixel_values.shape)
-        shape, head = self._lookup(pixel_shape, query_embeds, query_mask, with_objectness)
+        shape, head = self._lookup(
+            pixel_shape, query_embeds, query_mask, with_objectness, n_prompts
+        )
 
         shape.pixels.copy_(pixel_values)
         head.query_embeds.copy_(query_embeds)
@@ -290,12 +316,12 @@ class Owlv2GraphExecutor:
         if head.graph is not None:
             assert head.outputs is not None
             head.graph.replay()
-            scores, labels, boxes, objectness = head.outputs
+            scores, labels, boxes, objectness, margin = head.outputs
         else:
             current = torch.cuda.current_stream(self._device)
             self._stream.wait_stream(current)
             with torch.cuda.stream(self._stream):
-                scores, labels, boxes, objectness = head.forward()
+                scores, labels, boxes, objectness, margin = head.forward()
             current.wait_stream(self._stream)
 
         columns = [
@@ -306,12 +332,16 @@ class Owlv2GraphExecutor:
         ]
         if objectness is not None:
             columns.append(objectness[0].reshape(-1, 1))
+        if margin is not None:
+            columns.append(margin[0].reshape(-1, 1))
         host = torch.cat(columns, dim=1).cpu().numpy()
 
         kept = host[host[:, 6] > 0.5]
+        margin_col = 7 + (objectness is not None)
         return FastGroundingOutput(
             scores=kept[:, 0],
             prompt_indices=kept[:, 1].astype(np.int64),
             boxes_xyxy=kept[:, 2:6],
             objectness=kept[:, 7] if objectness is not None else None,
+            margin=kept[:, margin_col] if margin is not None else None,
         )

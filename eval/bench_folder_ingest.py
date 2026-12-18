@@ -28,25 +28,38 @@ from eval import davis_quality_common as common
 from ops import folder_demo
 from ov_analytics.adapters import OmDetTurboGrounder, Owlv2Adapter, Siglip2Encoder
 from ov_analytics.adapters.owlv2 import CudaProbe
-from ov_analytics.schemas import ObjectnessRecoveryConfig, PipelineConfig
+from ov_analytics.schemas import (
+    ObjectnessRecoveryConfig,
+    PipelineConfig,
+    VocabCompetitionConfig,
+)
 
 # Sequences written to mp4 next to the four demo videos; content only sets the track count.
 DAVIS_SEQUENCES = ("blackswan", "camel", "car-shadow", "libby", "parkour", "soapbox")
 VIDEO_DIR = common.CACHE_DIR / "ingest_bench_videos"
 VRAM_LIMIT_MIB = 6656
 
+_NO_COMPETITION = VocabCompetitionConfig(enabled=False)
+# `ref`, `union` and the OmDet-Turbo arms are the arms of STATUS 2.14, made before the search
+# profile took vocabulary competition (2.15): they keep it off so they keep their meaning.
+# `ref_c` is the search profile as it is now.
 ARMS: dict[str, tuple[Callable[[], Any], Callable[..., PipelineConfig]]] = {
-    "ref": (Owlv2Adapter, PipelineConfig.for_open_vocab_search),
-    "omdet_default": (OmDetTurboGrounder, PipelineConfig.for_open_vocab),
+    "ref": (
+        Owlv2Adapter,
+        functools.partial(PipelineConfig.for_open_vocab_search, vocab_competition=_NO_COMPETITION),
+    ),
+    "ref_c": (Owlv2Adapter, PipelineConfig.for_open_vocab_search),
+    "omdet_default": (OmDetTurboGrounder, PipelineConfig.for_open_vocab_classic),
     "union": (
         functools.partial(common.UnionGrounder, device="cuda:0", compute_objectness=True),
-        PipelineConfig.for_open_vocab_search,
+        functools.partial(PipelineConfig.for_open_vocab_search, vocab_competition=_NO_COMPETITION),
     ),
     "omdet_search": (
         OmDetTurboGrounder,
         functools.partial(
             PipelineConfig.for_open_vocab_search,
             objectness_recovery=ObjectnessRecoveryConfig(enabled=False),
+            vocab_competition=_NO_COMPETITION,
         ),
     ),
 }

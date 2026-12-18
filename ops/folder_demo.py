@@ -39,7 +39,11 @@ from ov_analytics.api import ServiceState, create_app
 from ov_analytics.api.server import run_server
 from ov_analytics.index import SemanticVideoIndex
 from ov_analytics.pipeline import HotPathPipeline
-from ov_analytics.schemas import ObjectnessRecoveryConfig, PipelineConfig
+from ov_analytics.schemas import (
+    ObjectnessRecoveryConfig,
+    PipelineConfig,
+    VocabCompetitionConfig,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 INDEX_ROOT = PROJECT_ROOT / "data/demo-index"
@@ -66,7 +70,9 @@ SCORE_THRESHOLD = 0.22
 GROUNDER_CHOICES = ("owlv2", "omdet-turbo")
 # Bump when the same settings would index different rows, so existing indexes are rebuilt.
 # 2: indexing switched to `PipelineConfig.for_open_vocab_search`.
-_MANIFEST_VERSION = 2
+# 3: that profile takes vocabulary competition (fewer false boxes under prompts that are not in a
+#    video), so the same settings index different rows.
+_MANIFEST_VERSION = 3
 # Camera id prefix of a video's new rows while it is being re-indexed. `scan_videos` skips
 # dot-paths, so no video can have such an id.
 _STAGING_PREFIX = ".reindexing/"
@@ -533,12 +539,14 @@ def choose_grounder(
                 f"{str(exc).splitlines()[0][:120]}); indexing with OWLv2 instead ({_FALLBACK_NOTE})"
             )
         else:
-            # It reports no objectness, so objectness recovery would admit nothing.
+            # It reports no objectness and no margin, so objectness recovery would admit nothing
+            # and vocabulary competition has nothing to read.
             return (
                 omdet,
                 functools.partial(
                     PipelineConfig.for_open_vocab_search,
                     objectness_recovery=ObjectnessRecoveryConfig(enabled=False),
+                    vocab_competition=VocabCompetitionConfig(enabled=False),
                 ),
                 "omdet-turbo",
             )

@@ -116,6 +116,12 @@ class BatchedGrounderProxy:
         if callable(enable):
             enable()
 
+    def enable_vocab_competition(self) -> None:
+        """Forward the request to the wrapped grounder, if it can report margins."""
+        enable = getattr(self._grounder, "enable_vocab_competition", None)
+        if callable(enable):
+            enable()
+
     def start(self) -> None:
         """Start the background coalescing dispatcher thread idempotently."""
         with self._cond:

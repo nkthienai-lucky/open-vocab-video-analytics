@@ -46,6 +46,9 @@ class _CountingGrounder:
     def enable_objectness(self) -> None:
         self._inner.enable_objectness()
 
+    def enable_vocab_competition(self) -> None:
+        self._inner.enable_vocab_competition()
+
     def ground(self, *args: Any, **kwargs: Any) -> Any:
         self.calls += 1
         t0 = time.perf_counter()
