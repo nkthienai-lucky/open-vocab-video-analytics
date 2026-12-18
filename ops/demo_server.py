@@ -55,9 +55,10 @@ from ov_analytics.schemas import BoxPromptSpec, PipelineConfig, TrackMaskRecord
 #   SmolVLM2    2600: NF4, 2034 MiB NVML above baseline
 #                     (docs/benchmarks/m4_vlm_distillation_benchmark.json); margin 566 MiB (28%)
 OWLV2_ESTIMATED_VRAM_MB = 800
-#   OmDet-Turbo TRT 600: engine 111 MiB + activations 38 MiB (TensorRT's own figures, plus a CUDA
-#                     context and torch buffers on top); a device-wide figure could not be
-#                     measured because the GPU was never idle (docs/benchmarks/omdet_trt_vram.json).
+#   OmDet-Turbo TRT 600: engine 111 MiB + activations 38 MiB, 164-230 MiB device-wide added by
+#                     loading it, CUDA context excluded (docs/benchmarks/omdet_trt_vram_idle.json);
+#                     855 MiB device-wide in use in the paced run with SigLIP 2 loaded
+#                     (docs/benchmarks/omdet_trt_paced_omdet_turbo_trt_run1.json); rounded up
 #                     It replaces OWLv2 (800) in the hot tier when `--detector omdet-turbo-trt`
 #                     is chosen, so the sum only drops
 OMDET_TRT_ESTIMATED_VRAM_MB = 600
