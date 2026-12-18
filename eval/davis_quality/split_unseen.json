@@ -1,0 +1,18 @@
+{
+  "description": "The 12 sequences that split_recall.json excludes (main objects outside the 15-prompt vocabulary). Never run by any benchmark; bear and bus appeared in earlier soak or demo runs. Used report-only by eval/davis_quality/selection_rule_ingest.json (unseen_extra) with its own vocabulary.",
+  "dev": [],
+  "test": [
+    "bear",
+    "boat",
+    "bus",
+    "elephant",
+    "koala",
+    "planes-water",
+    "rhino",
+    "sheep",
+    "soccerball",
+    "tractor-sand",
+    "train",
+    "varanus-cage"
+  ]
+}

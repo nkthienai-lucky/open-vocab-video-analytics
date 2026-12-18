@@ -59,6 +59,12 @@
       "1": "Retrieval was run for omdet_search although it fails E1, because union_gate needs E5 for the best OmDet arm. This is the only departure from the early_exit sentence. The union gate then holds on the stated numbers (per-video complementarity 0.054 >= 0.03), so the union arm is run on dev (tracking, absent, retrieval, ingest throughput).",
       "2": "The rule says the test videos are run only for an arm that replaces ref. If none does, there is no test run for the decision. To give the owner held-out evidence for the frontier, omdet_search and the union (and ref) are run once each on the 28 test videos as REPORT-ONLY arms. They cannot change any default, whatever the numbers are. Test videos are seen data.",
       "3": "Because no arm replaces ref, nothing becomes a folder-ingest default. OmDet-Turbo ingest ships as an opt-in (--grounder omdet-turbo) with the clean fallback required by E6."
+    },
+    {
+      "written": "2026-12-18, after all dev runs including union and the real-ingest throughput of all four arms, before any test or unseen run",
+      "dev_verdict_under_the_frozen_rule": "ref stays. omdet_default and omdet_search fail E1 (precision -0.087 and -0.063 vs floor -0.030); union fails E1 (-0.126) and E3 (21.7 frames/s < 0.5 x 50.2). No arm replaces ref.",
+      "4": "Union is not run on test: it already fails two frozen criteria on dev. Report-only test runs are ref and omdet_search (tracking lags 0 and 3, absent prompts, and the 30 test-half retrieval queries with the dev threshold). The unseen_extra set is run for the same two arms. None of these can change a default.",
+      "5": "bench_davis_tracking gets --vocabulary-json for the unseen_extra vocabulary (declared above); eval/davis_quality/split_unseen.json lists the 12 excluded sequences as 'test'."
     }
   ]
 }

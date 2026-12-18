@@ -43,6 +43,12 @@ def main() -> None:
         default="default",
         help="PipelineConfig factory the overrides are applied to",
     )
+    parser.add_argument(
+        "--vocabulary-json",
+        type=json.loads,
+        default=None,
+        help="prompts to use instead of the index vocabulary of retrieval_queries.json",
+    )
     parser.add_argument("--lags", type=int, nargs="+", default=[0, 3, 6])
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--iou-threshold", type=float, default=0.5)
@@ -59,7 +65,7 @@ def main() -> None:
     cv2.setNumThreads(1)
     t0 = time.perf_counter()
     names = sorted(common.load_split(args.split_file)[args.split])
-    vocabulary = tuple(common.load_queries()["index_vocabulary"])
+    vocabulary = tuple(args.vocabulary_json or common.load_queries()["index_vocabulary"])
     grounder = common.CachedGrounder(
         kwargs=args.grounder_json,
         device=args.device,
