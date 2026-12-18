@@ -1,0 +1,623 @@
+{
+  "benchmark": "davis2017-val text->moment retrieval",
+  "split": "dev",
+  "provenance": {
+    "harness": {
+      "sha": "9e6b95310d9041cf551140603a6028f855d31842",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "9e6b95310d9041cf551140603a6028f855d31842",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "indexed_videos": 30,
+    "index_vocabulary": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "pipeline": "HotPathPipeline, sync grounding",
+    "profile": "search",
+    "overrides": {
+      "pipeline": {},
+      "tracker": {},
+      "grounder": {}
+    },
+    "device": "cuda:0",
+    "ranking": "top 50 tracks, deduplicated by track",
+    "moment_hit": "target video and IoU >= 0.3 between the box of the returned observation and the tight box of a target object's GT mask in that frame",
+    "ci": "95% percentile bootstrap, 10000 resamples of query groups sharing a target-video set, seed 0",
+    "queries": "Queries and target object ids were written by Claude from three frames (first, middle, last) of each DAVIS-2017 val sequence with the ground-truth object boxes drawn on them. They have not been verified by a human."
+  },
+  "index": {
+    "frames": 1999,
+    "observations": 249,
+    "tracks": 95
+  },
+  "variants": {
+    "default": {
+      "settings": {},
+      "all_positive": {
+        "queries": 32,
+        "clusters": 17,
+        "video_r_at_1": {
+          "value": 0.8438,
+          "ci95": [
+            0.6774,
+            0.9706
+          ]
+        },
+        "video_r_at_5": {
+          "value": 0.9688,
+          "ci95": [
+            0.9,
+            1.0
+          ]
+        },
+        "moment_r_at_1": {
+          "value": 0.5,
+          "ci95": [
+            0.2812,
+            0.7143
+          ]
+        },
+        "moment_r_at_5": {
+          "value": 0.625,
+          "ci95": [
+            0.4,
+            0.8387
+          ]
+        },
+        "moment_mrr": {
+          "value": 0.5578,
+          "ci95": [
+            0.3521,
+            0.7593
+          ]
+        }
+      },
+      "by_kind": {
+        "category": {
+          "queries": 8,
+          "clusters": 8,
+          "video_r_at_1": {
+            "value": 0.875,
+            "ci95": [
+              0.625,
+              1.0
+            ]
+          },
+          "video_r_at_5": {
+            "value": 1.0,
+            "ci95": [
+              1.0,
+              1.0
+            ]
+          },
+          "moment_r_at_1": {
+            "value": 0.5,
+            "ci95": [
+              0.125,
+              0.875
+            ]
+          },
+          "moment_r_at_5": {
+            "value": 0.75,
+            "ci95": [
+              0.375,
+              1.0
+            ]
+          },
+          "moment_mrr": {
+            "value": 0.6062,
+            "ci95": [
+              0.3271,
+              0.8958
+            ]
+          }
+        },
+        "attribute": {
+          "queries": 24,
+          "clusters": 15,
+          "video_r_at_1": {
+            "value": 0.8333,
+            "ci95": [
+              0.64,
+              1.0
+            ]
+          },
+          "video_r_at_5": {
+            "value": 0.9583,
+            "ci95": [
+              0.8696,
+              1.0
+            ]
+          },
+          "moment_r_at_1": {
+            "value": 0.5,
+            "ci95": [
+              0.28,
+              0.7391
+            ]
+          },
+          "moment_r_at_5": {
+            "value": 0.5833,
+            "ci95": [
+              0.3462,
+              0.8421
+            ]
+          },
+          "moment_mrr": {
+            "value": 0.5417,
+            "ci95": [
+              0.32,
+              0.7857
+            ]
+          }
+        }
+      },
+      "no_confident_match": {
+        "threshold_calibrated_score": 0.0033639244558721446,
+        "threshold_source": "chosen on these dev absent queries for false-accept rate <= 0.1",
+        "absent_queries": 10,
+        "false_accept_rate": 0.1,
+        "false_accepts": [
+          "a train"
+        ],
+        "positive_accept_rate": 0.9375,
+        "auroc_positive_vs_absent_top1": 0.96875
+      },
+      "queries": [
+        {
+          "id": "dev-pos-01",
+          "text": "a bicycle",
+          "kind": "category",
+          "top1_score": 0.09157919716136452,
+          "top1_raw_cosine": 0.12849349901080132,
+          "top1_sequence": "soapbox",
+          "cluster": "bike-packing+bmx-trees",
+          "moment_rank": 3,
+          "video_rank": 3
+        },
+        {
+          "id": "dev-pos-02",
+          "text": "a motorcycle",
+          "kind": "category",
+          "top1_score": 0.06656723544125094,
+          "top1_raw_cosine": 0.12542119715362787,
+          "top1_sequence": "scooter-black",
+          "cluster": "mbike-trick+motocross-jump+scooter-black",
+          "moment_rank": 10,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-03",
+          "text": "a scooter",
+          "kind": "category",
+          "top1_score": 0.09192480581054617,
+          "top1_raw_cosine": 0.12853030860424042,
+          "top1_sequence": "scooter-black",
+          "cluster": "scooter-black",
+          "moment_rank": 6,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-04",
+          "text": "a horse",
+          "kind": "category",
+          "top1_score": 0.016230528364876137,
+          "top1_raw_cosine": 0.11242878111079335,
+          "top1_sequence": "horsejump-high",
+          "cluster": "horsejump-high",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-05",
+          "text": "a camel",
+          "kind": "category",
+          "top1_score": 0.6331358531022352,
+          "top1_raw_cosine": 0.1537018483504653,
+          "top1_sequence": "camel",
+          "cluster": "camel",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-06",
+          "text": "a goat",
+          "kind": "category",
+          "top1_score": 0.23119195780372495,
+          "top1_raw_cosine": 0.13819369673728943,
+          "top1_sequence": "goat",
+          "cluster": "goat",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-07",
+          "text": "a fish",
+          "kind": "category",
+          "top1_score": 0.08796465818930908,
+          "top1_raw_cosine": 0.1281008436344564,
+          "top1_sequence": "gold-fish",
+          "cluster": "gold-fish",
+          "moment_rank": 4,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-08",
+          "text": "a gun",
+          "kind": "category",
+          "top1_score": 0.14473579720720428,
+          "top1_raw_cosine": 0.1330910688266158,
+          "top1_sequence": "shooting",
+          "cluster": "shooting",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-09",
+          "text": "a black and white road bike",
+          "kind": "attribute",
+          "top1_score": 0.2180295815318697,
+          "top1_raw_cosine": 0.13752276450395584,
+          "top1_sequence": "bike-packing",
+          "cluster": "bike-packing",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-10",
+          "text": "a man bending over a bicycle",
+          "kind": "attribute",
+          "top1_score": 0.32362704966487654,
+          "top1_raw_cosine": 0.14231586456298828,
+          "top1_sequence": "judo",
+          "cluster": "bike-packing",
+          "moment_rank": 2,
+          "video_rank": 2
+        },
+        {
+          "id": "dev-pos-11",
+          "text": "a boy in a white t-shirt riding a bike",
+          "kind": "attribute",
+          "top1_score": 0.04428021763716895,
+          "top1_raw_cosine": 0.121593430172652,
+          "top1_sequence": "soapbox",
+          "cluster": "bmx-trees",
+          "moment_rank": null,
+          "video_rank": 2
+        },
+        {
+          "id": "dev-pos-12",
+          "text": "a red bmx bike",
+          "kind": "attribute",
+          "top1_score": 0.31291013312077376,
+          "top1_raw_cosine": 0.14187744539231062,
+          "top1_sequence": "bmx-trees",
+          "cluster": "bmx-trees",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-13",
+          "text": "a breakdancer in a red hoodie",
+          "kind": "attribute",
+          "top1_score": 0.0006295305345484794,
+          "top1_raw_cosine": 0.08344643702730536,
+          "top1_sequence": "parkour",
+          "cluster": "breakdance",
+          "moment_rank": null,
+          "video_rank": 4
+        },
+        {
+          "id": "dev-pos-14",
+          "text": "a man dancing upside down on the ground",
+          "kind": "attribute",
+          "top1_score": 0.06477804792053071,
+          "top1_raw_cosine": 0.1251623798161745,
+          "top1_sequence": "parkour",
+          "cluster": "breakdance",
+          "moment_rank": null,
+          "video_rank": 6
+        },
+        {
+          "id": "dev-pos-15",
+          "text": "a two-humped camel walking",
+          "kind": "attribute",
+          "top1_score": 0.9802121369871302,
+          "top1_raw_cosine": 0.18349717650562525,
+          "top1_sequence": "camel",
+          "cluster": "camel",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-16",
+          "text": "a shaggy gray goat",
+          "kind": "attribute",
+          "top1_score": 0.8544562007926672,
+          "top1_raw_cosine": 0.16456815460696816,
+          "top1_sequence": "goat",
+          "cluster": "goat",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-17",
+          "text": "an orange fish swimming in an aquarium",
+          "kind": "attribute",
+          "top1_score": 0.15500447160013212,
+          "top1_raw_cosine": 0.1338066440075636,
+          "top1_sequence": "gold-fish",
+          "cluster": "gold-fish",
+          "moment_rank": 2,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-18",
+          "text": "a brown horse",
+          "kind": "attribute",
+          "top1_score": 0.015289684727367372,
+          "top1_raw_cosine": 0.1118902878370136,
+          "top1_sequence": "horsejump-high",
+          "cluster": "horsejump-high",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-19",
+          "text": "a horse rider wearing a helmet",
+          "kind": "attribute",
+          "top1_score": 0.029437536337602037,
+          "top1_raw_cosine": 0.11783304531127214,
+          "top1_sequence": "horsejump-high",
+          "cluster": "horsejump-high",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-20",
+          "text": "a woman in a yellow dress",
+          "kind": "attribute",
+          "top1_score": 0.008247127439600358,
+          "top1_raw_cosine": 0.10634803166612983,
+          "top1_sequence": "india",
+          "cluster": "india",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-21",
+          "text": "a woman in a red blouse seen from behind",
+          "kind": "attribute",
+          "top1_score": 0.0028130033675385843,
+          "top1_raw_cosine": 0.09675286756828427,
+          "top1_sequence": "india",
+          "cluster": "india",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-22",
+          "text": "a woman wearing a pink scarf",
+          "kind": "attribute",
+          "top1_score": 0.003886670033184809,
+          "top1_raw_cosine": 0.09963189903646708,
+          "top1_sequence": "india",
+          "cluster": "india",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-23",
+          "text": "a judo fighter with a blue belt",
+          "kind": "attribute",
+          "top1_score": 0.23896134593059473,
+          "top1_raw_cosine": 0.13857721537351608,
+          "top1_sequence": "judo",
+          "cluster": "judo",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-24",
+          "text": "a judo fighter with a black belt",
+          "kind": "attribute",
+          "top1_score": 0.5280489297239536,
+          "top1_raw_cosine": 0.14985535852611065,
+          "top1_sequence": "judo",
+          "cluster": "judo",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-25",
+          "text": "a person kitesurfing",
+          "kind": "attribute",
+          "top1_score": 0.8091828142095282,
+          "top1_raw_cosine": 0.16168111888691783,
+          "top1_sequence": "kite-surf",
+          "cluster": "kite-surf",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-26",
+          "text": "a girl in a white lab coat",
+          "kind": "attribute",
+          "top1_score": 0.7918793941221721,
+          "top1_raw_cosine": 0.16071885079145432,
+          "top1_sequence": "lab-coat",
+          "cluster": "lab-coat",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-27",
+          "text": "a motorcycle doing a burnout",
+          "kind": "attribute",
+          "top1_score": 0.9256471611119139,
+          "top1_raw_cosine": 0.1712397658266127,
+          "top1_sequence": "mbike-trick",
+          "cluster": "mbike-trick",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-28",
+          "text": "a stunt rider in a white t-shirt",
+          "kind": "attribute",
+          "top1_score": 0.11959959584050536,
+          "top1_raw_cosine": 0.1311408686451614,
+          "top1_sequence": "mbike-trick",
+          "cluster": "mbike-trick",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-29",
+          "text": "a green dirt bike",
+          "kind": "attribute",
+          "top1_score": 0.34809089062736687,
+          "top1_raw_cosine": 0.14328961446881294,
+          "top1_sequence": "motocross-jump",
+          "cluster": "motocross-jump",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-30",
+          "text": "a motocross rider",
+          "kind": "attribute",
+          "top1_score": 0.22833987212983237,
+          "top1_raw_cosine": 0.13805065769702196,
+          "top1_sequence": "motocross-jump",
+          "cluster": "motocross-jump",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-31",
+          "text": "a man in a suit and a white helmet",
+          "kind": "attribute",
+          "top1_score": 0.00486088819651197,
+          "top1_raw_cosine": 0.10162576707080007,
+          "top1_sequence": "scooter-black",
+          "cluster": "scooter-black",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-pos-32",
+          "text": "a man holding a weapon and hanging from a rope",
+          "kind": "attribute",
+          "top1_score": 0.16077051674093062,
+          "top1_raw_cosine": 0.1341915875673294,
+          "top1_sequence": "shooting",
+          "cluster": "shooting",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "dev-neg-01",
+          "text": "an elephant",
+          "kind": "absent_category",
+          "top1_score": 0.0008045248801034129,
+          "top1_raw_cosine": 0.08562496770173311,
+          "top1_sequence": "camel"
+        },
+        {
+          "id": "dev-neg-02",
+          "text": "an airplane",
+          "kind": "absent_category",
+          "top1_score": 0.00030021938390775753,
+          "top1_raw_cosine": 0.07687150518177077,
+          "top1_sequence": "shooting"
+        },
+        {
+          "id": "dev-neg-03",
+          "text": "a giraffe",
+          "kind": "absent_category",
+          "top1_score": 0.000374747741940161,
+          "top1_raw_cosine": 0.07884023105725646,
+          "top1_sequence": "camel"
+        },
+        {
+          "id": "dev-neg-04",
+          "text": "a train",
+          "kind": "absent_category",
+          "top1_score": 0.005910493389099364,
+          "top1_raw_cosine": 0.1033703782595694,
+          "top1_sequence": "soapbox"
+        },
+        {
+          "id": "dev-neg-05",
+          "text": "a penguin",
+          "kind": "absent_category",
+          "top1_score": 0.00081574828578439,
+          "top1_raw_cosine": 0.0857480289414525,
+          "top1_sequence": "gold-fish"
+        },
+        {
+          "id": "dev-neg-06",
+          "text": "a cat",
+          "kind": "absent_category",
+          "top1_score": 0.003363924455872144,
+          "top1_raw_cosine": 0.09834521636366844,
+          "top1_sequence": "dogs-jump"
+        },
+        {
+          "id": "dev-neg-07",
+          "text": "a snowman",
+          "kind": "absent_category",
+          "top1_score": 0.00028806322784760615,
+          "top1_raw_cosine": 0.07650453923270106,
+          "top1_sequence": "drift-straight"
+        },
+        {
+          "id": "dev-neg-08",
+          "text": "a white horse",
+          "kind": "absent_attribute",
+          "top1_score": 0.0008218150316313008,
+          "top1_raw_cosine": 0.08581384643912315,
+          "top1_sequence": "camel"
+        },
+        {
+          "id": "dev-neg-09",
+          "text": "a man in an orange spacesuit",
+          "kind": "absent_attribute",
+          "top1_score": 0.0015890736692390852,
+          "top1_raw_cosine": 0.09167313296347857,
+          "top1_sequence": "shooting"
+        },
+        {
+          "id": "dev-neg-10",
+          "text": "a yellow school bus",
+          "kind": "absent_attribute",
+          "top1_score": 0.0004764401830530698,
+          "top1_raw_cosine": 0.08097205986268818,
+          "top1_sequence": "soapbox"
+        }
+      ]
+    }
+  },
+  "wall_seconds": 35.7
+}

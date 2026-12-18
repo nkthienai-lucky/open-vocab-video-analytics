@@ -24,7 +24,7 @@ When it prints `open http://127.0.0.1:8088`, open that page and type an English 
 - **What is searchable:** the detector looks for `person, car, bus, truck, motorcycle, bicycle, dog, cat, horse, cow, bird, boat, airplane, train, animal` and search ranks the objects it found. For other objects pass `--prompts "forklift, helmet, person"` (changing the prompts re-indexes the folder).
 - **Limits:** search always returns the nearest objects, even when nothing in the videos matches. Time ranges span the first to the last indexed sighting of a track; a track is sampled, and one object can be split into several tracks. Indexing runs before the page opens, so start with a few short clips.
 
-`--port` changes the port. Without `--videos` the same script starts the older live scenario demo (section 3).
+`--port` changes the port. `--grounder omdet-turbo` (needs `uv sync --extra gpu --extra omdet`; falls back to OWLv2 with a warning if `timm` or the weights are missing) indexes with OmDet-Turbo, which gave more recall and better text-to-moment retrieval on DAVIS but lower precision and weaker results on classes outside the benchmark vocabulary; the default is unchanged, see STATUS section 2.14. Without `--videos` the same script starts the older live scenario demo (section 3).
 
 ---
 

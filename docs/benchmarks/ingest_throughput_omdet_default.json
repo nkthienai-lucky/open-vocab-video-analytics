@@ -1,0 +1,79 @@
+{
+  "benchmark": "folder ingest throughput and device memory",
+  "arm": "omdet_default",
+  "provenance": {
+    "harness": {
+      "sha": "42e100db1af7a906b73e64dbf4952a92f44456e9",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "42e100db1af7a906b73e64dbf4952a92f44456e9",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "videos": [
+      "blackswan.mp4",
+      "camel.mp4",
+      "car-shadow.mp4",
+      "libby.mp4",
+      "parkour.mp4",
+      "soapbox.mp4",
+      "bus.mp4",
+      "cows.mp4",
+      "dog.mp4",
+      "horsejump-high.mp4"
+    ],
+    "frames_per_pass": 722,
+    "resolution": "854x480 at 24 fps",
+    "path": "ops.folder_demo.ingest_folder, synchronous, SigLIP 2 PyTorch batch 8, store_thumbnails=True, DEFAULT_PROMPTS (15), SCORE_THRESHOLD 0.22",
+    "clock": "ingest_folder only; models loaded and one warm-up pass discarded",
+    "repeats": 3
+  },
+  "environment": {
+    "python": "3.12.16",
+    "gpu": "NVIDIA GeForce RTX 5060"
+  },
+  "passes": [
+    {
+      "frames": 722,
+      "seconds": 18.401,
+      "fps": 39.24,
+      "observations": 106,
+      "tracks": 32
+    },
+    {
+      "frames": 722,
+      "seconds": 16.171,
+      "fps": 44.65,
+      "observations": 106,
+      "tracks": 32
+    },
+    {
+      "frames": 722,
+      "seconds": 16.145,
+      "fps": 44.72,
+      "observations": 106,
+      "tracks": 32
+    },
+    {
+      "frames": 722,
+      "seconds": 16.203,
+      "fps": 44.56,
+      "observations": 106,
+      "tracks": 32
+    }
+  ],
+  "fps_median": 44.65,
+  "fps_min": 44.56,
+  "fps_max": 44.72,
+  "vram_mib": {
+    "baseline_before_load": 1131.6,
+    "after_load": 3091.6,
+    "peak_device_in_use": 3289.6,
+    "peak_increase": 2158.0,
+    "limit": 6656
+  }
+}

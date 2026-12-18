@@ -967,6 +967,13 @@ def main() -> None:
         type=Path,
         help="with --videos: where to keep the index (default: data/demo-index/<folder>-<hash>)",
     )
+    parser.add_argument(
+        "--grounder",
+        choices=("owlv2", "omdet-turbo"),
+        default="owlv2",
+        help="with --videos: the detector used while indexing; omdet-turbo needs the optional "
+        "`omdet` extra (timm) and falls back to owlv2 with a warning if it is not available",
+    )
     args = parser.parse_args()
 
     if args.videos is not None:
@@ -982,6 +989,7 @@ def main() -> None:
                 port=args.port,
                 prompts=prompts or folder_demo.DEFAULT_PROMPTS,
                 index_dir=args.index_dir,
+                detector=args.grounder,
             )
         )
 

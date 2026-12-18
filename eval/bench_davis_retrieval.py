@@ -55,6 +55,7 @@ def _build_index(
                 lag=0,
                 pipeline_overrides=args.pipeline_json,
                 tracker_overrides=args.tracker_json,
+                profile=args.profile,
             )
             common.run_sequence(
                 sequence,
@@ -207,6 +208,12 @@ def main() -> None:
     parser.add_argument("--split", choices=("dev", "test"), required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument(
+        "--profile",
+        choices=sorted(common.PROFILES),
+        default="default",
+        help="PipelineConfig factory the overrides are applied to",
+    )
     parser.add_argument("--pipeline-json", type=json.loads, default={})
     parser.add_argument("--tracker-json", type=json.loads, default={})
     parser.add_argument("--grounder-json", type=json.loads, default={})
@@ -294,7 +301,8 @@ def main() -> None:
         "protocol": {
             "indexed_videos": len(names),
             "index_vocabulary": list(vocabulary),
-            "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab, sync grounding",
+            "pipeline": "HotPathPipeline, sync grounding",
+            "profile": args.profile,
             "overrides": {
                 "pipeline": args.pipeline_json,
                 "tracker": args.tracker_json,

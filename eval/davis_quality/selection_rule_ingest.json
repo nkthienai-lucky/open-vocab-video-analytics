@@ -1,0 +1,75 @@
+{
+  "written": "2026-12-18, before any arm of this branch was run on any video, dev or test",
+  "purpose": "Decide whether the offline folder-ingest path (ops/folder_demo.py) gets a higher-accuracy configuration than the current search profile on OWLv2. Live and demo-server defaults are out of scope and do not change.",
+  "split": "eval/davis_quality/split_recall.json. All selection decisions use the 50 dev videos only. The 28 test videos were already run once per arm in earlier phases (OWLv2 search profile in STATUS 2.11, OmDet-Turbo default profile in 2.12), so they are SEEN data, never tuned on, and are run here once for the single selected arm and the reference. A fresh held-out set is not available locally: DAVIS test-dev has first-frame annotations only. The 12 excluded sequences are used as a report-only secondary set (see unseen_extra).",
+  "vocabulary": "index_vocabulary of eval/davis_quality/retrieval_queries.json (15 prompts, with articles as written there). Each model gets its published format: OWLv2 the adapter templates 'a photo of a {}' and 'a camera view of a {}' after stripping a leading article; OmDet-Turbo bare class names (omdet_class_names).",
+  "operating_point": {
+    "grounding_threshold": "min(score_threshold, tracker.conf_low) = 0.18 on the reported scale, exactly what ingest does (SCORE_THRESHOLD 0.22, conf_low 0.18). Tracker spawn 0.30 unchanged.",
+    "score_map": "OWLv2: raw sigmoid scores. OmDet-Turbo: ov_analytics.adapters.grounding_dino.OMDET_TURBO_SCORE_ANCHORS, (0,0), (0.361,0.18), (0.585,0.30), (1,1), fixed in 2.12 from dev precision matching against OWLv2 at 0.18 and 0.30. It is not re-fitted for any arm here.",
+    "detector_level": "recall and precision without tracker at OWLv2 0.18 and OmDet-Turbo raw 0.361, computed from the committed dev bake-off artifacts docs/benchmarks/infer_bakeoff_dev_owlv2_base_pytorch.json and infer_bakeoff_dev_omdet_turbo_tiny.json (no new run; context only, not a gate)."
+  },
+  "arms": {
+    "ref": "OWLv2-base PyTorch BF16 (as folder ingest loads it), PipelineConfig.for_open_vocab_search: objectness recovery, keyframe interval 3, 4-hit confirmation. The reference and the current ingest default.",
+    "omdet_default": "OmDet-Turbo, PipelineConfig.for_open_vocab (interval 5, adaptive stride, 2-hit confirmation).",
+    "omdet_search": "OmDet-Turbo, for_open_vocab_search with objectness_recovery disabled (OmDet has no objectness head): interval 3, 4-hit confirmation.",
+    "union": "OWLv2 with recovery plus OmDet-Turbo, boxes merged and de-duplicated before the tracker. Built and run ONLY if the union_gate below holds, because it costs both models' latency and VRAM."
+  },
+  "union_gate": "Run the union arm only if, on dev, the best OmDet arm that passes E2-E5 below has pipeline recall at L=0 at least 0.03 below the mean of the per-video maximum of that arm's and ref's recall (per-video complementarity, from the arms' per-sequence counts), and the sum of the two arms' measured ingest ms/frame still implies at least the E3 floor. Otherwise it is recorded as not run.",
+  "metrics": {
+    "pipeline": "eval.bench_davis_tracking, lags 0 and 3, class-agnostic CLEAR MOT at IoU 0.5: recall, precision, F1, false positives per frame, ID switches per 1k GT.",
+    "absent": "eval.bench_davis_absent_prompts on the 10 absent-class prompts: false boxes per frame and false tracks, per arm's own profile and detector.",
+    "retrieval": "eval.bench_davis_retrieval over the 30 val videos, moment MRR and R@k. ALL 30 indexed videos are dev videos, so retrieval is in-sample for every arm. The 32 dev queries are a selection gate; the 30 test-half queries are report-only (queries unused in selection, videos in-sample), as in 2.11.",
+    "throughput": "frames per second through the real ops/folder_demo.ingest_folder with SigLIP 2 encoding running (batch 8, PyTorch), on this RTX 5060, one folder of 854x480 videos, model loads excluded, one warm-up pass discarded, median of 3 repeats, nothing else running on the machine.",
+    "vram": "peak device-wide memory in use (NVML, 50 ms sampling) during that ingest, minus the pre-load baseline, plus the absolute peak."
+  },
+  "eligible_if_all": [
+    "E1 accuracy: dev pipeline recall at L=0 point delta vs ref >= -0.010 and recall at L=3 point delta >= -0.010; precision at L=0 point delta >= -0.030.",
+    "E2 absent-class false tracks: dev false tracks (count over the 50 videos) <= ref + 3, and the upper 95% bound of the paired bootstrap over videos of the delta in false boxes per frame <= +0.030. (A bound set by CI, not by a point estimate, per LESSONS 2026-12-17.)",
+    "E3 throughput: real folder ingest >= 10.0 frames/s and >= 0.5 x the ref's measured frames/s.",
+    "E4 VRAM: peak device memory in use during ingest <= 6656 MiB (the project budget, 8151 MiB total less runtime and desktop overhead).",
+    "E5 retrieval: dev moment MRR over the 32 dev queries >= ref MRR - 0.030.",
+    "E6 clean fallback: with timm or the weights missing the ingest path takes the ref configuration with a one-line warning, no crash (checked by a unit test)."
+  ],
+  "replace_ref_only_if": [
+    "the arm is eligible,",
+    "dev pipeline F1 at L=0 >= ref + 0.030,",
+    "the lower 95% bound (paired bootstrap over dev videos, 10000 resamples, seed 0) of the recall delta at L=0 is > 0."
+  ],
+  "choose": "Among arms that replace ref, the highest dev recall at L=0. Arms within 0.01 recall are tied; a tie goes to higher dev F1 at L=0, then to higher throughput. If no arm replaces ref, ref stays, nothing changes by default, and the measured frontier is reported.",
+  "early_exit": "Throughput and VRAM are measured first on a slice (the same folder, first 2 videos). An arm below the E3 floor or above the E4 limit on the slice is dropped from the accuracy runs, and the slice number is reported as its result. E2 is measured before retrieval; an arm failing E1 or E2 skips retrieval.",
+  "test": {
+    "arms": "ref and the single arm that replaced it, once each, never re-run after seeing the numbers, in the same session: eval.bench_davis_tracking --split test --lags 0 3, eval.bench_davis_absent_prompts --split test, paired 95% percentile bootstrap over videos.",
+    "default_on_if_all": [
+      "test recall delta at L=0: lower bound of the 95% CI > 0",
+      "test precision delta at L=0: point estimate >= -0.030",
+      "test F1 delta at L=0 and at L=3: point estimates >= 0",
+      "test absent-class false tracks <= ref + 3 and upper 95% bound of the false-boxes-per-frame delta <= +0.030"
+    ],
+    "if_it_fails": "The folder-ingest default stays the ref. The selected arm may be left as an opt-in. No test, rule or threshold is edited to make a criterion pass (LESSONS 2026-12-16).",
+    "no_retuning": "thresholds, score map, profile settings and code paths are frozen by eval/davis_quality/selected_ingest.json before any test run."
+  },
+  "unseen_extra": {
+    "scope": "the 12 excluded sequences of split_recall.json (bear, boat, bus, elephant, koala, planes-water, rhino, sheep, soccerball, tractor-sand, train, varanus-cage): never run by any benchmark; bear and bus appeared in earlier soak or demo runs. They are outside the 15-prompt vocabulary by construction, so their vocabulary is declared here: bear, boat, bus, elephant, koala, airplane, rhino, sheep, ball, tractor, train, lizard, person, car, dog (15 bare names, formatted per model as above). Run once for ref and the selected arm, after selected_ingest.json is frozen; report only. It cannot select, and cannot change any default."
+  },
+  "report": "Dev table for all arms, test table with paired CIs, throughput, VRAM, what changed by default, what did not work, what was not measured. State that the 28 test videos are seen data.",
+  "amendments": [
+    {
+      "written": "2026-12-18, after all dev runs of ref, omdet_default, omdet_search and before any union run and before any test run",
+      "dev_facts_seen": "Both OmDet-Turbo arms pass E2, E3 (slice), E4 and fail E1 on precision at L=0 (-0.063 and -0.087 against a floor of -0.030). No arm replaces ref under the rule as written, and the rule is NOT changed.",
+      "1": "Retrieval was run for omdet_search although it fails E1, because union_gate needs E5 for the best OmDet arm. This is the only departure from the early_exit sentence. The union gate then holds on the stated numbers (per-video complementarity 0.054 >= 0.03), so the union arm is run on dev (tracking, absent, retrieval, ingest throughput).",
+      "2": "The rule says the test videos are run only for an arm that replaces ref. If none does, there is no test run for the decision. To give the owner held-out evidence for the frontier, omdet_search and the union (and ref) are run once each on the 28 test videos as REPORT-ONLY arms. They cannot change any default, whatever the numbers are. Test videos are seen data.",
+      "3": "Because no arm replaces ref, nothing becomes a folder-ingest default. OmDet-Turbo ingest ships as an opt-in (--grounder omdet-turbo) with the clean fallback required by E6."
+    },
+    {
+      "written": "2026-12-18, after all dev runs including union and the real-ingest throughput of all four arms, before any test or unseen run",
+      "dev_verdict_under_the_frozen_rule": "ref stays. omdet_default and omdet_search fail E1 (precision -0.087 and -0.063 vs floor -0.030); union fails E1 (-0.126) and E3 (21.7 frames/s < 0.5 x 50.2). No arm replaces ref.",
+      "4": "Union is not run on test: it already fails two frozen criteria on dev. Report-only test runs are ref and omdet_search (tracking lags 0 and 3, absent prompts, and the 30 test-half retrieval queries with the dev threshold). The unseen_extra set is run for the same two arms. None of these can change a default.",
+      "5": "bench_davis_tracking gets --vocabulary-json for the unseen_extra vocabulary (declared above); eval/davis_quality/split_unseen.json lists the 12 excluded sequences as 'test'."
+    },
+    {
+      "written": "2026-12-18, after the test, unseen and throughput runs, in review",
+      "6": "The rule names eval/davis_quality/selected_ingest.json as the file that freezes the test arm. No arm replaced ref, so there was nothing to freeze; the file was written afterwards and records that, and the report-only arms. It froze nothing before any test run.",
+      "7": "union_gate had two conditions: complementarity >= 0.03 and the summed per-frame cost still implying at least the E3 floor. The first held (macro mean over videos 0.054, pooled 0.069). The second did not: from the slice numbers, 1/53.37 + 1/36.58 s per frame is 21.7 frames/s, below 0.5 x 53.37 = 26.7. The union should therefore not have been run under the rule as written. Amendment 1 above wrongly said the gate held. The outcome is unchanged (the union failed E1 and E3 on dev)."
+    }
+  ]
+}

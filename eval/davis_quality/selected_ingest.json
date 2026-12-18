@@ -1,0 +1,16 @@
+{
+  "written": "2026-12-18, AFTER the report-only test and unseen runs; it froze nothing in advance",
+  "rule": "eval/davis_quality/selection_rule_ingest.json",
+  "selected": null,
+  "reason": "No arm replaced the reference under the frozen rule: omdet_default and omdet_search fail E1 (dev precision at L=0 -0.087 and -0.063 vs floor -0.030), union fails E1 (-0.126) and E3 (21.7 frames/s < 0.5 x ref).",
+  "default_change": "none; folder ingest stays OWLv2 + for_open_vocab_search",
+  "report_only_test_arms": [
+    "ref",
+    "omdet_search"
+  ],
+  "report_only_unseen_arms": [
+    "ref",
+    "omdet_search"
+  ],
+  "opt_in": "ops/demo_server.py --videos <dir> --grounder omdet-turbo"
+}

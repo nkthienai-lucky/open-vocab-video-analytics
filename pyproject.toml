@@ -40,6 +40,11 @@ gpu = [
     "transformers>=4.49.0,<6.0.0",
 ]
 
+# Optional: the OmDet-Turbo grounder (`create_open_vocab_grounder("omdet-turbo")`). Use with `gpu`.
+omdet = [
+    "timm>=1.0.0",
+]
+
 [dependency-groups]
 dev = [
     "httpx>=0.27.0",
@@ -95,6 +100,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
 [tool.ruff.lint.per-file-ignores]
 "src/ov_analytics/adapters/edge_grounder.py" = ["TID251"]
 "src/ov_analytics/adapters/grounding_dino.py" = ["TID251"]
+"src/ov_analytics/adapters/omdet_support.py" = ["TID251"]
 "src/ov_analytics/adapters/owlv2.py" = ["TID251"]
 "src/ov_analytics/adapters/sam2_tracker.py" = ["TID251"]
 "src/ov_analytics/adapters/siglip2.py" = ["TID251"]

@@ -34,6 +34,7 @@ from ov_analytics.adapters.grounding_dino import OmDetTurboGrounder
 from ov_analytics.adapters.owlv2 import (
     DEFAULT_OWLV2_MODEL,
     Owlv2Adapter,
+    filter_and_nms_detections,
     open_owlv2_vision_runner,
 )
 from ov_analytics.adapters.siglip2 import DEFAULT_SIGLIP2_MODEL, Siglip2Encoder
@@ -97,6 +98,40 @@ def load_sequence(name: str, root: Path = DAVIS_ROOT) -> DavisSequence:
     return DavisSequence(name=name, frame_paths=frames, mask_paths=masks)
 
 
+class UnionGrounder:
+    """OWLv2 and OmDet-Turbo run on every call; their boxes are merged by the shared NMS.
+
+    The higher score wins a duplicate, so a box that survives from OWLv2 keeps its objectness and
+    one from OmDet-Turbo has none. Both models are resident, which is what the arm costs.
+    """
+
+    def __init__(self, *, device: str, **owlv2_kwargs: Any) -> None:
+        self._owl = Owlv2Adapter(device=device, **owlv2_kwargs)
+        self._omdet = OmDetTurboGrounder(device=device)
+        self.estimated_vram_mb = self._owl.estimated_vram_mb + self._omdet.estimated_vram_mb
+
+    def enable_objectness(self) -> None:
+        self._owl.enable_objectness()
+
+    def load(self) -> None:
+        self._owl.load()
+        self._omdet.load()
+
+    def unload(self) -> None:
+        self._owl.unload()
+        self._omdet.unload()
+
+    def ground(
+        self, frame_bgr: np.ndarray, prompts: Sequence[str], *, score_threshold: float = 0.25
+    ) -> list[OpenVocabDetection]:
+        merged = [
+            *self._owl.ground(frame_bgr, prompts, score_threshold=score_threshold),
+            *self._omdet.ground(frame_bgr, prompts, score_threshold=score_threshold),
+        ]
+        h, w = frame_bgr.shape[:2]
+        return filter_and_nms_detections(merged, (w, h))
+
+
 def owlv2_grounder(
     *, device: str, engine: str | None = None, detector: str | None = None, **kwargs: Any
 ) -> Any:
@@ -104,6 +139,8 @@ def owlv2_grounder(
 
     `detector="omdet-turbo"` selects the opt-in OmDet-Turbo grounder instead.
     """
+    if detector == "union":
+        return UnionGrounder(device=device, **kwargs)
     if detector == "omdet-turbo":
         if engine is not None or kwargs:
             raise ValueError("omdet-turbo takes no engine or OWLv2 options")
@@ -140,7 +177,11 @@ def _source_digest(module: str) -> str:
 class _KeyValueStore:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._con = sqlite3.connect(path)
+        # Several benchmark processes may share one memo; wait for the writer instead of failing.
+        self._con = sqlite3.connect(path, timeout=120.0)
+        # A memo can be recomputed, so durability is not worth an fsync per row.
+        self._con.execute("PRAGMA journal_mode=WAL")
+        self._con.execute("PRAGMA synchronous=OFF")
         self._con.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value BLOB)")
 
     def get(self, key: str) -> bytes | None:

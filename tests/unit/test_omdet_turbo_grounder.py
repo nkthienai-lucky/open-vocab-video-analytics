@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from cv_edge_sdk.observability.errors import AppError
 
-from ov_analytics.adapters import create_open_vocab_grounder, grounding_dino
+from ov_analytics.adapters import create_open_vocab_grounder, grounding_dino, omdet_support
 from ov_analytics.adapters.grounding_dino import OMDET_TURBO_SCORE_ANCHORS, OmDetTurboGrounder
 from ov_analytics.adapters.owlv2 import Owlv2Adapter
 from ov_analytics.adapters.protocols import BaseOpenVocabGrounder
@@ -61,7 +61,11 @@ def test_thresholds_outside_the_unit_interval_are_rejected(bad: float) -> None:
         )
 
 
-def test_it_is_selectable_by_name_and_owlv2_stays_the_default() -> None:
+def test_it_is_selectable_by_name_and_owlv2_stays_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The factory now refuses early without `timm` (tests/unit/test_omdet_optional.py).
+    monkeypatch.setattr(omdet_support, "omdet_missing_dependency", lambda: None)
     assert type(create_open_vocab_grounder()) is Owlv2Adapter
     assert type(create_open_vocab_grounder("omdet-turbo")) is OmDetTurboGrounder
     with pytest.raises(ValueError, match="unknown open-vocabulary grounder"):
