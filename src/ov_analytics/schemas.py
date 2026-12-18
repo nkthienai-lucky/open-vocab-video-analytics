@@ -527,12 +527,15 @@ class PipelineConfig(_StrictModel):
 
         With OWLv2 this admits low-score objects by objectness (`objectness_recovery`) and keeps a
         low-score box only if its prompt beats a pool of distractor names (`vocab_competition`),
-        with three-hit confirmation. On the DAVIS dev videos that is recall `0.291 -> 0.380` with
-        no loss of precision and no more false tracks for prompts of absent classes
-        (STATUS.md section 2.15). To get the previous behaviour use `for_open_vocab_classic`, which
-        is also the profile for detectors that report neither objectness nor margins
-        (OmDet-Turbo, the CPU edge grounder): for them recovery would only lower the grounding
-        threshold and competition has nothing to read.
+        with three-hit confirmation. On the DAVIS dev videos that is recall `0.291 -> 0.380`;
+        precision is not distinguishable from unchanged (`+0.033`, 95% CI `-0.043` to `+0.100`)
+        and so are false tracks for prompts of absent classes (`3 -> 3` over 50 videos). That was
+        measured with prompts that are LVIS names; hypernyms, unlisted names, non-English
+        prompts, attribute phrases and large vocabularies were not measured and may do worse than
+        before (STATUS.md section 2.15). To get the previous behaviour use
+        `for_open_vocab_classic`, which is also the profile for detectors that report neither
+        objectness nor margins (OmDet-Turbo, the CPU edge grounder): for them recovery would only
+        lower the grounding threshold and competition has nothing to read.
         """
         defaults: dict[str, Any] = {
             "cam_id": cam_id,
