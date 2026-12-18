@@ -34,6 +34,9 @@ OWLV2_ENGINE = "owlv2_vision_fp16.engine"
 def gpu_state(samples: int = 5) -> dict[str, Any]:
     """Utilisation samples and compute processes other than this one."""
     util: list[int] = []
+    # nvidia-smi reports utilisation over the last interval, so the first reading after this
+    # process's own work would count that work; let it pass before sampling.
+    time.sleep(1.5)
     for _ in range(samples):
         out = subprocess.run(
             [
@@ -60,6 +63,7 @@ def gpu_state(samples: int = 5) -> dict[str, Any]:
         "memory_used_mib": mem,
         "other_compute_processes": len(others),
         "idle": max(util) <= 5 and not others,
+        "loadavg_1min": round(os.getloadavg()[0], 2),
     }
 
 
