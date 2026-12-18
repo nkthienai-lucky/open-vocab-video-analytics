@@ -3,7 +3,7 @@
 > **Quy tắc bất biến:** Mọi ô trong **Benchmark Ledger** dưới đây **tuyệt đối không được điền số ước lượng**. Toàn bộ chỉ số khởi tạo là **`TBD`** và chỉ được cập nhật sau khi chạy script kiểm chứng thực tế trên phần cứng thật (`RTX 5060 8151 MiB sm_120` / `i7-10700`), kèm **Git SHA**, **Hardware Profile** và đường dẫn artifact JSON/Log tái lập.
 
 - **Issue Triage Gate (M0):** `0` open issues tại thời điểm khởi tạo repository (`nkthienai-lucky/open-vocab-video-analytics`).
-- **Base SDK Pin:** `cv-edge-sdk v0.6.2` (`a83ddaeb5688378df57bcc7c10433d730162a5d9`, theo `uv.lock`; bump từ `v0.6.1` để nhận bản vá ingest NVDEC ring / FFmpeg exit / scrub credential URI). Các dòng benchmark cũ bên dưới được đo trên pin tại thời điểm đo.
+- **Base SDK Pin:** `cv-edge-sdk v0.7.0` (`06f90bb1d5ba08389233ac70800ec1cdba7c950a`, theo `uv.lock`; bump từ `v0.6.2` (`a83ddaeb`), nhận NVDEC `color_range` / `AppError` `CV_INGEST_001` của SDK; open-vocab chỉ dùng `FFmpegNvdecSource` đường RGB mặc định nên không đổi hành vi). Trước đó `v0.6.1` → `v0.6.2` để nhận bản vá ingest NVDEC ring / FFmpeg exit / scrub credential URI. Các dòng benchmark cũ bên dưới được đo trên pin tại thời điểm đo.
 
 ---
 
