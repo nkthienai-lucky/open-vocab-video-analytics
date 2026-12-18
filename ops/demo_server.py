@@ -24,11 +24,13 @@ from fastapi.responses import HTMLResponse
 
 from ov_analytics.adapters import (
     BaseEmbeddingEncoder,
+    OmdetTurboTrtGrounder,
     Owlv2Adapter,
     Sam2VideoTrackerAdapter,
     Siglip2Encoder,
     SmolVLM2Adapter,
 )
+from ov_analytics.adapters.omdet_trt import omdet_trt_unavailable_reason, warn_and_fall_back
 from ov_analytics.api import RtspStreamManager, ServiceState, create_app
 from ov_analytics.api.server import run_server
 from ov_analytics.index import SemanticVideoIndex
@@ -53,6 +55,13 @@ from ov_analytics.schemas import BoxPromptSpec, PipelineConfig, TrackMaskRecord
 #   SmolVLM2    2600: NF4, 2034 MiB NVML above baseline
 #                     (docs/benchmarks/m4_vlm_distillation_benchmark.json); margin 566 MiB (28%)
 OWLV2_ESTIMATED_VRAM_MB = 800
+#   OmDet-Turbo TRT 400: 276 MiB device-wide for engine, activations and CUDA context, measured on
+#                     a shared GPU (docs/benchmarks/omdet_trt_vram.json); replaces OWLv2 in the
+#                     hot tier when `--detector omdet-turbo-trt` is chosen, so the sum only drops
+OMDET_TRT_ESTIMATED_VRAM_MB = 400
+# Detector of the live scenario demo. OmDet-Turbo on TensorRT is opt-in: the frozen rule in
+# eval/davis_quality/selection_rule_omdet_trt.json did not hold (STATUS.md section 2.16).
+LIVE_DETECTOR_DEFAULT = "owlv2"
 SIGLIP2_ESTIMATED_VRAM_MB = 1200
 SAM2_ESTIMATED_VRAM_MB = 1800
 SMOLVLM2_ESTIMATED_VRAM_MB = 2600
@@ -950,6 +959,14 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8088)
     parser.add_argument("--no-trt-owlv2", action="store_true")
+    parser.add_argument(
+        "--detector",
+        choices=("owlv2", "omdet-turbo-trt"),
+        default=LIVE_DETECTOR_DEFAULT,
+        help="live scenario demo: the open-vocabulary detector. omdet-turbo-trt needs `timm`, "
+        "the weights and an engine (see STATUS.md section 2.16); if any is missing it falls back "
+        "to owlv2 with a one-line warning",
+    )
     parser.add_argument("--no-trt-siglip2", action="store_true")
     parser.add_argument("--no-async-grounding", action="store_true")
     parser.add_argument("--vn-traffic-src", type=Path, default=DEFAULT_VN_TRAFFIC_SRC)
@@ -997,7 +1014,7 @@ def main() -> None:
     index: SemanticVideoIndex | None = None
     text_encoder: Siglip2Encoder | None = None
     owl_runner: TrtMultiTensorRunner | None = None
-    grounder: Owlv2Adapter | None = None
+    grounder: Owlv2Adapter | OmdetTurboTrtGrounder | None = None
     vision_encoder: BaseEmbeddingEncoder | None = None
     stream_mgr: RtspStreamManager | None = None
     sam2: Sam2VideoTrackerAdapter | None = None
@@ -1037,16 +1054,32 @@ def main() -> None:
         text_encoder.load()
         index.set_calibration(text_encoder.logit_scale, text_encoder.logit_bias)
 
-        if not args.no_trt_owlv2 and OWLV2_ENGINE_PATH.is_file():
-            owl_runner = TrtMultiTensorRunner(
-                OWLV2_ENGINE_PATH,
-                backend_name="trt_fp16",
-                verify_sha256=True,
-                strict_meta=True,
+        if args.detector == "omdet-turbo-trt":
+            reason = omdet_trt_unavailable_reason()
+            if reason is None:
+                omdet = OmdetTurboTrtGrounder(
+                    estimated_vram_mb=OMDET_TRT_ESTIMATED_VRAM_MB, governor=gov
+                )
+                try:
+                    omdet.load()
+                except Exception as exc:
+                    omdet.unload()
+                    reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
+                else:
+                    grounder = omdet
+            if grounder is None:
+                warn_and_fall_back(reason or "unknown")
+        if grounder is None:
+            if not args.no_trt_owlv2 and OWLV2_ENGINE_PATH.is_file():
+                owl_runner = TrtMultiTensorRunner(
+                    OWLV2_ENGINE_PATH,
+                    backend_name="trt_fp16",
+                    verify_sha256=True,
+                    strict_meta=True,
+                )
+            grounder = Owlv2Adapter(
+                estimated_vram_mb=OWLV2_ESTIMATED_VRAM_MB, governor=gov, vision_runner=owl_runner
             )
-        grounder = Owlv2Adapter(
-            estimated_vram_mb=OWLV2_ESTIMATED_VRAM_MB, governor=gov, vision_runner=owl_runner
-        )
 
         if not args.no_trt_siglip2 and SIGLIP2_ENGINE_PATH.is_file():
             edge_encoder = Siglip2EdgeVisionEncoder(
