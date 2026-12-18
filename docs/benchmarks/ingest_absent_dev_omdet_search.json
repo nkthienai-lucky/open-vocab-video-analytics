@@ -1,0 +1,306 @@
+{
+  "benchmark": "davis2017 false tracks under prompts for absent classes",
+  "split": "dev of split_recall.json (50 videos)",
+  "provenance": {
+    "harness": {
+      "sha": "9e6b95310d9041cf551140603a6028f855d31842",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "9e6b95310d9041cf551140603a6028f855d31842",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "vocabulary": [
+      "an elephant",
+      "a giraffe",
+      "a zebra",
+      "a penguin",
+      "a piano",
+      "a violin",
+      "a refrigerator",
+      "a microwave oven",
+      "a pizza",
+      "a submarine"
+    ],
+    "lag": 0,
+    "configs": {
+      "search_without_recovery": {
+        "profile": "search",
+        "pipeline": {
+          "objectness_recovery": {
+            "enabled": false
+          }
+        }
+      }
+    },
+    "grounder": {
+      "detector": "omdet-turbo"
+    },
+    "note": "Re-ID off and a constant encoder; absence of the classes is by construction of the prompt list and was not checked frame by frame."
+  },
+  "results": {
+    "search_without_recovery": {
+      "frames": 3362,
+      "false_boxes": 0,
+      "false_boxes_per_frame": 0.0,
+      "false_tracks": 0,
+      "videos_with_a_false_track": 0,
+      "per_sequence": {
+        "bike-packing": {
+          "frames": 69,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "blackswan": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "bmx-bumps": {
+          "frames": 90,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "bmx-trees": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "breakdance": {
+          "frames": 84,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "breakdance-flare": {
+          "frames": 71,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "camel": {
+          "frames": 90,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "car-roundabout": {
+          "frames": 75,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "car-shadow": {
+          "frames": 40,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "car-turn": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "classic-car": {
+          "frames": 63,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "cows": {
+          "frames": 104,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "dance-jump": {
+          "frames": 60,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "dance-twirl": {
+          "frames": 90,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "dancing": {
+          "frames": 62,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "dog": {
+          "frames": 60,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "dog-agility": {
+          "frames": 25,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "dog-gooses": {
+          "frames": 86,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "dogs-jump": {
+          "frames": 66,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "dogs-scale": {
+          "frames": 83,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "drift-chicane": {
+          "frames": 52,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "drift-straight": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "drift-turn": {
+          "frames": 64,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "goat": {
+          "frames": 90,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "gold-fish": {
+          "frames": 78,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "hockey": {
+          "frames": 75,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "horsejump-high": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "horsejump-low": {
+          "frames": 60,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "india": {
+          "frames": 81,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "judo": {
+          "frames": 34,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "kite-surf": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "kite-walk": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "lab-coat": {
+          "frames": 47,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "libby": {
+          "frames": 49,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "loading": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "mbike-trick": {
+          "frames": 79,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "miami-surf": {
+          "frames": 70,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "motocross-bumps": {
+          "frames": 60,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "motocross-jump": {
+          "frames": 40,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "motorbike": {
+          "frames": 43,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "paragliding": {
+          "frames": 70,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "paragliding-launch": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "parkour": {
+          "frames": 100,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "pigs": {
+          "frames": 79,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "scooter-black": {
+          "frames": 43,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "scooter-board": {
+          "frames": 91,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "scooter-gray": {
+          "frames": 75,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "shooting": {
+          "frames": 40,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "soapbox": {
+          "frames": 99,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "surf": {
+          "frames": 55,
+          "boxes": 0,
+          "tracks": 0
+        }
+      }
+    }
+  }
+}
