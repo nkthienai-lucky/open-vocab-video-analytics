@@ -1,0 +1,47 @@
+{
+  "video_r_at_1": {
+    "before": 0.8438,
+    "after": 0.9062,
+    "delta": 0.0625,
+    "delta_ci95": [
+      -0.1333,
+      0.25
+    ]
+  },
+  "video_r_at_5": {
+    "before": 0.9688,
+    "after": 0.9375,
+    "delta": -0.0312,
+    "delta_ci95": [
+      -0.1893,
+      0.0882
+    ]
+  },
+  "moment_r_at_1": {
+    "before": 0.5,
+    "after": 0.8125,
+    "delta": 0.3125,
+    "delta_ci95": [
+      0.1071,
+      0.5161
+    ]
+  },
+  "moment_r_at_5": {
+    "before": 0.625,
+    "after": 0.9375,
+    "delta": 0.3125,
+    "delta_ci95": [
+      0.0312,
+      0.5714
+    ]
+  },
+  "moment_mrr": {
+    "before": 0.5578,
+    "after": 0.85,
+    "delta": 0.2922,
+    "delta_ci95": [
+      0.0845,
+      0.5
+    ]
+  }
+}

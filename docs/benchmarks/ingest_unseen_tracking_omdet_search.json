@@ -1,0 +1,327 @@
+{
+  "benchmark": "davis2017-trainval tracking, fixed detection lag",
+  "split": "test",
+  "provenance": {
+    "harness": {
+      "sha": "f691ee4df734aee09078e939728240404728b7c1",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "f691ee4df734aee09078e939728240404728b7c1",
+      "dirty": false
+    },
+    "split_sha256": "e5bbe8c765bc5272ccb911bdb231baa24375b33fa51a122ce62c2e57957fca09",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "vocabulary": [
+      "bear",
+      "boat",
+      "bus",
+      "elephant",
+      "koala",
+      "airplane",
+      "rhino",
+      "sheep",
+      "ball",
+      "tractor",
+      "train",
+      "lizard",
+      "person",
+      "car",
+      "dog"
+    ],
+    "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab, sync embedding",
+    "profile": "search",
+    "lag": "L=0 sync grounding; L>0 async path, detections delivered L frames late",
+    "overrides": {
+      "pipeline": {
+        "objectness_recovery": {
+          "enabled": false
+        }
+      },
+      "tracker": {},
+      "grounder": {
+        "detector": "omdet-turbo"
+      }
+    },
+    "device": "cuda:0",
+    "matching": "class-agnostic CLEAR MOT matching of emitted track boxes to tight boxes of DAVIS object masks at IoU >= 0.5; DAVIS annotates foreground objects only, so tracks on unannotated objects count as false positives",
+    "ci": "95% percentile bootstrap, 10000 resamples of sequences, seed 0"
+  },
+  "lags": {
+    "0": {
+      "sequences": 12,
+      "frames": 884,
+      "gt_boxes": 1586,
+      "true_positives": 678,
+      "false_positives": 781,
+      "id_switches": 1,
+      "recall": {
+        "value": 0.4275,
+        "ci95": [
+          0.2493,
+          0.7341
+        ]
+      },
+      "precision": {
+        "value": 0.4647,
+        "ci95": [
+          0.2033,
+          0.9703
+        ]
+      },
+      "f1": {
+        "value": 0.4453,
+        "ci95": [
+          0.2298,
+          0.8118
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.8835,
+        "ci95": [
+          0.0209,
+          2.4172
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 0.6305,
+        "ci95": [
+          0.0,
+          1.6147
+        ]
+      },
+      "mota": {
+        "value": -0.0656,
+        "ci95": [
+          -0.8179,
+          0.6615
+        ]
+      },
+      "per_sequence": {
+        "bear": {
+          "frames": 82,
+          "gt": 82,
+          "tp": 82,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "boat": {
+          "frames": 75,
+          "gt": 75,
+          "tp": 75,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "bus": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 80,
+          "fp": 53,
+          "id_switches": 0
+        },
+        "elephant": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 80,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "koala": {
+          "frames": 100,
+          "gt": 100,
+          "tp": 94,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "planes-water": {
+          "frames": 38,
+          "gt": 76,
+          "tp": 38,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "rhino": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 81,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "sheep": {
+          "frames": 68,
+          "gt": 340,
+          "tp": 88,
+          "fp": 68,
+          "id_switches": 1
+        },
+        "soccerball": {
+          "frames": 48,
+          "gt": 48,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "tractor-sand": {
+          "frames": 76,
+          "gt": 228,
+          "tp": 39,
+          "fp": 9,
+          "id_switches": 0
+        },
+        "train": {
+          "frames": 80,
+          "gt": 320,
+          "tp": 21,
+          "fp": 651,
+          "id_switches": 0
+        },
+        "varanus-cage": {
+          "frames": 67,
+          "gt": 67,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        }
+      }
+    },
+    "3": {
+      "sequences": 12,
+      "frames": 884,
+      "gt_boxes": 1586,
+      "true_positives": 647,
+      "false_positives": 716,
+      "id_switches": 0,
+      "recall": {
+        "value": 0.4079,
+        "ci95": [
+          0.2268,
+          0.7225
+        ]
+      },
+      "precision": {
+        "value": 0.4747,
+        "ci95": [
+          0.2097,
+          0.9519
+        ]
+      },
+      "f1": {
+        "value": 0.4388,
+        "ci95": [
+          0.223,
+          0.8086
+        ]
+      },
+      "fp_per_frame": {
+        "value": 0.81,
+        "ci95": [
+          0.0358,
+          2.1921
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "value": 0.0,
+        "ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "mota": {
+        "value": -0.0435,
+        "ci95": [
+          -0.7176,
+          0.6649
+        ]
+      },
+      "per_sequence": {
+        "bear": {
+          "frames": 82,
+          "gt": 82,
+          "tp": 82,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "boat": {
+          "frames": 75,
+          "gt": 75,
+          "tp": 75,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "bus": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 80,
+          "fp": 31,
+          "id_switches": 0
+        },
+        "elephant": {
+          "frames": 80,
+          "gt": 80,
+          "tp": 80,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "koala": {
+          "frames": 100,
+          "gt": 100,
+          "tp": 91,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "planes-water": {
+          "frames": 38,
+          "gt": 76,
+          "tp": 38,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "rhino": {
+          "frames": 90,
+          "gt": 90,
+          "tp": 78,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "sheep": {
+          "frames": 68,
+          "gt": 340,
+          "tp": 83,
+          "fp": 68,
+          "id_switches": 0
+        },
+        "soccerball": {
+          "frames": 48,
+          "gt": 48,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        },
+        "tractor-sand": {
+          "frames": 76,
+          "gt": 228,
+          "tp": 19,
+          "fp": 29,
+          "id_switches": 0
+        },
+        "train": {
+          "frames": 80,
+          "gt": 320,
+          "tp": 21,
+          "fp": 588,
+          "id_switches": 0
+        },
+        "varanus-cage": {
+          "frames": 67,
+          "gt": 67,
+          "tp": 0,
+          "fp": 0,
+          "id_switches": 0
+        }
+      }
+    }
+  },
+  "wall_seconds": 77.8
+}
