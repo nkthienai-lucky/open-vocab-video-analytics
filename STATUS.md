@@ -410,3 +410,52 @@ It holds on the criteria frozen for test (recall interval above zero, precision 
 **Fix from the third review round.** The wrapper `_spare_contexts` puts on `runner.close` held the runner strongly, a reference cycle, so a runner dropped without `close()` kept its TensorRT engine until the cyclic collector ran; it now holds a `weakref`. With the collector disabled, a dropped runner's device memory after unloading ten shapes was `354 -> 92 MiB` (`fc2ae27` against the fix), outputs bitwise equal on `120` dev frames at two prompt counts on both engines, and a `thread_local` capture open in a second thread survived a new prompt count, input shape and `close()` ([artifact](./docs/benchmarks/infer_fix_runner_refcount.json)).
 
 > **Not measured.** TensorRT builds of the non-OWLv2 detectors; input resolutions or prompt formats other than each model's published default; the variable-height engine on portrait video (it falls back to all 60 rows) or on aspect ratios other than those in DAVIS 480p (`48` of the `50` dev videos are `854x480`); batched (`ground_batch`) calls on the new paths; multi-stream or paced runs; the search profile on the new paths; any GPU other than the RTX 5060.
+
+### 2.14. High-accuracy folder ingest: OmDet-Turbo and a two-detector union against the OWLv2 search profile
+
+`RTX 5060` + `i7-10700`, WSL2. Split: the `50` dev / `28` test videos of §2.11. [Selection rule](./eval/davis_quality/selection_rule_ingest.json) committed before any arm ran (`2795ff8`), with two amendments written after dev and before any test run (they are in the file, and say what had been seen). Operating point: grounding threshold `0.18` on the reported scale, exactly what folder ingest uses; OmDet-Turbo scores go through the §2.12 anchors `(0,0) (0.361,0.18) (0.585,0.30) (1,1)`, fixed from dev earlier and not re-fitted. Prompts are formatted per model card: OWLv2 adapter templates after stripping the article, OmDet-Turbo bare class names. Every artifact is `docs/benchmarks/ingest_*.json` and records its Git SHA.
+
+**All `28` test videos had already been run once per arm in §2.11 and §2.12, so they are seen data.** Nothing was tuned on them. A fresh held-out set is not available locally (DAVIS test-dev has first-frame annotations only); the `12` excluded sequences were used as a report-only unseen set (below).
+
+**Result: no arm replaces the OWLv2 search profile under the frozen rule, so nothing changes by default.** Both OmDet-Turbo arms fail the precision floor `E1` (`>= -0.030` at `L=0`), the union also fails the throughput criterion. OmDet-Turbo ingest ships as an opt-in: `python ops/demo_server.py --videos <dir> --grounder omdet-turbo`.
+
+**Dev** (`50` videos, `3362` frames, `7129` GT boxes; deltas against the reference, paired bootstrap over videos). Arms: `ref` = OWLv2 PyTorch BF16 + `for_open_vocab_search` (recovery, interval `3`, `4` hits); `omdet_default` = OmDet-Turbo + `for_open_vocab`; `omdet_search` = OmDet-Turbo + search interval and confirmation, recovery off (it has no objectness); `union` = both detectors' boxes through one NMS, recovery on.
+
+| Arm | Recall `L=0` (delta [CI]) | Precision `L=0` (delta [CI]) | F1 `L=0` | Recall / precision `L=3` | FP/frame `L=0` | Absent false boxes/frame, tracks | Moment MRR (32 dev queries) | Ingest frames/s | Peak device MiB | Rule |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `ref` | `0.427` | `0.667` | `0.520` | `0.290` / `0.510` | `0.452` | `0.101`, `9` | `0.558` | `50.2` | `3056` | reference |
+| `omdet_default` | `0.559` (`+0.132` [`-0.004`, `+0.247`]) | `0.579` (`-0.087` [`-0.190`, `+0.026`]) | `0.569` | `0.390` / `0.422` | `0.860` | `0.000`, `0` | not run | `44.7` | `3290` | fails `E1` |
+| `omdet_search` | `0.588` (`+0.162` [`+0.020`, `+0.279`]) | `0.604` (`-0.063` [`-0.172`, `+0.059`]) | `0.596` | `0.400` / `0.431` | `0.818` | `0.000`, `0` | `0.850` (`+0.292` [`+0.085`, `+0.500`]) | `34.3` | `3290` | fails `E1` |
+| `union` | `0.659` (`+0.232` [`+0.163`, `+0.307`]) | `0.540` (`-0.126` [`-0.205`, `-0.048`]) | `0.594` | `0.462` / `0.401` | `1.188` | `0.077`, `8` | `0.837` | `21.7` | `3588` | fails `E1`, `E3` (`< 0.5 x` ref) |
+
+Artifacts: `ingest_tracking_dev_*.json` (and `_vs_ref`), `ingest_absent_dev_*.json` ([paired absent-class deltas](./docs/benchmarks/ingest_absent_dev_vs_ref.json): OmDet-Turbo arms `-0.100` boxes/frame [`-0.193`, `-0.029`], union `-0.023` [`-0.055`, `0.000`]), `ingest_retrieval_dev_*.json`, `ingest_throughput_*.json`. The union was run because the rule's gate held (per-video complementarity of recall `0.054 >= 0.03`); `omdet_default` skipped retrieval because it failed `E1`; retrieval for `omdet_search` was run although it failed `E1`, because that gate needs it (amendment 1). **All `30` retrieval videos are dev videos, so retrieval is in-sample for every arm.** The reference reproduces §2.11 (`0.427` / `0.667`, MRR `0.558`).
+
+**Throughput and memory**, the real `ops/folder_demo.ingest_folder` with SigLIP 2 (PyTorch, batch `8`) running, `722` frames of ten `854x480` videos (six DAVIS dev sequences re-encoded as mp4 plus the four demo videos), synchronous, thumbnails on, model loads and one warm-up pass excluded, median of `3` passes (range in the artifacts), nothing else on the machine, `42e100d`. Peak is device-wide memory in use during ingest including the CUDA context (`torch.cuda.mem_get_info`, sampled every `50 ms`); the limit is `6656` MiB. The first two arms' early slice (`180` frames, NVML sampling, [ref](./docs/benchmarks/ingest_slice_ref.json), [omdet_search](./docs/benchmarks/ingest_slice_omdet_search.json)) gave `53.4` and `36.6` frames/s and was used only to decide that no arm needed to be dropped early. Observations indexed per pass: `ref` `51`, `omdet_search` `105`, `union` `118`, i.e. the OmDet-Turbo index is about twice as large.
+
+**Held-out test, report-only** (`28` seen videos, `1962` frames, `4841` GT boxes; `ref` and `omdet_search` once each, the union was not run because it already failed two frozen criteria on dev; none of this can change a default). Paired CIs: [tracking](./docs/benchmarks/ingest_tracking_test_omdet_search_vs_ref.json).
+
+| Test | `ref` | `omdet_search` | Delta [95% CI] |
+|---|---|---|---|
+| Recall `L=0` | `0.266` | `0.600` | `+0.333` [`+0.221`, `+0.432`] |
+| Precision `L=0` | `0.588` | `0.672` | `+0.084` [`-0.133`, `+0.289`] |
+| F1 `L=0` | `0.367` | `0.634` | `+0.267` [`+0.130`, `+0.382`] |
+| FP/frame `L=0` | `0.460` | `0.722` | `+0.262` [`-0.269`, `+1.051`] |
+| Recall / F1 `L=3` | `0.206` / `0.290` | `0.537` / `0.573` | `+0.331` [`+0.224`, `+0.423`] / `+0.283` [`+0.161`, `+0.385`] |
+| Absent false boxes/frame (tracks) | `0.049` (`6`) | `0.000` (`0`) | `-0.049` [`-0.107`, `-0.009`] |
+| Moment MRR, `30` test-half queries (in-sample videos) | `0.755` | `0.800` | `+0.045` [`-0.184`, `+0.231`] |
+
+On test the precision penalty seen on dev did not appear; the dev precision delta was `-0.063` and the rule's floor is on dev.
+
+**Unseen classes, report-only** (the `12` excluded sequences, `884` frames, `1586` GT boxes, never run before; bear and bus appeared in earlier demos; vocabulary declared in the rule: `bear, boat, bus, elephant, koala, airplane, rhino, sheep, ball, tractor, train, lizard, person, car, dog`; [paired CIs](./docs/benchmarks/ingest_unseen_tracking_omdet_search_vs_ref.json)):
+
+| `L=0` | `ref` | `omdet_search` | Delta [95% CI] |
+|---|---|---|---|
+| Recall | `0.527` | `0.428` | `-0.099` [`-0.206`, `+0.008`] |
+| Precision | `0.793` | `0.465` | `-0.328` [`-0.491`, `+0.122`] |
+| F1 | `0.633` | `0.445` | `-0.188` [`-0.249`, `-0.018`] |
+
+OmDet-Turbo was better than OWLv2 on the `15` benchmark classes and worse on these twelve, with the same score map and thresholds. `12` videos is small and the intervals are wide, but it argues against reading the dev and test gains as a general detector gain.
+
+**What changed.** Nothing by default: folder ingest still uses OWLv2 with `for_open_vocab_search`, the manifest settings and the index version are unchanged (an OmDet-Turbo index records `"detector": "omdet-turbo"` in its settings, the default records nothing, so existing indexes stay valid). Added: `--grounder omdet-turbo` for `--videos` mode; `timm` as the optional `omdet` extra (`uv sync --extra gpu --extra omdet`); `create_open_vocab_grounder("omdet-turbo")` raises an error that names the extra; folder ingest falls back to OWLv2 with one warning line when `timm` is missing or the pinned weights are neither cached nor downloadable (unit tests in `tests/unit/test_omdet_optional.py`).
+
+> **Not measured.** Paced or multi-stream ingest; a TensorRT build of OmDet-Turbo; videos other than `854x480` DAVIS content for throughput; retrieval that is not in-sample (all `30` indexed videos are dev); real user folders; a union with a different merge rule; thresholds or score-map re-fit for the search profile; `omdet_default` on retrieval; the union on test. Throughput is one machine, one folder, ten videos. The precision floor of the rule is a lower bound because DAVIS annotates foreground objects only; whether `-0.063` on dev matters for search users was not measured beyond the retrieval numbers above.
