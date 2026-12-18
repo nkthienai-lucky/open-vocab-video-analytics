@@ -1,0 +1,128 @@
+{
+  "benchmark": "ground() latency, OmDet-Turbo TensorRT against OWLv2 TensorRT, interleaved",
+  "provenance": {
+    "harness": {
+      "sha": "ed72fedb2646b0188640a68024fb06d0ffeebc64",
+      "dirty": true
+    },
+    "ov_analytics": {
+      "sha": "ed72fedb2646b0188640a68024fb06d0ffeebc64",
+      "dirty": true
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "engine": {
+    "omdet": "omdet_turbo_dyn_fp16.engine",
+    "omdet_sha256": "493845717bcf38d29815c7edd1e30d49bcd9229cfda1f9112691267a1fcd2d2e",
+    "owlv2": "owlv2_vision_fp16.engine",
+    "owlv2_sha256": "c3b18ab6727c9551c267eff0373524f56f94333738e3b3732d4c15ebbc3a1b9d"
+  },
+  "protocol": {
+    "frames": 600,
+    "videos": "slice",
+    "prompts": 15,
+    "score_threshold": 0.18,
+    "repeats": 3,
+    "summary": "median over repeats of the per-repeat percentile",
+    "jpeg_decode": "outside the timed region"
+  },
+  "gpu_idle": false,
+  "gpu_states": [
+    {
+      "utilization_samples": [
+        100,
+        100,
+        99,
+        99,
+        100
+      ],
+      "memory_used_mib": 7164,
+      "other_compute_processes": 4,
+      "idle": false
+    },
+    {
+      "utilization_samples": [
+        99,
+        93,
+        94
+      ],
+      "memory_used_mib": 5787,
+      "other_compute_processes": 4,
+      "idle": false
+    },
+    {
+      "utilization_samples": [
+        100,
+        99,
+        91
+      ],
+      "memory_used_mib": 7356,
+      "other_compute_processes": 4,
+      "idle": false
+    },
+    {
+      "utilization_samples": [
+        99,
+        99,
+        97
+      ],
+      "memory_used_mib": 5960,
+      "other_compute_processes": 4,
+      "idle": false
+    }
+  ],
+  "device_memory_used_mib": {
+    "before_load": 6926,
+    "after_load_and_warmup": 7064
+  },
+  "wall_seconds": 276.1,
+  "summary": {
+    "owlv2_trt_default": {
+      "p50_ms": 76.627,
+      "p95_ms": 199.744,
+      "mean_ms": 118.198
+    },
+    "omdet_turbo_trt": {
+      "p50_ms": 29.286,
+      "p95_ms": 64.056,
+      "mean_ms": 41.51
+    }
+  },
+  "runs": {
+    "owlv2_trt_default": [
+      {
+        "p50_ms": 75.307,
+        "p95_ms": 199.744,
+        "mean_ms": 118.198
+      },
+      {
+        "p50_ms": 76.627,
+        "p95_ms": 127.52,
+        "mean_ms": 83.348
+      },
+      {
+        "p50_ms": 95.648,
+        "p95_ms": 212.021,
+        "mean_ms": 118.673
+      }
+    ],
+    "omdet_turbo_trt": [
+      {
+        "p50_ms": 29.286,
+        "p95_ms": 73.93,
+        "mean_ms": 46.055
+      },
+      {
+        "p50_ms": 27.465,
+        "p95_ms": 45.763,
+        "mean_ms": 29.172
+      },
+      {
+        "p50_ms": 34.0,
+        "p95_ms": 64.056,
+        "mean_ms": 41.51
+      }
+    ]
+  }
+}

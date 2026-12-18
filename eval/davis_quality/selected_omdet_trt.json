@@ -1,0 +1,18 @@
+{
+  "written": "2026-12-18, after the dev and unseen runs; no test run was made, so it froze nothing in advance",
+  "rule": "eval/davis_quality/selection_rule_omdet_trt.json (committed in d049332 before any engine was built)",
+  "selected": null,
+  "verdict": "opt_in_other",
+  "reason": "D2 fails: dev precision delta A1 - R at L=0 is -0.0448, 95% CI [-0.181, +0.095], lower bound below the floor -0.08. D7 fails: unseen-12 F1 delta at L=0 is -0.1673 against a guard of -0.10 (R 0.6384, A1 0.4712). D1, D3 and P1 hold (recall +0.2814 [+0.1319, +0.397]; absent false tracks 0 against 2; parity 96.3% / 98.1%). D4, D5, D6 and T1-T3 were skipped by the rule's early exit and are not established; the GPU was never idle.",
+  "default_change": "none",
+  "engine": {
+    "file": "data/models/omdet_turbo_dyn_fp16.engine",
+    "sha256": "493845717bcf38d29815c7edd1e30d49bcd9229cfda1f9112691267a1fcd2d2e",
+    "model": "omlab/omdet-turbo-swin-tiny-hf",
+    "revision": "0baefcd002897ce30b1f5e840591fe0e7b99d3fb"
+  },
+  "opt_in": [
+    "create_open_vocab_grounder('omdet-turbo-trt')",
+    "ops/demo_server.py --detector omdet-turbo-trt"
+  ]
+}

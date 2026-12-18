@@ -2,11 +2,11 @@
   "benchmark": "OmdetTurboTrtGrounder against the PyTorch OmDetTurboGrounder",
   "provenance": {
     "harness": {
-      "sha": "d0493327d9a643cbb1a302153a15f35234eeb9db",
+      "sha": "d4b0b3d5a5fcd507bebb8054885333c3dd0380fe",
       "dirty": true
     },
     "ov_analytics": {
-      "sha": "d0493327d9a643cbb1a302153a15f35234eeb9db",
+      "sha": "d4b0b3d5a5fcd507bebb8054885333c3dd0380fe",
       "dirty": true
     },
     "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
@@ -117,5 +117,5 @@
       "max_abs_raw_score_diff_matched": 0.0559
     }
   },
-  "wall_seconds": 37.5
+  "wall_seconds": 128.2
 }
