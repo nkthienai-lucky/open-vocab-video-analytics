@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import inspect
 import math
 import re
@@ -799,12 +800,44 @@ class Owlv2Adapter:
         query_mask = reshaped_ids[..., 0] > 0
         return query_embeds, query_mask
 
+    def _text_encoder_revision(self) -> str | None:
+        """Identifies the text tower's weights, for the cache of encoded distractor names.
+
+        The Hub commit hash if the config has one (it has none for a checkpoint loaded from a local
+        directory, where only the weights tell revisions apart), else a digest of the parameters
+        that end the text tower: a different checkpoint changes them, a change of README or config
+        does not.
+        """
+        commit = getattr(getattr(self._model, "config", None), "_commit_hash", None)
+        if commit:
+            return str(commit)
+        owlv2 = getattr(self._model, "owlv2", None)
+        text_model = getattr(owlv2, "text_model", None)
+        parts = [
+            getattr(owlv2, "text_projection", None),
+            getattr(text_model, "final_layer_norm", None),
+            getattr(getattr(text_model, "embeddings", None), "position_embedding", None),
+        ]
+        encoder_layers = getattr(getattr(text_model, "encoder", None), "layers", None)
+        if encoder_layers:
+            parts.append(encoder_layers[-1])
+        digest = hashlib.sha256()
+        found = False
+        for module in parts:
+            if module is None:
+                continue
+            for name, param in module.named_parameters():
+                found = True
+                digest.update(name.encode())
+                digest.update(param.detach().float().cpu().numpy().tobytes())
+        return digest.hexdigest()[:24] if found else None
+
     def _ensure_distractors(self, torch_mod: Any) -> None:
         """Encode the distractor pool, or read it from the per-revision cache. Idempotent."""
         if self._distractor_embeds is not None:
             return
         pool = vc.load_pool(self.competition_pool)
-        revision = getattr(getattr(self._model, "config", None), "_commit_hash", None)
+        revision = self._text_encoder_revision()
         key = vc.embedding_cache_key(
             pool,
             model_id=self.model_id,

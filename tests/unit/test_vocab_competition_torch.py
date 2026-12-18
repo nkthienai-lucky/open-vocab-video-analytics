@@ -68,3 +68,35 @@ def test_a_pipeline_with_every_distractor_masked_keeps_the_box_with_a_bounded_ma
         competitor_max=competitor.float().max(dim=-1).values,
     )
     np.testing.assert_allclose(out[0]["margin"].numpy(), [1000.0, 1000.0])
+
+
+def test_the_revision_of_a_local_checkpoint_is_its_text_weights() -> None:
+    def tower(seed: int) -> Any:
+        torch.manual_seed(seed)
+        layer = torch.nn.Linear(4, 4)
+        return SimpleNamespace(
+            owlv2=SimpleNamespace(
+                text_projection=torch.nn.Linear(4, 4),
+                text_model=SimpleNamespace(
+                    final_layer_norm=torch.nn.LayerNorm(4),
+                    embeddings=SimpleNamespace(position_embedding=torch.nn.Embedding(3, 4)),
+                    encoder=SimpleNamespace(layers=[layer]),
+                ),
+            ),
+            config=SimpleNamespace(_commit_hash=None),
+        )
+
+    adapter: Any = Owlv2Adapter(device="cpu")
+    adapter._model = tower(0)
+    first = adapter._text_encoder_revision()
+    assert first is not None and first == adapter._text_encoder_revision()
+    adapter._model = tower(1)
+    assert adapter._text_encoder_revision() != first
+
+
+def test_a_hub_commit_hash_is_used_as_it_is() -> None:
+    adapter: Any = Owlv2Adapter(device="cpu")
+    adapter._model = SimpleNamespace(config=SimpleNamespace(_commit_hash="abc123"))
+    assert adapter._text_encoder_revision() == "abc123"
+    adapter._model = SimpleNamespace(config=SimpleNamespace(_commit_hash=None))
+    assert adapter._text_encoder_revision() is None
