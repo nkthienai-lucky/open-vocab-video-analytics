@@ -65,6 +65,11 @@
       "dev_verdict_under_the_frozen_rule": "ref stays. omdet_default and omdet_search fail E1 (precision -0.087 and -0.063 vs floor -0.030); union fails E1 (-0.126) and E3 (21.7 frames/s < 0.5 x 50.2). No arm replaces ref.",
       "4": "Union is not run on test: it already fails two frozen criteria on dev. Report-only test runs are ref and omdet_search (tracking lags 0 and 3, absent prompts, and the 30 test-half retrieval queries with the dev threshold). The unseen_extra set is run for the same two arms. None of these can change a default.",
       "5": "bench_davis_tracking gets --vocabulary-json for the unseen_extra vocabulary (declared above); eval/davis_quality/split_unseen.json lists the 12 excluded sequences as 'test'."
+    },
+    {
+      "written": "2026-12-18, after the test, unseen and throughput runs, in review",
+      "6": "The rule names eval/davis_quality/selected_ingest.json as the file that freezes the test arm. No arm replaced ref, so there was nothing to freeze; the file was written afterwards and records that, and the report-only arms. It froze nothing before any test run.",
+      "7": "union_gate had two conditions: complementarity >= 0.03 and the summed per-frame cost still implying at least the E3 floor. The first held (macro mean over videos 0.054, pooled 0.069). The second did not: from the slice numbers, 1/53.37 + 1/36.58 s per frame is 21.7 frames/s, below 0.5 x 53.37 = 26.7. The union should therefore not have been run under the rule as written. Amendment 1 above wrongly said the gate held. The outcome is unchanged (the union failed E1 and E3 on dev)."
     }
   ]
 }

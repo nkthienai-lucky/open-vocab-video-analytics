@@ -496,6 +496,9 @@ def run(
         return 2
 
 
+_FALLBACK_NOTE = "an index built with another detector is rebuilt in full"
+
+
 def resolve_detector(requested: str, *, log: Callable[[str], None] = print) -> str:
     """`requested`, or `"owlv2"` with a one-line warning if OmDet-Turbo cannot run here."""
     if requested not in GROUNDER_CHOICES:
@@ -503,9 +506,43 @@ def resolve_detector(requested: str, *, log: Callable[[str], None] = print) -> s
     if requested == "omdet-turbo":
         reason = omdet_unavailable_reason()
         if reason is not None:
-            log(f"warning: {reason}; indexing with OWLv2 instead")
+            log(f"warning: {reason}; indexing with OWLv2 instead ({_FALLBACK_NOTE})")
             return "owlv2"
     return requested
+
+
+def choose_grounder(
+    requested: str, *, log: Callable[[str], None] = print
+) -> tuple[Owlv2Adapter | OmDetTurboGrounder, Callable[..., PipelineConfig], str]:
+    """The detector, its pipeline profile and its name, falling back to the OWLv2 search profile.
+
+    OmDet-Turbo is loaded here, not when the first video is indexed, so that a missing `timm` or
+    checkpoint, a load failure or CUDA running out of memory is a warning and OWLv2 instead of an
+    error halfway through a folder. OWLv2 itself is still loaded lazily.
+    """
+    detector = resolve_detector(requested, log=log)
+    if detector == "omdet-turbo":
+        omdet = OmDetTurboGrounder()
+        try:
+            log("loading OmDet-Turbo ...")
+            omdet.load()
+        except Exception as exc:
+            omdet.unload()
+            log(
+                f"warning: OmDet-Turbo could not be loaded ({type(exc).__name__}: "
+                f"{str(exc).splitlines()[0][:120]}); indexing with OWLv2 instead ({_FALLBACK_NOTE})"
+            )
+        else:
+            # It reports no objectness, so objectness recovery would admit nothing.
+            return (
+                omdet,
+                functools.partial(
+                    PipelineConfig.for_open_vocab_search,
+                    objectness_recovery=ObjectnessRecoveryConfig(enabled=False),
+                ),
+                "omdet-turbo",
+            )
+    return Owlv2Adapter(), PipelineConfig.for_open_vocab_search, "owlv2"
 
 
 def _index_and_serve(
@@ -517,19 +554,8 @@ def _index_and_serve(
     prompts: Sequence[str],
     detector: str = "owlv2",
 ) -> int:
-    detector = resolve_detector(detector)
+    grounder, make_config, detector = choose_grounder(detector)
     encoder = Siglip2Encoder(batch_size=8)
-    grounder: Owlv2Adapter | OmDetTurboGrounder
-    make_config: Callable[..., PipelineConfig] = PipelineConfig.for_open_vocab_search
-    if detector == "omdet-turbo":
-        grounder = OmDetTurboGrounder()
-        # OmDet-Turbo reports no objectness, so recovery would admit nothing.
-        make_config = functools.partial(
-            PipelineConfig.for_open_vocab_search,
-            objectness_recovery=ObjectnessRecoveryConfig(enabled=False),
-        )
-    else:
-        grounder = Owlv2Adapter()
 
     def _make_grounder() -> Owlv2Adapter | OmDetTurboGrounder:
         print(f"loading {'OmDet-Turbo' if detector == 'omdet-turbo' else 'OWLv2'} ...")
