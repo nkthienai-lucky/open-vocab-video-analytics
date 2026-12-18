@@ -110,6 +110,12 @@ class BatchedGrounderProxy:
         )
         self._thread.start()
 
+    def enable_objectness(self) -> None:
+        """Forward the request to the wrapped grounder, if it can report objectness."""
+        enable = getattr(self._grounder, "enable_objectness", None)
+        if callable(enable):
+            enable()
+
     def start(self) -> None:
         """Start the background coalescing dispatcher thread idempotently."""
         with self._cond:

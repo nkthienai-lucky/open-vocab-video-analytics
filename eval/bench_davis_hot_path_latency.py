@@ -4,9 +4,14 @@ OWLv2 and SigLIP 2 vision run on the committed FP16 engines, like `ops/demo_serv
 configuration processes the same DAVIS frames with synchronous grounding and synchronous embedding,
 so `process_frame` wall time includes everything a frame costs. Frame decoding is excluded.
 Configurations are interleaved inside each repeat to spread thermal and clock drift over both.
+With `--grounder`, every configuration is run with every named OWLv2 engine and adapter setting.
 
     PYTHONPATH=src:. python -m eval.bench_davis_hot_path_latency \
         --config baseline='{}' --out <new.json>
+    PYTHONPATH=src:. python -m eval.bench_davis_hot_path_latency --config default='{}' \
+        --grounder square='{"engine": "owlv2_vision_fp16.engine"}' \
+        --grounder rect8='{"engine": "owlv2_vision_rect_fp16.engine", "rect_margin_rows": 8}' \
+        --out <new.json>
 """
 
 from __future__ import annotations
@@ -23,11 +28,10 @@ import numpy as np
 from cv_edge_sdk.ingest.protocol import VideoFrame
 
 from eval import davis_quality_common as common
-from ov_analytics.adapters.owlv2 import Owlv2Adapter
 from ov_analytics.adapters.siglip2 import Siglip2Encoder
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.pipeline import hot_path
-from ov_analytics.runtime import Siglip2EdgeVisionEncoder, TrtMultiTensorRunner
+from ov_analytics.runtime import Siglip2EdgeVisionEncoder
 
 MODELS = common.REPO_ROOT / "data" / "models"
 
@@ -36,11 +40,18 @@ class _CountingGrounder:
     def __init__(self, inner: Any) -> None:
         self._inner = inner
         self.calls = 0
+        self.call_ms: list[float] = []
         self.estimated_vram_mb = 0
+
+    def enable_objectness(self) -> None:
+        self._inner.enable_objectness()
 
     def ground(self, *args: Any, **kwargs: Any) -> Any:
         self.calls += 1
-        return self._inner.ground(*args, **kwargs)
+        t0 = time.perf_counter()
+        out = self._inner.ground(*args, **kwargs)
+        self.call_ms.append((time.perf_counter() - t0) * 1e3)
+        return out
 
 
 def _parse_config(raw: str) -> tuple[str, dict[str, Any]]:
@@ -59,6 +70,7 @@ def _run_once(
 ) -> dict[str, Any]:
     frame_ms: list[float] = []
     grounder.calls = 0
+    grounder.call_ms = []
     for name in names:
         sequence = common.load_sequence(name)
         frames = [sequence.read_frame(i) for i in range(len(sequence.frame_paths))]
@@ -102,6 +114,8 @@ def _run_once(
         "p95_ms": round(float(np.percentile(arr, 95)), 2),
         "mean_ms": round(float(arr.mean()), 2),
         "fps": round(1000.0 / float(arr.mean()), 2),
+        "ground_call_p50_ms": round(float(np.percentile(grounder.call_ms, 50)), 2),
+        "ground_call_p95_ms": round(float(np.percentile(grounder.call_ms, 95)), 2),
     }
 
 
@@ -117,6 +131,12 @@ def main() -> None:
             "'tracker'; repeat for several configurations"
         ),
     )
+    parser.add_argument(
+        "--grounder",
+        type=_parse_config,
+        action="append",
+        help="name=<JSON with 'engine' and Owlv2Adapter keyword arguments>; repeatable",
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
@@ -126,11 +146,12 @@ def main() -> None:
     cv2.setNumThreads(1)
     names = sorted(common.load_split()["dev"])
     vocabulary = tuple(common.load_queries()["index_vocabulary"])
-    owl_runner = TrtMultiTensorRunner(
-        MODELS / "owlv2_vision_fp16.engine", backend_name="trt_fp16", strict_meta=True
-    )
-    owl = Owlv2Adapter(vision_runner=owl_runner)
-    owl.load()
+    grounder_specs = args.grounder or [("", {"engine": "owlv2_vision_fp16.engine"})]
+    grounders: dict[str, _CountingGrounder] = {}
+    for grounder_name, spec in grounder_specs:
+        owl = common.owlv2_grounder(device="cuda:0", **spec)
+        owl.load()
+        grounders[grounder_name] = _CountingGrounder(owl)
     text_encoder = Siglip2Encoder(device="cpu", batch_size=8, estimated_vram_mb=0)
     text_encoder.load()
     encoder = Siglip2EdgeVisionEncoder(
@@ -144,16 +165,21 @@ def main() -> None:
         text_encoder=text_encoder,
     )
     encoder.load()
-    grounder = _CountingGrounder(owl)
-
     warmup = common.load_sequence(names[0]).read_frame(0)
     for _ in range(5):
-        owl.ground(warmup, vocabulary, score_threshold=0.18)
+        for counting in grounders.values():
+            counting.ground(warmup, vocabulary, score_threshold=0.18)
         encoder.encode_crops([warmup[:224, :224]])
 
-    runs: dict[str, list[dict[str, Any]]] = {name: [] for name, _ in args.config}
+    arms = [
+        (f"{g}/{c}" if g else c, grounders[g], overrides)
+        for g, _ in grounder_specs
+        for c, overrides in args.config
+    ]
+    runs: dict[str, list[dict[str, Any]]] = {name: [] for name, _, _ in arms}
     for repeat in range(args.repeats):
-        for name, overrides in args.config:
+        shift = repeat % len(arms)
+        for name, grounder, overrides in arms[shift:] + arms[:shift]:
             result = _run_once(names, overrides, grounder, encoder, vocabulary)
             runs[name].append(result)
             print(f"repeat {repeat} {name}: {json.dumps(result)}", flush=True)
@@ -161,7 +187,15 @@ def main() -> None:
     summary = {
         name: {
             key: round(statistics.median(r[key] for r in results), 4)
-            for key in ("grounding_calls_per_frame", "p50_ms", "p95_ms", "mean_ms", "fps")
+            for key in (
+                "grounding_calls_per_frame",
+                "p50_ms",
+                "p95_ms",
+                "mean_ms",
+                "fps",
+                "ground_call_p50_ms",
+                "ground_call_p95_ms",
+            )
         }
         for name, results in runs.items()
     }
@@ -176,6 +210,7 @@ def main() -> None:
             "repeats": args.repeats,
             "summary": "median over repeats",
             "configs": {name: overrides for name, overrides in args.config},
+            "grounders": dict(grounder_specs),
         },
         "summary": summary,
         "runs": runs,

@@ -7,12 +7,13 @@ import inspect
 import math
 import re
 import threading
+import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -25,6 +26,7 @@ from cv_edge_sdk.inference.runner import (
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import get_logger
 
+from ov_analytics.adapters.owlv2_fast import Owlv2GraphExecutor
 from ov_analytics.errors import ov_error
 from ov_analytics.runtime import BaseMultiTensorRunner, VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection
@@ -462,6 +464,11 @@ class Owlv2Adapter:
         enable_prompt_ensembling: bool = True,
         use_fast_preprocess: bool = True,
         strip_leading_article: bool = False,
+        compute_objectness: bool = False,
+        fast_path: bool = True,
+        box_precision: Literal["model", "fp32"] = "model",
+        rect_margin_rows: int = 0,
+        cuda_graph: bool = False,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -481,6 +488,26 @@ class Owlv2Adapter:
             same_class_nested_area_ratio,
             cross_class_area_ratio_max,
         )
+        if box_precision not in ("model", "fp32"):
+            raise ValueError(f"box_precision must be 'model' or 'fp32', got {box_precision!r}")
+        if box_precision == "fp32" and not fast_path:
+            raise ValueError("box_precision='fp32' is implemented by the fast path only")
+        if (
+            isinstance(rect_margin_rows, bool)
+            or not isinstance(rect_margin_rows, int)
+            or rect_margin_rows < 0
+        ):
+            raise ValueError(f"rect_margin_rows must be strict int >= 0, got {rect_margin_rows!r}")
+        # Only read with a variable-height engine, see `export_owlv2_rect_vision_onnx`.
+        self.rect_margin_rows = rect_margin_rows
+        if cuda_graph and not fast_path:
+            raise ValueError("cuda_graph=True needs fast_path=True")
+        self.fast_path = bool(fast_path)
+        # Off by default: see the note on capture and other threads in `owlv2_fast.py`.
+        self.cuda_graph = bool(cuda_graph)
+        self.box_precision = box_precision
+        self._fast_executor: Owlv2GraphExecutor | None = None
+        self._fast_path_failed = False
         self.model_id = model_id
         self.device = device
         self.max_prompts_per_call = max_prompts_per_call
@@ -500,6 +527,8 @@ class Owlv2Adapter:
         # Templates already contain an article, so "a car" is otherwise encoded as
         # "a photo of a a car". Detection labels keep the prompt exactly as given.
         self.strip_leading_article = bool(strip_leading_article)
+        # The objectness head costs a forward pass and only objectness recovery reads it.
+        self.compute_objectness = bool(compute_objectness)
         self._truncation_warned: set[str] = set()
         self._lock = threading.RLock()
         self._processor: Any = None
@@ -518,6 +547,14 @@ class Owlv2Adapter:
                 self.unload,
                 key=f"Owlv2Adapter:{id(self)}",
             )
+
+    def enable_objectness(self) -> None:
+        """Report each box's objectness from now on.
+
+        Called by every pipeline that has objectness recovery enabled. There is no way to switch
+        it off again, because one adapter may serve several pipelines.
+        """
+        self.compute_objectness = True
 
     @property
     def is_loaded(self) -> bool:
@@ -614,6 +651,9 @@ class Owlv2Adapter:
     def unload(self) -> None:
         """Release model weights, clear cached prompt embeddings, and clear CUDA cache."""
         with self._lock:
+            if self._fast_executor is not None:
+                self._fast_executor.close()
+                self._fast_executor = None
             self._model = None
             self._processor = None
             self._post_fn = None
@@ -828,15 +868,40 @@ class Owlv2Adapter:
         frame_wh: tuple[int, int],
         out_detections: list[OpenVocabDetection],
     ) -> None:
-        w, h = frame_wh
         boxes = res_item["boxes"].detach().float().cpu().numpy()
         scores = res_item["scores"].detach().float().cpu().numpy()
         raw_labels = res_item.get("text_labels", res_item.get("labels", []))
         objectness_t = res_item.get("objectness")
+        self._append_detections(
+            boxes,
+            scores,
+            raw_labels,
+            None if objectness_t is None else objectness_t.detach().float().cpu().numpy(),
+            chunk=chunk,
+            chunk_start=chunk_start,
+            score_threshold=score_threshold,
+            frame_wh=frame_wh,
+            out_detections=out_detections,
+        )
+
+    @staticmethod
+    def _append_detections(
+        boxes: Any,
+        scores: Any,
+        raw_labels: Any,
+        objectness_values: Any | None,
+        *,
+        chunk: list[str],
+        chunk_start: int,
+        score_threshold: float,
+        frame_wh: tuple[int, int],
+        out_detections: list[OpenVocabDetection],
+    ) -> None:
+        w, h = frame_wh
         objectness: list[float | None] = (
             [None] * len(scores)
-            if objectness_t is None
-            else [float(v) for v in objectness_t.detach().float().cpu().numpy()]
+            if objectness_values is None
+            else [float(v) for v in objectness_values]
         )
 
         for box, score_val, raw_lbl, obj_val in zip(
@@ -966,6 +1031,108 @@ class Owlv2Adapter:
             )
         return image_feats, pred_boxes
 
+    def _infer_one_fast_locked(
+        self,
+        frame_bgr: np.ndarray,
+        chunk: list[str],
+        *,
+        score_threshold: float,
+        torch_mod: Any,
+    ) -> list[OpenVocabDetection] | None:
+        """One frame through `Owlv2GraphExecutor`, or `None` to use the ordinary path."""
+        if (
+            not self.fast_path
+            or self._fast_path_failed
+            or not self.use_fast_preprocess
+            or getattr(self._vision_runner, "_engine", None) is None
+            or not self.device.startswith("cuda")
+            or not torch_mod.cuda.is_available()
+            or not hasattr(self._processor, "image_processor")
+        ):
+            return None
+
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        query_embeds, query_mask = self._get_cached_text_features(chunk)
+        if self._cuda_mean_std is None:
+            self._cuda_mean_std = (
+                torch_mod.tensor(
+                    _OWLV2_MEAN.reshape(1, 3, 1, 1), device=self.device, dtype=torch_mod.float32
+                ),
+                torch_mod.tensor(
+                    _OWLV2_STD.reshape(1, 3, 1, 1), device=self.device, dtype=torch_mod.float32
+                ),
+            )
+        pixel_values = _preprocess_owlv2_bgr_to_cuda_tensor(
+            frame_bgr,
+            self._vision_input_hw((h, w)),
+            device=self.device,
+            torch_mod=torch_mod,
+            mean_t=self._cuda_mean_std[0],
+            std_t=self._cuda_mean_std[1],
+        )
+        try:
+            if self._fast_executor is None:
+                compute_dtype = self._model_dtype or torch_mod.float32
+                self._fast_executor = Owlv2GraphExecutor(
+                    torch_mod=torch_mod,
+                    runner=self._vision_runner,
+                    model=self._model,
+                    device=self.device,
+                    compute_dtype=compute_dtype,
+                    box_dtype=(
+                        torch_mod.float32 if self.box_precision == "fp32" else compute_dtype
+                    ),
+                    use_cuda_graph=self.cuda_graph,
+                )
+            out = self._fast_executor.run(
+                pixel_values,
+                query_embeds,
+                query_mask,
+                frame_hw=(h, w),
+                score_threshold=score_threshold,
+                with_objectness=self.compute_objectness
+                and getattr(self._model, "objectness_predictor", None) is not None,
+            )
+        except Exception as exc:
+            if _is_cuda_oom(exc):
+                raise
+            get_logger("owlv2").warning(
+                f"OWLv2 single-copy path failed ({exc}); using the ordinary TensorRT path"
+            )
+            self._fast_path_failed = True
+            if self._fast_executor is not None:
+                self._fast_executor.close()
+                self._fast_executor = None
+            return None
+
+        detections: list[OpenVocabDetection] = []
+        self._append_detections(
+            out.boxes_xyxy,
+            out.scores,
+            [chunk[i] for i in out.prompt_indices],
+            out.objectness,
+            chunk=chunk,
+            chunk_start=0,
+            score_threshold=score_threshold,
+            frame_wh=(w, h),
+            out_detections=detections,
+        )
+        return detections
+
+    def _vision_input_hw(self, frame_hw: tuple[int, int]) -> tuple[int, int]:
+        """Height and width of the tensor the vision backend is given for this frame."""
+        meta = getattr(self._vision_runner, "_meta", None)
+        rect = meta.get("owlv2_rect") if isinstance(meta, dict) else None
+        if not isinstance(rect, dict):
+            return self._extract_target_hw()
+        rows = owlv2_rect_rows(
+            frame_hw,
+            margin_rows=self.rect_margin_rows,
+            min_rows=int(rect["min_rows"]),
+            max_rows=int(rect["max_rows"]),
+        )
+        return (rows * _OWLV2_PATCH_PX, _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX)
+
     def _infer_one_locked(
         self,
         frame_bgr: np.ndarray,
@@ -980,6 +1147,13 @@ class Owlv2Adapter:
         pil_image_cls: Any,
     ) -> list[OpenVocabDetection]:
         h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        if supports_decoupled and len(valid_prompts) <= self.max_prompts_per_call:
+            fast_detections = self._infer_one_fast_locked(
+                frame_bgr, valid_prompts, score_threshold=score_threshold, torch_mod=torch_mod
+            )
+            if fast_detections is not None:
+                return self._filter_and_nms(fast_detections, (w, h))
+
         detections: list[OpenVocabDetection] = []
         target_sizes = torch_mod.tensor([[h, w]], device=self.device)
         use_fast = (
@@ -1015,7 +1189,7 @@ class Owlv2Adapter:
                 mean_gpu, std_gpu = self._cuda_mean_std
                 pv_gpu_pre = _preprocess_owlv2_bgr_to_cuda_tensor(
                     frame_bgr,
-                    self._extract_target_hw(),
+                    self._vision_input_hw((h, w)),
                     device=self.device,
                     torch_mod=torch_mod,
                     mean_t=mean_gpu,
@@ -1070,7 +1244,12 @@ class Owlv2Adapter:
             results = post_fn(outputs=outputs, **post_kwargs)
             if not results:
                 continue
-            if supports_decoupled and image_feats is not None and pred_boxes is not None:
+            if (
+                self.compute_objectness
+                and supports_decoupled
+                and image_feats is not None
+                and pred_boxes is not None
+            ):
                 results = self._with_objectness(
                     results,
                     image_feats=image_feats,
@@ -1087,9 +1266,14 @@ class Owlv2Adapter:
                 out_detections=detections,
             )
 
+        return self._filter_and_nms(detections, (w, h))
+
+    def _filter_and_nms(
+        self, detections: list[OpenVocabDetection], frame_wh: tuple[int, int]
+    ) -> list[OpenVocabDetection]:
         return filter_and_nms_detections(
             detections,
-            (w, h),
+            frame_wh,
             iou_nms=self.iou_nms,
             class_agnostic_nms_iou=self.class_agnostic_nms_iou,
             min_box_area_px=self.min_box_area_px,
@@ -1202,13 +1386,14 @@ class Owlv2Adapter:
             results = post_fn(outputs=outputs, **post_kwargs)
             if not results:
                 continue
-            results = self._with_objectness(
-                results,
-                image_feats=image_feats,
-                logits=pred_logits,
-                score_threshold=score_threshold,
-                torch_mod=torch_mod,
-            )
+            if self.compute_objectness:
+                results = self._with_objectness(
+                    results,
+                    image_feats=image_feats,
+                    logits=pred_logits,
+                    score_threshold=score_threshold,
+                    torch_mod=torch_mod,
+                )
             for b_idx in range(min(batch_sz, len(results))):
                 h_b, w_b = hw_list[b_idx]
                 self._append_post_result_detections(
@@ -1404,7 +1589,10 @@ class Owlv2Adapter:
                 pv_np: np.ndarray | None = None
                 if use_cuda:
                     pv_gpu_pre = _preprocess_owlv2_bgr_to_cuda_tensor(
-                        frame_bgr, self._extract_target_hw(), device=self.device, torch_mod=torch
+                        frame_bgr,
+                        self._vision_input_hw((h, w)),
+                        device=self.device,
+                        torch_mod=torch,
                     )
                 else:
                     pv_np = _preprocess_owlv2_bgr_to_nchw(frame_bgr, self._extract_target_hw())
@@ -1693,3 +1881,467 @@ def build_owlv2_trt_engine(
     )
     write_sidecar_meta(dst_engine, meta)
     return dst_engine
+
+
+class CudaProbe:
+    """Device timing helpers for the benchmarks in `eval/`, which may not import torch."""
+
+    def __init__(self, device: str = "cuda:0") -> None:
+        import torch
+
+        self._torch = torch
+        self.device = device
+        self.device_name = str(torch.cuda.get_device_name(device))
+        self.torch_version = str(torch.__version__)
+
+    def synchronize(self) -> None:
+        self._torch.cuda.synchronize(self.device)
+
+    def reset_peak_memory(self) -> None:
+        self._torch.cuda.reset_peak_memory_stats(self.device)
+
+    def peak_memory_mb(self) -> float:
+        return float(self._torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0))
+
+    def used_device_memory_mb(self) -> float:
+        """Device-wide memory in use, which includes TensorRT allocations torch cannot see."""
+        free, total = self._torch.cuda.mem_get_info(self.device)
+        return float((total - free) / (1024.0 * 1024.0))
+
+    def with_open_capture(self, fn: Callable[[], Any]) -> dict[str, Any]:
+        """Run `fn` while another thread holds a `thread_local` CUDA-graph capture open.
+
+        Reports whether that thread's capture completed and replayed correctly, and what either
+        side raised. A broken capture can leave torch unusable, so call this once per process.
+        """
+        torch = self._torch
+        opened, release = threading.Event(), threading.Event()
+        report: dict[str, Any] = {
+            "other_thread_capture_survived": False,
+            "other_thread_error": None,
+            "calling_thread_error": None,
+        }
+
+        def capture() -> None:
+            try:
+                stream = torch.cuda.Stream(device=self.device)
+                ones = torch.ones((256, 256), device=self.device)
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        _ = ones @ ones
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                    product = ones @ ones
+                    opened.set()
+                    release.wait(timeout=120.0)
+                    product = product + 1.0
+                graph.replay()
+                stream.synchronize()
+                report["other_thread_capture_survived"] = bool((product == 257.0).all().item())
+            except Exception as exc:
+                report["other_thread_error"] = repr(exc)[:400]
+            finally:
+                opened.set()
+
+        thread = threading.Thread(target=capture)
+        thread.start()
+        opened.wait(timeout=120.0)
+        try:
+            fn()
+        except Exception as exc:
+            report["calling_thread_error"] = repr(exc)[:400]
+        finally:
+            release.set()
+            thread.join()
+        return report
+
+    def upload(self, array: np.ndarray) -> None:
+        self._torch.from_numpy(array).to(self.device)
+
+    def implicit_sync_count(self, fn: Callable[[], Any]) -> int:
+        """Number of torch operations in `fn` that block the host on the device."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self._torch.cuda.set_sync_debug_mode("warn")
+            try:
+                fn()
+            finally:
+                self._torch.cuda.set_sync_debug_mode("default")
+        return sum("synchroniz" in str(w.message).lower() for w in caught)
+
+    def engine_execute_ms(
+        self,
+        runner: Any,
+        input_shape: tuple[int, ...],
+        *,
+        iters: int = 100,
+        warmup: int = 10,
+    ) -> list[float]:
+        """GPU time of `execute_async_v3` alone on a random input, from CUDA events."""
+        torch = self._torch
+        with runner._lock:
+            stream = torch.cuda.Stream(device=self.device)
+            ctx = runner._context
+            name_in = runner.input_names[0]
+            pixels = torch.randn(*input_shape, device=self.device)
+            ctx.set_input_shape(name_in, input_shape)
+            ctx.set_tensor_address(name_in, pixels.data_ptr())
+            outputs = {
+                name: torch.empty(
+                    tuple(ctx.get_tensor_shape(name)),
+                    dtype=runner._output_dtypes[name],
+                    device=self.device,
+                )
+                for name in runner.output_names
+            }
+            for name, tensor in outputs.items():
+                ctx.set_tensor_address(name, tensor.data_ptr())
+            torch.cuda.synchronize(self.device)
+            times: list[float] = []
+            for i in range(iters + warmup):
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                with torch.cuda.stream(stream):
+                    start.record()
+                    ctx.execute_async_v3(stream.cuda_stream)
+                    end.record()
+                stream.synchronize()
+                if i >= warmup:
+                    times.append(float(start.elapsed_time(end)))
+            runner._last_input_shapes.clear()
+        return times
+
+
+def open_owlv2_vision_runner(engine_path: Path | str) -> BaseMultiTensorRunner:
+    """Open a TensorRT vision engine for `Owlv2Adapter(vision_runner=...)`."""
+    from ov_analytics.runtime import TrtMultiTensorRunner
+
+    return TrtMultiTensorRunner(Path(engine_path), backend_name="trt_fp16", strict_meta=True)
+
+
+_OWLV2_PATCH_PX = 16
+_OWLV2_GRID_SIDE = 60
+
+
+def owlv2_rect_rows(
+    frame_hw: tuple[int, int],
+    *,
+    margin_rows: int,
+    min_rows: int,
+    max_rows: int = _OWLV2_GRID_SIDE,
+) -> int:
+    """Patch rows a frame needs on a variable-height engine.
+
+    OWLv2 pads the bottom of a landscape frame with gray up to a square. This is the number of
+    patch rows that hold image pixels, plus `margin_rows` rows of that padding.
+    """
+    h, w = frame_hw
+    if h >= w:
+        return max_rows
+    side_px = _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX
+    content_px = max(1, int(round(h * side_px / w)))
+    rows = -(-content_px // _OWLV2_PATCH_PX) + int(margin_rows)
+    return max(min_rows, min(max_rows, rows))
+
+
+def export_owlv2_rect_vision_onnx(
+    onnx_path: Path | str,
+    *,
+    model_id: str = DEFAULT_OWLV2_MODEL,
+    opset: int = 17,
+    device: str = "cpu",
+    min_rows: int = 16,
+) -> Path:
+    """Export OWLv2 vision + box head with a variable number of patch rows.
+
+    Input is `(1, 3, 16 * rows, 960)`. Position embeddings and box biases are the first `rows`
+    rows of the 60x60 grid the checkpoint was trained on, so box outputs stay normalised to the
+    full square and need no other post-processing. At 60 rows this is the square model.
+    """
+    if not 1 <= min_rows <= _OWLV2_GRID_SIDE:
+        raise ValueError(f"min_rows must be in [1, {_OWLV2_GRID_SIDE}], got {min_rows!r}")
+
+    import onnx
+    import torch
+    import torch.nn as nn
+    from transformers import AutoModelForZeroShotObjectDetection
+
+    out_path = Path(onnx_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    target_device = device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu"
+    try:
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id, local_files_only=True)
+    except OSError:
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(model_id)
+    model = model.to(target_device).float().eval()
+
+    class _Owlv2RectVisionBoxWrapper(nn.Module):  # type: ignore[misc]
+        def __init__(self, inner: Any) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, pixel_values: Any) -> tuple[Any, Any]:
+            vision = self.inner.owlv2.vision_model
+            emb = vision.embeddings
+            patches = emb.patch_embedding(pixel_values).flatten(2).transpose(1, 2)
+            tokens = patches.shape[1]
+            cls = emb.class_embedding.expand(patches.shape[0], 1, -1)
+            hidden = torch.cat([cls, patches], dim=1)
+            hidden = hidden + emb.position_embedding.weight[: tokens + 1].unsqueeze(0)
+            encoded = vision.encoder(inputs_embeds=vision.pre_layernorm(hidden))[0]
+            embeds = vision.post_layernorm(encoded)
+            feats = self.inner.layer_norm(embeds[:, 1:, :] * embeds[:, :1, :])
+            boxes = torch.sigmoid(self.inner.box_head(feats) + self.inner.box_bias[:tokens])
+            return feats, boxes
+
+    wrapper = _Owlv2RectVisionBoxWrapper(model).eval()
+    side_px = _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX
+    try:
+        dummy = torch.randn(1, 3, 34 * _OWLV2_PATCH_PX, side_px, device=target_device)
+        with torch.inference_mode():
+            torch.onnx.export(
+                wrapper,
+                (dummy,),
+                str(out_path),
+                input_names=["pixel_values"],
+                output_names=["image_feats", "pred_boxes"],
+                dynamic_axes={
+                    "pixel_values": {2: "height"},
+                    "image_feats": {1: "tokens"},
+                    "pred_boxes": {1: "tokens"},
+                },
+                opset_version=int(opset),
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        loaded_model = onnx.load_model(str(out_path), load_external_data=True)
+        onnx.save_model(loaded_model, str(out_path), save_as_external_data=False)
+        for ext_file in out_path.parent.glob(f"{out_path.name}.data*"):
+            ext_file.unlink(missing_ok=True)
+        vision_params = sum(p.numel() for p in model.owlv2.vision_model.parameters())
+    finally:
+        del wrapper, model
+        gc.collect()
+        if target_device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    meta = build_sidecar_meta(
+        precision="fp32",
+        onnx_sha256=sha256_file(out_path),
+        param_count=int(vision_params),
+        imgsz_hw=(side_px, side_px),
+        input_name="pixel_values",
+        output_names=("image_feats", "pred_boxes"),
+        input_shapes={
+            "min": (1, 3, min_rows * _OWLV2_PATCH_PX, side_px),
+            "opt": (1, 3, 34 * _OWLV2_PATCH_PX, side_px),
+            "max": (1, 3, side_px, side_px),
+        },
+    )
+    meta["owlv2_rect"] = {"min_rows": int(min_rows), "max_rows": _OWLV2_GRID_SIDE}
+    write_sidecar_meta(out_path, meta)
+    return out_path
+
+
+def build_owlv2_rect_trt_engine(
+    onnx_path: Path | str,
+    engine_path: Path | str,
+    *,
+    opt_rows: int = 34,
+    workspace_mb: int = 2048,
+    quantization: Literal["none", "int8", "fp8"] = "none",
+) -> Path:
+    """Compile a variable-height engine from `export_owlv2_rect_vision_onnx` output.
+
+    FP16, plus INT8 or FP8 kernels where the graph has Q/DQ nodes for them when `quantization`
+    matches what `quantize_owlv2_mlp_onnx` was called with.
+    """
+    src_onnx = Path(onnx_path)
+    dst_engine = Path(engine_path)
+    if not src_onnx.is_file():
+        raise ov_error("CV_MODEL_001", f"Missing OWLv2 ONNX file: {src_onnx}")
+    onnx_meta = read_sidecar_meta(src_onnx)
+    rect = onnx_meta.get("owlv2_rect") if isinstance(onnx_meta, dict) else None
+    if not isinstance(rect, dict):
+        raise ov_error("CV_MODEL_002", f"{src_onnx} is not a variable-height OWLv2 export")
+    min_rows, max_rows = int(rect["min_rows"]), int(rect["max_rows"])
+    if not min_rows <= opt_rows <= max_rows:
+        raise ValueError(f"opt_rows must be in [{min_rows}, {max_rows}], got {opt_rows!r}")
+
+    import tensorrt as trt
+    import torch
+    from cv_edge_sdk.inference.trt import get_trt_logger
+
+    logger = get_trt_logger()
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    parser = trt.OnnxParser(network, logger)
+    if not parser.parse_from_file(str(src_onnx)):
+        msgs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
+        raise ov_error("CV_MODEL_002", f"TRT ONNX parse failed for {src_onnx}: {msgs}")
+
+    config = builder.create_builder_config()
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(workspace_mb) * 1024 * 1024)
+    config.set_flag(trt.BuilderFlag.FP16)
+    if quantization == "int8":
+        config.set_flag(trt.BuilderFlag.INT8)
+    elif quantization == "fp8":
+        config.set_flag(trt.BuilderFlag.FP8)
+    side_px = _OWLV2_GRID_SIDE * _OWLV2_PATCH_PX
+    shapes = [(1, 3, rows * _OWLV2_PATCH_PX, side_px) for rows in (min_rows, opt_rows, max_rows)]
+    profile = builder.create_optimization_profile()
+    profile.set_shape("pixel_values", *shapes)
+    config.add_optimization_profile(profile)
+
+    serialized = builder.build_serialized_network(network, config)
+    if serialized is None:
+        raise ov_error("CV_MODEL_002", f"TensorRT build failed for {src_onnx}")
+    dst_engine.parent.mkdir(parents=True, exist_ok=True)
+    dst_engine.write_bytes(bytes(serialized))
+
+    cc = torch.cuda.get_device_capability(0)
+    meta = build_sidecar_meta(
+        precision="fp16" if quantization == "none" else quantization,
+        engine_sha256=sha256_file(dst_engine),
+        onnx_sha256=sha256_file(src_onnx),
+        param_count=int(onnx_meta.get("param_count") or 0),
+        imgsz_hw=(side_px, side_px),
+        input_name="pixel_values",
+        output_names=("image_feats", "pred_boxes"),
+        input_shapes={"min": shapes[0], "opt": shapes[1], "max": shapes[2]},
+        sm_capability=f"sm_{cc[0]}{cc[1]}",
+        trt_version=str(trt.__version__),
+    )
+    meta["owlv2_rect"] = {"min_rows": min_rows, "max_rows": max_rows}
+    write_sidecar_meta(dst_engine, meta)
+    return dst_engine
+
+
+def quantize_owlv2_mlp_onnx(
+    src_onnx: Path | str,
+    dst_onnx: Path | str,
+    *,
+    precision: Literal["int8", "fp8"],
+    calibration_frames_bgr: Sequence[np.ndarray],
+) -> Path:
+    """Insert Q/DQ nodes around the 24 MLP matmuls of a variable-height OWLv2 export.
+
+    Activations are quantised per tensor with the largest 99.99th percentile of their magnitude
+    over the calibration frames. Weights are quantised per output channel for INT8 and per tensor
+    for FP8. Attention, the patch embedding and the box head stay in floating point.
+    """
+    if precision not in ("int8", "fp8"):
+        raise ValueError(f"precision must be 'int8' or 'fp8', got {precision!r}")
+    if not calibration_frames_bgr:
+        raise ValueError("calibration_frames_bgr must not be empty")
+
+    import onnx
+    import onnxruntime as ort
+    import torch
+    from onnx import TensorProto, helper, numpy_helper
+
+    meta = dict(read_sidecar_meta(Path(src_onnx)))
+    model = onnx.load_model(str(src_onnx))
+    graph = model.graph
+    weights = {init.name: init for init in graph.initializer}
+    targets = [
+        node
+        for node in graph.node
+        if node.op_type == "MatMul"
+        and node.input[1] in weights
+        and tuple(weights[node.input[1]].dims) in {(768, 3072), (3072, 768)}
+    ]
+    if not targets:
+        raise ov_error("CV_MODEL_002", f"No OWLv2 MLP matmuls found in {src_onnx}")
+
+    activations = sorted({node.input[0] for node in targets})
+    probe = onnx.load_model(str(src_onnx))
+    probe.graph.output.extend(
+        helper.make_tensor_value_info(name, TensorProto.FLOAT, None) for name in activations
+    )
+    if hasattr(ort, "preload_dlls"):
+        ort.preload_dlls()
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.log_severity_level = 3
+    session = ort.InferenceSession(
+        probe.SerializeToString(),
+        options,
+        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    amax = dict.fromkeys(activations, 0.0)
+    for frame in calibration_frames_bgr:
+        rows = owlv2_rect_rows(frame.shape[:2], margin_rows=0, min_rows=16)
+        pixels = _preprocess_owlv2_bgr_to_cuda_tensor(
+            frame, (rows * _OWLV2_PATCH_PX, 960), device="cpu", torch_mod=torch
+        ).numpy()
+        values = session.run(activations, {"pixel_values": pixels})
+        for name, value in zip(activations, values, strict=True):
+            amax[name] = max(amax[name], float(np.percentile(np.abs(value), 99.99)))
+    del session, probe
+
+    int8 = precision == "int8"
+    qmax = 127.0 if int8 else 448.0
+    zero_type = TensorProto.INT8 if int8 else TensorProto.FLOAT8E4M3FN
+    pending: dict[str, Any] = {}
+
+    def qdq(source: str, scale: np.ndarray, tag: str, axis: int | None = None) -> str:
+        shape, count = list(scale.shape), int(scale.size)
+        flat = scale.reshape(-1).astype(np.float32).tolist()
+        zeros = (
+            helper.make_tensor(f"{tag}_zero", zero_type, shape, [0] * count)
+            if int8
+            else helper.make_tensor(f"{tag}_zero", zero_type, shape, bytes(count), raw=True)
+        )
+        graph.initializer.extend(
+            [helper.make_tensor(f"{tag}_scale", TensorProto.FLOAT, shape, flat), zeros]
+        )
+        extra: dict[str, Any] = {} if axis is None else {"axis": axis}
+        params = [f"{tag}_scale", f"{tag}_zero"]
+        quant = helper.make_node("QuantizeLinear", [source, *params], [f"{tag}_q"], **extra)
+        dequant = helper.make_node(
+            "DequantizeLinear", [f"{tag}_q", *params], [f"{tag}_dq"], **extra
+        )
+        pending[f"{tag}_q"] = quant
+        pending[f"{tag}_dq"] = dequant
+        return f"{tag}_dq"
+
+    for idx, node in enumerate(targets):
+        weight = numpy_helper.to_array(weights[node.input[1]])
+        act_scale = np.asarray(amax[node.input[0]] / qmax)
+        node.input[0] = qdq(node.input[0], act_scale, f"mlp{idx}_act")
+        node.input[1] = (
+            qdq(node.input[1], np.abs(weight).max(axis=0) / qmax, f"mlp{idx}_weight", axis=1)
+            if int8
+            else qdq(node.input[1], np.asarray(np.abs(weight).max() / qmax), f"mlp{idx}_weight")
+        )
+
+    ordered: list[Any] = []
+
+    def emit(tensor: str) -> None:
+        node = pending.pop(tensor, None)
+        if node is None:
+            return
+        for source in node.input:
+            emit(source)
+        ordered.append(node)
+
+    for node in list(graph.node):
+        for source in node.input:
+            emit(source)
+        ordered.append(node)
+    del graph.node[:]
+    graph.node.extend(ordered)
+    if not int8:
+        for opset in model.opset_import:
+            if opset.domain in ("", "ai.onnx"):
+                opset.version = 19
+        model.ir_version = max(model.ir_version, 9)
+
+    out_path = Path(dst_onnx)
+    onnx.save_model(model, str(out_path))
+    meta["precision"] = precision
+    meta["onnx_sha256"] = sha256_file(out_path)
+    write_sidecar_meta(out_path, meta)
+    return out_path

@@ -1,0 +1,240 @@
+{
+  "benchmark": "HotPathPipeline per-frame latency, OWLv2 + SigLIP 2 vision on TRT FP16",
+  "provenance": {
+    "harness": {
+      "sha": "866dc3f4fb82bebe4a53a18301a177e335d0b1c5",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "866dc3f4fb82bebe4a53a18301a177e335d0b1c5",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "sequences": [
+      "bike-packing",
+      "bmx-trees",
+      "breakdance",
+      "camel",
+      "goat",
+      "gold-fish",
+      "horsejump-high",
+      "india",
+      "judo",
+      "kite-surf",
+      "lab-coat",
+      "mbike-trick",
+      "motocross-jump",
+      "scooter-black",
+      "shooting"
+    ],
+    "frames": "all frames of the 15 dev sequences of split.json, preloaded",
+    "grounding": "synchronous",
+    "embedding": "synchronous",
+    "repeats": 3,
+    "summary": "median over repeats",
+    "configs": {
+      "default": {}
+    },
+    "grounders": {
+      "unoptimized": {
+        "engine": "owlv2_vision_fp16.engine",
+        "fast_path": false
+      },
+      "square_default": {
+        "engine": "owlv2_vision_fp16.engine"
+      },
+      "rect8_default": {
+        "engine": "owlv2_vision_rect_fp16.engine",
+        "rect_margin_rows": 8
+      },
+      "rect8_cuda_graph": {
+        "engine": "owlv2_vision_rect_fp16.engine",
+        "rect_margin_rows": 8,
+        "cuda_graph": true
+      }
+    }
+  },
+  "summary": {
+    "unoptimized/default": {
+      "grounding_calls_per_frame": 0.2607,
+      "p50_ms": 5.56,
+      "p95_ms": 32.98,
+      "mean_ms": 11.94,
+      "fps": 83.78,
+      "ground_call_p50_ms": 23.78,
+      "ground_call_p95_ms": 25.43
+    },
+    "square_default/default": {
+      "grounding_calls_per_frame": 0.2607,
+      "p50_ms": 5.53,
+      "p95_ms": 31.18,
+      "mean_ms": 11.46,
+      "fps": 87.23,
+      "ground_call_p50_ms": 22.0,
+      "ground_call_p95_ms": 23.78
+    },
+    "rect8_default/default": {
+      "grounding_calls_per_frame": 0.2607,
+      "p50_ms": 5.55,
+      "p95_ms": 23.23,
+      "mean_ms": 9.47,
+      "fps": 105.63,
+      "ground_call_p50_ms": 14.42,
+      "ground_call_p95_ms": 15.82
+    },
+    "rect8_cuda_graph/default": {
+      "grounding_calls_per_frame": 0.2607,
+      "p50_ms": 5.53,
+      "p95_ms": 22.65,
+      "mean_ms": 9.3,
+      "fps": 107.55,
+      "ground_call_p50_ms": 13.88,
+      "ground_call_p95_ms": 15.21
+    }
+  },
+  "runs": {
+    "unoptimized/default": [
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.56,
+        "p95_ms": 33.28,
+        "mean_ms": 12.04,
+        "fps": 83.05,
+        "ground_call_p50_ms": 23.78,
+        "ground_call_p95_ms": 26.11
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.58,
+        "p95_ms": 32.78,
+        "mean_ms": 11.94,
+        "fps": 83.78,
+        "ground_call_p50_ms": 23.81,
+        "ground_call_p95_ms": 25.39
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.54,
+        "p95_ms": 32.98,
+        "mean_ms": 11.87,
+        "fps": 84.27,
+        "ground_call_p50_ms": 23.69,
+        "ground_call_p95_ms": 25.43
+      }
+    ],
+    "square_default/default": [
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.49,
+        "p95_ms": 31.18,
+        "mean_ms": 11.45,
+        "fps": 87.34,
+        "ground_call_p50_ms": 22.04,
+        "ground_call_p95_ms": 23.78
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.53,
+        "p95_ms": 31.42,
+        "mean_ms": 11.46,
+        "fps": 87.23,
+        "ground_call_p50_ms": 21.95,
+        "ground_call_p95_ms": 23.92
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.58,
+        "p95_ms": 31.11,
+        "mean_ms": 11.54,
+        "fps": 86.62,
+        "ground_call_p50_ms": 22.0,
+        "ground_call_p95_ms": 23.78
+      }
+    ],
+    "rect8_default/default": [
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.55,
+        "p95_ms": 23.23,
+        "mean_ms": 9.61,
+        "fps": 104.05,
+        "ground_call_p50_ms": 14.42,
+        "ground_call_p95_ms": 15.63
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.56,
+        "p95_ms": 23.29,
+        "mean_ms": 9.46,
+        "fps": 105.66,
+        "ground_call_p50_ms": 14.42,
+        "ground_call_p95_ms": 16.19
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.53,
+        "p95_ms": 23.21,
+        "mean_ms": 9.47,
+        "fps": 105.63,
+        "ground_call_p50_ms": 14.41,
+        "ground_call_p95_ms": 15.82
+      }
+    ],
+    "rect8_cuda_graph/default": [
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.53,
+        "p95_ms": 22.65,
+        "mean_ms": 9.54,
+        "fps": 104.84,
+        "ground_call_p50_ms": 13.86,
+        "ground_call_p95_ms": 15.21
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.54,
+        "p95_ms": 22.61,
+        "mean_ms": 9.3,
+        "fps": 107.55,
+        "ground_call_p50_ms": 13.88,
+        "ground_call_p95_ms": 15.74
+      },
+      {
+        "frames": 955,
+        "grounding_calls": 249,
+        "grounding_calls_per_frame": 0.2607,
+        "p50_ms": 5.53,
+        "p95_ms": 22.77,
+        "mean_ms": 9.26,
+        "fps": 108.0,
+        "ground_call_p50_ms": 13.88,
+        "ground_call_p95_ms": 15.13
+      }
+    ]
+  }
+}

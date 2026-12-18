@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import inspect
 import math
+import re
 from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any
@@ -13,11 +14,22 @@ import cv2
 import numpy as np
 from cv_edge_sdk.observability.errors import AppError
 
+from ov_analytics.adapters.owlv2 import filter_and_nms_detections
 from ov_analytics.errors import ov_error
 from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import OpenVocabDetection
 
 DEFAULT_GROUNDING_DINO_MODEL = "IDEA-Research/grounding-dino-tiny"
+_LEADING_ARTICLE = re.compile(r"^(?:a|an|the)\s+", re.IGNORECASE)
+
+
+def omdet_class_names(prompts: Sequence[str]) -> list[str]:
+    """Prompts as OmDet-Turbo takes them: bare class names, `"a remote"` -> `"remote"`.
+
+    Its model card passes `["cat", "remote"]`, unlike the Grounding DINO family, whose cards pass
+    `["a cat", "a remote control"]`. With the article left in, OmDet-Turbo fires on absent classes.
+    """
+    return [_LEADING_ARTICLE.sub("", p.strip(), count=1) for p in prompts]
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -259,3 +271,206 @@ class GroundingDinoAdapter:
             raise ov_error("CV_GROUND_002", f"GroundingDINO inference failed: {exc}") from exc
 
         return detections
+
+
+class HfZeroShotGrounder:
+    """Grounding-DINO-family or OmDet-Turbo checkpoint behind the grounder interface.
+
+    Used by the detector bake-off. Every box is scored against every prompt and labelled with the
+    best one, then goes through the same `filter_and_nms_detections` as OWLv2 boxes, so detectors
+    differ only in the model. For the DINO family a prompt's score is the largest sigmoid over its
+    own text tokens; `GroundingDinoAdapter` instead decodes phrases from a text threshold, which
+    stops working at the low thresholds an operating curve needs.
+    """
+
+    def __init__(self, model_id: str, *, revision: str, device: str = "cuda:0") -> None:
+        self.model_id = model_id
+        self.revision = revision
+        self.device = device
+        self._processor: Any = None
+        self._model: Any = None
+
+    def load(self) -> None:
+        if self._model is not None:
+            return
+        try:
+            from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+
+            kwargs: dict[str, Any] = {"revision": self.revision}
+            try:
+                processor = AutoProcessor.from_pretrained(
+                    self.model_id, local_files_only=True, **kwargs
+                )
+                model = AutoModelForZeroShotObjectDetection.from_pretrained(
+                    self.model_id, local_files_only=True, **kwargs
+                )
+            except OSError:
+                processor = AutoProcessor.from_pretrained(self.model_id, **kwargs)
+                model = AutoModelForZeroShotObjectDetection.from_pretrained(self.model_id, **kwargs)
+            self._model = model.to(self.device).eval()
+            self._processor = processor
+        except Exception as exc:
+            raise ov_error("CV_GROUND_001", f"Failed to load '{self.model_id}': {exc}") from exc
+
+    def unload(self) -> None:
+        self._model = None
+        self._processor = None
+        gc.collect()
+
+    def _boxes_scores_labels(
+        self, image: Any, prompts: Sequence[str], frame_hw: tuple[int, int], floor: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        import torch
+
+        h, w = frame_hw
+        omdet = str(getattr(self._model.config, "model_type", "")).startswith("omdet")
+        if omdet:
+            classes = omdet_class_names(prompts)
+            inputs = self._processor(images=image, text=[classes], return_tensors="pt")
+        else:
+            text = " ".join(f"{p.lower()}." for p in prompts)
+            inputs = self._processor(images=image, text=text, return_tensors="pt")
+        moved = inputs.to(self.device)
+        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            outputs = self._model(**moved)
+        if omdet:
+            result = self._processor.post_process_grounded_object_detection(
+                outputs,
+                text_labels=[classes],
+                target_sizes=[(h, w)],
+                threshold=floor,
+                nms_threshold=1.0,
+            )[0]
+            names = result.get("text_labels", result.get("classes", result.get("labels")))
+            labels = [classes.index(str(name)) for name in names]
+            return (
+                result["boxes"].float().cpu().numpy().reshape(-1, 4),
+                result["scores"].float().cpu().numpy(),
+                np.asarray(labels, dtype=np.int64),
+            )
+
+        tokenizer = self._processor.tokenizer
+        separator = tokenizer.convert_tokens_to_ids(".")
+        special = set(tokenizer.all_special_ids)
+        spans: list[tuple[int, int]] = []
+        start: int | None = None
+        for pos, token in enumerate(moved["input_ids"][0].tolist()):
+            if token == separator:
+                if start is not None:
+                    spans.append((start, pos))
+                start = None
+            elif token not in special and start is None:
+                start = pos
+        if len(spans) != len(prompts):
+            raise ov_error(
+                "CV_GROUND_002",
+                f"{len(prompts)} prompts tokenised into {len(spans)} phrases for {self.model_id}",
+            )
+        probs = outputs.logits[0].float().sigmoid()
+        per_prompt = torch.stack([probs[:, a:b].amax(dim=1) for a, b in spans], dim=1)
+        scores, labels_t = per_prompt.max(dim=1)
+        keep = scores >= floor
+        cx, cy, bw, bh = outputs.pred_boxes[0].float()[keep].unbind(-1)
+        boxes = torch.stack(
+            [(cx - bw / 2) * w, (cy - bh / 2) * h, (cx + bw / 2) * w, (cy + bh / 2) * h], dim=-1
+        )
+        return (
+            boxes.cpu().numpy(),
+            scores[keep].cpu().numpy(),
+            labels_t[keep].cpu().numpy(),
+        )
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        if not prompts:
+            raise ov_error("CV_GROUND_003", "Prompts sequence must contain at least one label")
+        self.load()
+        from PIL import Image
+
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        image = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+        try:
+            boxes, scores, labels = self._boxes_scores_labels(
+                image, prompts, (h, w), score_threshold
+            )
+        except AppError:
+            raise
+        except Exception as exc:
+            raise ov_error("CV_GROUND_002", f"{self.model_id} inference failed: {exc}") from exc
+
+        detections: list[OpenVocabDetection] = []
+        for box, score, label in zip(boxes, scores, labels, strict=True):
+            x1 = max(0.0, min(float(w), float(box[0])))
+            y1 = max(0.0, min(float(h), float(box[1])))
+            x2 = max(0.0, min(float(w), float(box[2])))
+            y2 = max(0.0, min(float(h), float(box[3])))
+            if float(score) < score_threshold or x2 <= x1 or y2 <= y1:
+                continue
+            detections.append(
+                OpenVocabDetection(
+                    xyxy=(x1, y1, x2, y2),
+                    conf=min(1.0, max(0.0, float(score))),
+                    label=prompts[int(label)],
+                    prompt_index=int(label),
+                )
+            )
+        return filter_and_nms_detections(detections, (w, h))
+
+
+OMDET_TURBO_MODEL = "omlab/omdet-turbo-swin-tiny-hf"
+OMDET_TURBO_REVISION = "0baefcd002897ce30b1f5e840591fe0e7b99d3fb"
+# (OmDet-Turbo score, reported score). The two inner anchors are the OmDet thresholds at which its
+# precision on the 50 dev videos equals OWLv2-base's at 0.18 and at 0.30, the two thresholds the
+# open-vocabulary pipeline profiles are built around. From docs/benchmarks/infer_bakeoff_dev*.json.
+OMDET_TURBO_SCORE_ANCHORS: tuple[tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (0.361, 0.18),
+    (0.585, 0.30),
+    (1.0, 1.0),
+)
+
+
+class OmDetTurboGrounder(HfZeroShotGrounder):
+    """Opt-in OmDet-Turbo (Swin-T, Apache-2.0) grounder for `HotPathPipeline`.
+
+    Scores are passed through a fixed monotone map onto OWLv2's scale, so `score_threshold` and the
+    tracker thresholds of `PipelineConfig.for_open_vocab` keep their meaning. It reports no
+    objectness, so objectness recovery does nothing with it. Needs `timm`, which this project does
+    not depend on.
+    """
+
+    estimated_vram_mb = 800
+
+    def __init__(self, *, device: str = "cuda:0") -> None:
+        super().__init__(OMDET_TURBO_MODEL, revision=OMDET_TURBO_REVISION, device=device)
+        raw, mapped = zip(*OMDET_TURBO_SCORE_ANCHORS, strict=True)
+        self._raw_anchors = np.asarray(raw, dtype=np.float64)
+        self._mapped_anchors = np.asarray(mapped, dtype=np.float64)
+
+    def calibrated(self, raw_score: float) -> float:
+        return float(np.interp(raw_score, self._raw_anchors, self._mapped_anchors))
+
+    def raw_threshold(self, score_threshold: float) -> float:
+        return float(np.interp(score_threshold, self._mapped_anchors, self._raw_anchors))
+
+    def ground(
+        self,
+        frame_bgr: np.ndarray,
+        prompts: Sequence[str],
+        *,
+        score_threshold: float = 0.25,
+    ) -> list[OpenVocabDetection]:
+        if not math.isfinite(score_threshold) or not 0.0 <= score_threshold <= 1.0:
+            raise ov_error(
+                "CV_GROUND_003",
+                f"score_threshold must be finite in [0.0, 1.0], got {score_threshold!r}",
+            )
+        detections = super().ground(
+            frame_bgr, prompts, score_threshold=self.raw_threshold(score_threshold)
+        )
+        return [d.model_copy(update={"conf": self.calibrated(d.conf)}) for d in detections]

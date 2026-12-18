@@ -1,0 +1,38 @@
+{
+  "benchmark": "Device memory held after Owlv2Adapter.unload() and after runner.close()",
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "torch": "2.11.0+cu128",
+    "tensorrt": "10.16.1.11"
+  },
+  "protocol": {
+    "engine": "owlv2_vision_rect_fp16.engine",
+    "adapters_sharing_the_runner": 2,
+    "input_shapes_per_adapter": "10 (480..624 x 960, 30..39 patch rows), 15 prompts",
+    "quantity": "device-wide memory in use (cudaMemGetInfo) after gc.collect() and torch.cuda.empty_cache(), minus the same with only the runner open",
+    "repeats": "one fresh process per revision, src exported with git archive"
+  },
+  "results_by_git_sha": {
+    "429fe28": {
+      "loaded_and_grounded_mib": 1334,
+      "after_unload_mib": 78,
+      "spare_contexts_after_unload": 0,
+      "after_runner_close_mib": -178,
+      "spare_contexts_after_runner_close": 0
+    },
+    "9ef359b": {
+      "loaded_and_grounded_mib": 1374,
+      "after_unload_mib": 860,
+      "spare_contexts_after_unload": 12,
+      "after_runner_close_mib": 796,
+      "spare_contexts_after_runner_close": 12
+    },
+    "010923c": {
+      "loaded_and_grounded_mib": 1396,
+      "after_unload_mib": 92,
+      "spare_contexts_after_unload": 12,
+      "after_runner_close_mib": -178,
+      "spare_contexts_after_runner_close": 0
+    }
+  }
+}

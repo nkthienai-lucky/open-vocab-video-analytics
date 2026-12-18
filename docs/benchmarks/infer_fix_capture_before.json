@@ -1,0 +1,38 @@
+{
+  "benchmark": "OWLv2 default grounding path next to an open thread_local capture",
+  "provenance": {
+    "harness": {
+      "sha": "9fe432fc77dd415c944d90a2f1dbd3d1b77cf4aa",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "9fe432fc77dd415c944d90a2f1dbd3d1b77cf4aa",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "results": {
+    "seventh_prompt_count": {
+      "engine": "owlv2_vision_fp16.engine",
+      "other_thread_capture_survived": false,
+      "other_thread_error": "AcceleratorError(\"CUDA error: operation failed due to a previous error during capture\\nSearch for `cudaErrorStreamCaptureInvalidated' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.\\nCUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.\\nFor debugging consider passing CUDA_LAUNCH_BLOC",
+      "calling_thread_error": null,
+      "fast_path_disabled_afterwards": true
+    },
+    "seventh_input_shape": {
+      "engine": "owlv2_vision_rect_fp16.engine",
+      "other_thread_capture_survived": false,
+      "other_thread_error": "AcceleratorError(\"CUDA error: operation failed due to a previous error during capture\\nSearch for `cudaErrorStreamCaptureInvalidated' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.\\nCUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.\\nFor debugging consider passing CUDA_LAUNCH_BLOC",
+      "calling_thread_error": null,
+      "fast_path_disabled_afterwards": true
+    },
+    "executor_close": {
+      "engine": "owlv2_vision_fp16.engine",
+      "other_thread_capture_survived": false,
+      "other_thread_error": "AcceleratorError(\"CUDA error: operation failed due to a previous error during capture\\nSearch for `cudaErrorStreamCaptureInvalidated' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.\\nCUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.\\nFor debugging consider passing CUDA_LAUNCH_BLOC",
+      "calling_thread_error": null,
+      "fast_path_disabled_afterwards": false
+    }
+  }
+}

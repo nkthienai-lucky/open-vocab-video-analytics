@@ -1,0 +1,146 @@
+{
+  "benchmark": "OWLv2 grounding with a changing number of prompts",
+  "provenance": {
+    "harness": {
+      "sha": "9fe432fc77dd415c944d90a2f1dbd3d1b77cf4aa",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "9fe432fc77dd415c944d90a2f1dbd3d1b77cf4aa",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "engine": "owlv2_vision_fp16.engine",
+    "prompt_counts": [
+      15,
+      14,
+      13,
+      12,
+      11,
+      10,
+      9
+    ],
+    "cycles": 30,
+    "base_revision": "7328b69",
+    "summary": "median over repeats, each a fresh process, arms alternated"
+  },
+  "summary": {
+    "7328b69": {
+      "device_mib_added_after_7_counts": 0.0,
+      "p50_ms": 23.49,
+      "p95_ms": 24.19,
+      "mean_ms": 23.56
+    },
+    "checkout": {
+      "device_mib_added_after_7_counts": 446.0,
+      "p50_ms": 122.55,
+      "p95_ms": 125.06,
+      "mean_ms": 122.63
+    }
+  },
+  "runs": {
+    "7328b69": [
+      {
+        "device_mib_added_after_n_counts": {
+          "2": 0.0,
+          "3": 0.0,
+          "4": 0.0,
+          "5": 0.0,
+          "6": 0.0,
+          "7": 0.0
+        },
+        "round_robin_over_7_counts": {
+          "calls": 210,
+          "p50_ms": 23.41,
+          "p95_ms": 24.09,
+          "mean_ms": 23.44
+        }
+      },
+      {
+        "device_mib_added_after_n_counts": {
+          "2": 0.0,
+          "3": 0.0,
+          "4": 0.0,
+          "5": 0.0,
+          "6": 0.0,
+          "7": 0.0
+        },
+        "round_robin_over_7_counts": {
+          "calls": 210,
+          "p50_ms": 23.56,
+          "p95_ms": 24.19,
+          "mean_ms": 23.57
+        }
+      },
+      {
+        "device_mib_added_after_n_counts": {
+          "2": 0.0,
+          "3": 0.0,
+          "4": 0.0,
+          "5": 0.0,
+          "6": 0.0,
+          "7": 0.0
+        },
+        "round_robin_over_7_counts": {
+          "calls": 210,
+          "p50_ms": 23.49,
+          "p95_ms": 24.21,
+          "mean_ms": 23.56
+        }
+      }
+    ],
+    "checkout": [
+      {
+        "device_mib_added_after_n_counts": {
+          "2": 78.0,
+          "3": 168.0,
+          "4": 258.0,
+          "5": 346.0,
+          "6": 434.0,
+          "7": 446.0
+        },
+        "round_robin_over_7_counts": {
+          "calls": 210,
+          "p50_ms": 122.48,
+          "p95_ms": 125.06,
+          "mean_ms": 122.63
+        }
+      },
+      {
+        "device_mib_added_after_n_counts": {
+          "2": 78.0,
+          "3": 168.0,
+          "4": 258.0,
+          "5": 346.0,
+          "6": 434.0,
+          "7": 446.0
+        },
+        "round_robin_over_7_counts": {
+          "calls": 210,
+          "p50_ms": 122.55,
+          "p95_ms": 124.76,
+          "mean_ms": 122.58
+        }
+      },
+      {
+        "device_mib_added_after_n_counts": {
+          "2": 78.0,
+          "3": 168.0,
+          "4": 258.0,
+          "5": 346.0,
+          "6": 434.0,
+          "7": 446.0
+        },
+        "round_robin_over_7_counts": {
+          "calls": 210,
+          "p50_ms": 122.93,
+          "p95_ms": 126.04,
+          "mean_ms": 123.14
+        }
+      }
+    ]
+  }
+}

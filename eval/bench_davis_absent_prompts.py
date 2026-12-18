@@ -65,6 +65,8 @@ def main() -> None:
     parser.add_argument("--split", choices=("dev", "test"), required=True)
     parser.add_argument("--split-file", type=Path, default=common.SPLIT_PATH)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--configs", nargs="+", choices=sorted(CONFIGS), default=list(CONFIGS))
+    parser.add_argument("--grounder-json", type=json.loads, default={})
     args = parser.parse_args()
     if args.out.exists():
         parser.error(f"{args.out} already exists and will not be overwritten; pass a new --out")
@@ -72,11 +74,14 @@ def main() -> None:
     cv2.setNumThreads(1)
     names = sorted(common.load_split(args.split_file)[args.split])
     grounder = common.CachedGrounder(
-        kwargs={}, device=args.device, cache_path=common.CACHE_DIR / "detections.sqlite3"
+        kwargs=args.grounder_json,
+        device=args.device,
+        cache_path=common.CACHE_DIR / "detections.sqlite3",
     )
     results: dict[str, Any] = {}
     try:
-        for label, spec in CONFIGS.items():
+        for label in args.configs:
+            spec = CONFIGS[label]
             per_sequence: dict[str, dict[str, int]] = {}
             for name in names:
                 sequence = common.load_sequence(name)
@@ -130,7 +135,8 @@ def main() -> None:
         "protocol": {
             "vocabulary": list(ABSENT_PROMPTS),
             "lag": 0,
-            "configs": CONFIGS,
+            "configs": {label: CONFIGS[label] for label in args.configs},
+            "grounder": args.grounder_json,
             "note": "Re-ID off and a constant encoder; absence of the classes is by construction "
             "of the prompt list and was not checked frame by frame.",
         },

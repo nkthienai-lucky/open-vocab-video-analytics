@@ -1,0 +1,192 @@
+{
+  "benchmark": "davis2017 false tracks under prompts for absent classes",
+  "split": "test of split_recall.json (28 videos)",
+  "provenance": {
+    "harness": {
+      "sha": "3eada84f603760f6f27c952354c8eb71eefe6683",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "3eada84f603760f6f27c952354c8eb71eefe6683",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "vocabulary": [
+      "an elephant",
+      "a giraffe",
+      "a zebra",
+      "a penguin",
+      "a piano",
+      "a violin",
+      "a refrigerator",
+      "a microwave oven",
+      "a pizza",
+      "a submarine"
+    ],
+    "lag": 0,
+    "configs": {
+      "default": {
+        "profile": "default",
+        "pipeline": {}
+      }
+    },
+    "grounder": {
+      "detector": "omdet-turbo"
+    },
+    "note": "Re-ID off and a constant encoder; absence of the classes is by construction of the prompt list and was not checked frame by frame."
+  },
+  "results": {
+    "default": {
+      "frames": 1962,
+      "false_boxes": 0,
+      "false_boxes_per_frame": 0.0,
+      "false_tracks": 0,
+      "videos_with_a_false_track": 0,
+      "per_sequence": {
+        "boxing-fisheye": {
+          "frames": 87,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "cat-girl": {
+          "frames": 89,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "color-run": {
+          "frames": 84,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "crossing": {
+          "frames": 52,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "disc-jockey": {
+          "frames": 76,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "drone": {
+          "frames": 91,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "flamingo": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "hike": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "kid-football": {
+          "frames": 68,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "lady-running": {
+          "frames": 65,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "lindy-hop": {
+          "frames": 73,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "longboard": {
+          "frames": 52,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "lucia": {
+          "frames": 70,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "mallard-fly": {
+          "frames": 70,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "mallard-water": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "night-race": {
+          "frames": 46,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "rallye": {
+          "frames": 50,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "rollerblade": {
+          "frames": 35,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "schoolgirls": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "skate-park": {
+          "frames": 80,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "snowboard": {
+          "frames": 66,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "stroller": {
+          "frames": 91,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "stunt": {
+          "frames": 71,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "swing": {
+          "frames": 60,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "tennis": {
+          "frames": 70,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "tuk-tuk": {
+          "frames": 59,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "upside-down": {
+          "frames": 65,
+          "boxes": 0,
+          "tracks": 0
+        },
+        "walking": {
+          "frames": 72,
+          "boxes": 0,
+          "tracks": 0
+        }
+      }
+    }
+  }
+}

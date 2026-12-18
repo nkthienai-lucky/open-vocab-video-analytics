@@ -1,0 +1,138 @@
+{
+  "benchmark": "Owlv2Adapter.ground() latency, interleaved arms",
+  "provenance": {
+    "harness": {
+      "sha": "866dc3f4fb82bebe4a53a18301a177e335d0b1c5",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "866dc3f4fb82bebe4a53a18301a177e335d0b1c5",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "torch": "2.11.0+cu128"
+  },
+  "protocol": {
+    "frames": 3362,
+    "videos": "50 dev videos of split_recall.json, evenly spaced frames",
+    "prompts": 15,
+    "score_threshold": 0.18,
+    "repeats": 3,
+    "summary": "median over repeats",
+    "arms": {
+      "unoptimized": {
+        "engine": "owlv2_vision_fp16.engine",
+        "adapter": {
+          "fast_path": false
+        }
+      },
+      "default": {
+        "engine": "owlv2_vision_fp16.engine"
+      },
+      "cuda_graph": {
+        "engine": "owlv2_vision_fp16.engine",
+        "adapter": {
+          "cuda_graph": true
+        }
+      }
+    }
+  },
+  "summary": {
+    "unoptimized": {
+      "p50_ms": 23.963,
+      "p95_ms": 24.736,
+      "mean_ms": 24.009
+    },
+    "default": {
+      "p50_ms": 22.293,
+      "p95_ms": 22.821,
+      "mean_ms": 22.328
+    },
+    "cuda_graph": {
+      "p50_ms": 21.852,
+      "p95_ms": 22.383,
+      "mean_ms": 21.89
+    }
+  },
+  "runs": {
+    "unoptimized": [
+      {
+        "p50_ms": 23.922,
+        "p95_ms": 24.686,
+        "mean_ms": 23.97
+      },
+      {
+        "p50_ms": 25.209,
+        "p95_ms": 27.253,
+        "mean_ms": 25.348
+      },
+      {
+        "p50_ms": 23.963,
+        "p95_ms": 24.736,
+        "mean_ms": 24.009
+      }
+    ],
+    "default": [
+      {
+        "p50_ms": 22.243,
+        "p95_ms": 22.752,
+        "mean_ms": 22.283
+      },
+      {
+        "p50_ms": 22.807,
+        "p95_ms": 23.935,
+        "mean_ms": 22.906
+      },
+      {
+        "p50_ms": 22.293,
+        "p95_ms": 22.821,
+        "mean_ms": 22.328
+      }
+    ],
+    "cuda_graph": [
+      {
+        "p50_ms": 21.805,
+        "p95_ms": 22.326,
+        "mean_ms": 21.89
+      },
+      {
+        "p50_ms": 22.35,
+        "p95_ms": 23.39,
+        "mean_ms": 22.439
+      },
+      {
+        "p50_ms": 21.852,
+        "p95_ms": 22.383,
+        "mean_ms": 21.888
+      }
+    ]
+  },
+  "outputs_vs_first_arm": {
+    "default": {
+      "frames": 3362,
+      "frames_bitwise_identical": 3362,
+      "frames_with_same_labels_in_same_order": 3362,
+      "max_abs_score_diff_on_those_frames": 0.0,
+      "max_abs_box_diff_px_on_those_frames": 0.0,
+      "detections": {
+        "reference": 9331,
+        "arm": 9331
+      }
+    },
+    "cuda_graph": {
+      "frames": 3362,
+      "frames_bitwise_identical": 3362,
+      "frames_with_same_labels_in_same_order": 3362,
+      "max_abs_score_diff_on_those_frames": 0.0,
+      "max_abs_box_diff_px_on_those_frames": 0.0,
+      "detections": {
+        "reference": 9331,
+        "arm": 9331
+      }
+    }
+  }
+}

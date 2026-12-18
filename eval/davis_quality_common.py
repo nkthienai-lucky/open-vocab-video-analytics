@@ -14,7 +14,9 @@ import importlib.util
 import json
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import types
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -28,7 +30,12 @@ import numpy as np
 from cv_edge_sdk.ingest.protocol import VideoFrame
 from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
 
-from ov_analytics.adapters.owlv2 import DEFAULT_OWLV2_MODEL, Owlv2Adapter
+from ov_analytics.adapters.grounding_dino import OmDetTurboGrounder
+from ov_analytics.adapters.owlv2 import (
+    DEFAULT_OWLV2_MODEL,
+    Owlv2Adapter,
+    open_owlv2_vision_runner,
+)
 from ov_analytics.adapters.siglip2 import DEFAULT_SIGLIP2_MODEL, Siglip2Encoder
 from ov_analytics.eval_metrics.moment_retrieval import Box, gt_boxes_by_object_id
 from ov_analytics.index.semantic_store import SemanticVideoIndex
@@ -39,6 +46,7 @@ from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DAVIS_ROOT = REPO_ROOT / "data" / "raw" / "davis2017" / "DAVIS"
 CACHE_DIR = REPO_ROOT / "data" / "cache" / "davis_quality"
+MODELS_DIR = REPO_ROOT / "data" / "models"
 SPLIT_PATH = REPO_ROOT / "eval" / "davis_quality" / "split.json"
 PROFILES = {
     "default": PipelineConfig.for_open_vocab,
@@ -89,6 +97,39 @@ def load_sequence(name: str, root: Path = DAVIS_ROOT) -> DavisSequence:
     return DavisSequence(name=name, frame_paths=frames, mask_paths=masks)
 
 
+def owlv2_grounder(
+    *, device: str, engine: str | None = None, detector: str | None = None, **kwargs: Any
+) -> Any:
+    """`Owlv2Adapter` in PyTorch, or on a TensorRT engine from `data/models/` if one is named.
+
+    `detector="omdet-turbo"` selects the opt-in OmDet-Turbo grounder instead.
+    """
+    if detector == "omdet-turbo":
+        if engine is not None or kwargs:
+            raise ValueError("omdet-turbo takes no engine or OWLv2 options")
+        return OmDetTurboGrounder(device=device)
+    if detector is not None:
+        raise ValueError(f"unknown detector {detector!r}")
+    if engine is None:
+        return Owlv2Adapter(device=device, **kwargs)
+    runner = open_owlv2_vision_runner(MODELS_DIR / engine)
+    return Owlv2Adapter(device=device, vision_runner=runner, **kwargs)
+
+
+def owlv2_module_at(revision: str) -> Any:
+    """`adapters/owlv2.py` as committed at `revision`, imported next to the checked-out one.
+
+    For comparing outputs or latency against an older adapter in the same environment. The module
+    resolves its own `ov_analytics` imports to the checkout.
+    """
+    source = _git(REPO_ROOT, "show", f"{revision}:src/ov_analytics/adapters/owlv2.py")
+    name = f"owlv2_at_{revision}"
+    module = types.ModuleType(name)
+    sys.modules[name] = module
+    exec(compile(source, f"{revision}:owlv2.py", "exec"), module.__dict__)
+    return module
+
+
 def _source_digest(module: str) -> str:
     spec = importlib.util.find_spec(module)
     if spec is None or spec.origin is None:
@@ -123,6 +164,11 @@ def _digest(*parts: bytes | str) -> str:
     return h.hexdigest()
 
 
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
 def _array_digest(arr: np.ndarray) -> str:
     return _digest(str(arr.shape), str(arr.dtype), np.ascontiguousarray(arr).tobytes())
 
@@ -138,21 +184,40 @@ class CachedGrounder:
         kwargs: Mapping[str, Any],
         device: str,
         cache_path: Path,
-        factory: Callable[..., Any] = Owlv2Adapter,
+        factory: Callable[..., Any] = owlv2_grounder,
     ) -> None:
         self._kwargs = dict(kwargs)
         self._device = device
         self._factory = factory
         self._adapter: Any = None
         self._store = _KeyValueStore(cache_path)
-        self._fingerprint = _digest(
-            _source_digest("ov_analytics.adapters.owlv2"),
-            DEFAULT_OWLV2_MODEL,
-            device.split(":")[0],
-            json.dumps(self._kwargs, sort_keys=True),
-        )
+        self._fingerprint = self._make_fingerprint()
         self.hits = 0
         self.misses = 0
+
+    def _make_fingerprint(self) -> str:
+        parts = [
+            _source_digest("ov_analytics.adapters.owlv2"),
+            DEFAULT_OWLV2_MODEL,
+            self._device.split(":")[0],
+            json.dumps(self._kwargs, sort_keys=True),
+        ]
+        if self._kwargs.get("detector") is not None:
+            parts.append(_source_digest("ov_analytics.adapters.grounding_dino"))
+        engine = self._kwargs.get("engine")
+        if engine is not None:
+            parts.append(_source_digest("ov_analytics.adapters.owlv2_fast"))
+            parts.append(_file_digest(MODELS_DIR / str(engine)))
+        return _digest(*parts)
+
+    def enable_objectness(self) -> None:
+        """Detections with objectness are different cache entries from detections without."""
+        if self._kwargs.get("compute_objectness"):
+            return
+        self._kwargs["compute_objectness"] = True
+        self._fingerprint = self._make_fingerprint()
+        if self._adapter is not None:
+            self._adapter.enable_objectness()
 
     def ground(
         self,

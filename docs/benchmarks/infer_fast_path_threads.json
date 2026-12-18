@@ -1,0 +1,69 @@
+{
+  "benchmark": "OWLv2 single-copy grounding next to a second CUDA thread",
+  "provenance": {
+    "harness": {
+      "sha": "9d5be923c015557d65f7dcf5d4418975c03ead08",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "9d5be923c015557d65f7dcf5d4418975c03ead08",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 5060",
+    "torch": "2.11.0+cu128"
+  },
+  "protocol": {
+    "engine": "owlv2_vision_fp16.engine",
+    "seconds_per_combination": 60.0
+  },
+  "results": {
+    "default/siglip2_tensorrt": {
+      "seconds": 60.2,
+      "per_shape_setups": 284,
+      "ground_calls": 1136,
+      "outputs_differing_from_ordinary_path": 0,
+      "fast_path_gave_up": false,
+      "errors_in_grounding_thread": 0,
+      "other_thread_calls": 4487,
+      "errors_in_other_thread": 0,
+      "first_error_in_other_thread": null
+    },
+    "default/siglip2_pytorch_with_device_synchronize": {
+      "seconds": 60.0,
+      "per_shape_setups": 293,
+      "ground_calls": 1172,
+      "outputs_differing_from_ordinary_path": 0,
+      "fast_path_gave_up": false,
+      "errors_in_grounding_thread": 0,
+      "other_thread_calls": 955,
+      "errors_in_other_thread": 0,
+      "first_error_in_other_thread": null
+    },
+    "cuda_graph/siglip2_tensorrt": {
+      "seconds": 60.1,
+      "per_shape_setups": 284,
+      "ground_calls": 1136,
+      "outputs_differing_from_ordinary_path": 0,
+      "fast_path_gave_up": false,
+      "errors_in_grounding_thread": 0,
+      "other_thread_calls": 4315,
+      "errors_in_other_thread": 0,
+      "first_error_in_other_thread": null
+    },
+    "cuda_graph/siglip2_pytorch_with_device_synchronize": {
+      "seconds": 8.1,
+      "per_shape_setups": 39,
+      "ground_calls": 156,
+      "outputs_differing_from_ordinary_path": 0,
+      "fast_path_gave_up": true,
+      "errors_in_grounding_thread": 0,
+      "other_thread_calls": 186,
+      "errors_in_other_thread": 1,
+      "first_error_in_other_thread": "AcceleratorError(\"CUDA error: operation not permitted when stream is capturing\\nSearch for `cudaErrorStreamCaptureUnsupported' in https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html for more information.\\nCUDA kernel errors might be asynchronously reported at some other API call,"
+    }
+  }
+}
