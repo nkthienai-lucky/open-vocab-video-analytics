@@ -140,7 +140,8 @@ def _source_digest(module: str) -> str:
 class _KeyValueStore:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._con = sqlite3.connect(path)
+        # Several benchmark processes may share one memo; wait for the writer instead of failing.
+        self._con = sqlite3.connect(path, timeout=120.0)
         self._con.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value BLOB)")
 
     def get(self, key: str) -> bytes | None:
