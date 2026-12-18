@@ -1,0 +1,602 @@
+{
+  "benchmark": "davis2017-val text->moment retrieval",
+  "split": "test",
+  "provenance": {
+    "harness": {
+      "sha": "5849978b5d2acf267d21e416101f15a250fc844d",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "5849978b5d2acf267d21e416101f15a250fc844d",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "indexed_videos": 30,
+    "index_vocabulary": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "pipeline": "HotPathPipeline, sync grounding",
+    "profile": "default",
+    "overrides": {
+      "pipeline": {},
+      "tracker": {},
+      "grounder": {}
+    },
+    "device": "cuda:0",
+    "ranking": "top 50 tracks, deduplicated by track",
+    "moment_hit": "target video and IoU >= 0.3 between the box of the returned observation and the tight box of a target object's GT mask in that frame",
+    "ci": "95% percentile bootstrap, 10000 resamples of query groups sharing a target-video set, seed 0",
+    "queries": "Queries and target object ids were written by Claude from three frames (first, middle, last) of each DAVIS-2017 val sequence with the ground-truth object boxes drawn on them. They have not been verified by a human."
+  },
+  "index": {
+    "frames": 1999,
+    "observations": 237,
+    "tracks": 84
+  },
+  "variants": {
+    "default": {
+      "settings": {},
+      "all_positive": {
+        "queries": 30,
+        "clusters": 17,
+        "video_r_at_1": {
+          "value": 0.9333,
+          "ci95": [
+            0.84,
+            1.0
+          ]
+        },
+        "video_r_at_5": {
+          "value": 0.9667,
+          "ci95": [
+            0.9,
+            1.0
+          ]
+        },
+        "moment_r_at_1": {
+          "value": 0.7667,
+          "ci95": [
+            0.55,
+            1.0
+          ]
+        },
+        "moment_r_at_5": {
+          "value": 0.7667,
+          "ci95": [
+            0.55,
+            1.0
+          ]
+        },
+        "moment_mrr": {
+          "value": 0.77,
+          "ci95": [
+            0.5548,
+            1.0
+          ]
+        }
+      },
+      "by_kind": {
+        "category": {
+          "queries": 8,
+          "clusters": 8,
+          "video_r_at_1": {
+            "value": 1.0,
+            "ci95": [
+              1.0,
+              1.0
+            ]
+          },
+          "video_r_at_5": {
+            "value": 1.0,
+            "ci95": [
+              1.0,
+              1.0
+            ]
+          },
+          "moment_r_at_1": {
+            "value": 0.75,
+            "ci95": [
+              0.375,
+              1.0
+            ]
+          },
+          "moment_r_at_5": {
+            "value": 0.75,
+            "ci95": [
+              0.375,
+              1.0
+            ]
+          },
+          "moment_mrr": {
+            "value": 0.75,
+            "ci95": [
+              0.375,
+              1.0
+            ]
+          }
+        },
+        "attribute": {
+          "queries": 22,
+          "clusters": 15,
+          "video_r_at_1": {
+            "value": 0.9091,
+            "ci95": [
+              0.7895,
+              1.0
+            ]
+          },
+          "video_r_at_5": {
+            "value": 0.9545,
+            "ci95": [
+              0.8571,
+              1.0
+            ]
+          },
+          "moment_r_at_1": {
+            "value": 0.7727,
+            "ci95": [
+              0.5652,
+              1.0
+            ]
+          },
+          "moment_r_at_5": {
+            "value": 0.7727,
+            "ci95": [
+              0.5652,
+              1.0
+            ]
+          },
+          "moment_mrr": {
+            "value": 0.7773,
+            "ci95": [
+              0.572,
+              1.0
+            ]
+          }
+        }
+      },
+      "no_confident_match": {
+        "threshold_calibrated_score": 0.0009781117992157203,
+        "threshold_source": "chosen on dev",
+        "absent_queries": 10,
+        "false_accept_rate": 0.2,
+        "false_accepts": [
+          "a tractor",
+          "a purple car"
+        ],
+        "positive_accept_rate": 0.9667,
+        "auroc_positive_vs_absent_top1": 0.97
+      },
+      "queries": [
+        {
+          "id": "test-pos-01",
+          "text": "a car",
+          "kind": "category",
+          "top1_score": 0.023389405658984737,
+          "top1_raw_cosine": 0.11573664005845785,
+          "top1_sequence": "drift-chicane",
+          "cluster": "car-roundabout+car-shadow+drift-chicane+drift-straight",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-02",
+          "text": "a dog",
+          "kind": "category",
+          "top1_score": 0.025995039984566704,
+          "top1_raw_cosine": 0.11669781198725104,
+          "top1_sequence": "dog",
+          "cluster": "dog+dogs-jump+libby",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-03",
+          "text": "a cow",
+          "kind": "category",
+          "top1_score": 0.40364074196087385,
+          "top1_raw_cosine": 0.14539421908557415,
+          "top1_sequence": "cows",
+          "cluster": "cows",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-04",
+          "text": "a pig",
+          "kind": "category",
+          "top1_score": 0.19933535078311643,
+          "top1_raw_cosine": 0.13651745207607746,
+          "top1_sequence": "pigs",
+          "cluster": "pigs",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-05",
+          "text": "a swan",
+          "kind": "category",
+          "top1_score": 0.12293738077150651,
+          "top1_raw_cosine": 0.1314188875257969,
+          "top1_sequence": "blackswan",
+          "cluster": "blackswan",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-06",
+          "text": "a cardboard box",
+          "kind": "category",
+          "top1_score": 0.008769789297752895,
+          "top1_raw_cosine": 0.10689809452742338,
+          "top1_sequence": "loading",
+          "cluster": "loading",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-07",
+          "text": "a backpack",
+          "kind": "category",
+          "top1_score": 0.07475020904091531,
+          "top1_raw_cosine": 0.12652837671339512,
+          "top1_sequence": "paragliding-launch",
+          "cluster": "paragliding-launch",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-08",
+          "text": "a cart",
+          "kind": "category",
+          "top1_score": 0.021125600950418287,
+          "top1_raw_cosine": 0.11481257947161794,
+          "top1_sequence": "soapbox",
+          "cluster": "soapbox",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-09",
+          "text": "a black swan with a red beak",
+          "kind": "attribute",
+          "top1_score": 0.9180859831599156,
+          "top1_raw_cosine": 0.17030738480389118,
+          "top1_sequence": "blackswan",
+          "cluster": "blackswan",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-10",
+          "text": "a gray mini cooper",
+          "kind": "attribute",
+          "top1_score": 0.6272462706500667,
+          "top1_raw_cosine": 0.15347754396498203,
+          "top1_sequence": "car-roundabout",
+          "cluster": "car-roundabout",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-11",
+          "text": "a silver hatchback",
+          "kind": "attribute",
+          "top1_score": 0.03637815814718054,
+          "top1_raw_cosine": 0.11977568222209811,
+          "top1_sequence": "car-shadow",
+          "cluster": "car-shadow",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-12",
+          "text": "a brown and white cow",
+          "kind": "attribute",
+          "top1_score": 0.7942520997436063,
+          "top1_raw_cosine": 0.1608471730723977,
+          "top1_sequence": "cows",
+          "cluster": "cows",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-13",
+          "text": "a dancer in a blue dress",
+          "kind": "attribute",
+          "top1_score": 0.714342133813252,
+          "top1_raw_cosine": 0.15699356235563755,
+          "top1_sequence": "dance-twirl",
+          "cluster": "dance-twirl",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-14",
+          "text": "a woman dancing in front of an audience",
+          "kind": "attribute",
+          "top1_score": 0.5224046451034355,
+          "top1_raw_cosine": 0.14965446013957262,
+          "top1_sequence": "dance-twirl",
+          "cluster": "dance-twirl",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-15",
+          "text": "a cream colored dog wearing a harness",
+          "kind": "attribute",
+          "top1_score": 0.5136067821034225,
+          "top1_raw_cosine": 0.14934170246124268,
+          "top1_sequence": "dog",
+          "cluster": "dog",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-16",
+          "text": "a woman in a green top standing in a field",
+          "kind": "attribute",
+          "top1_score": 0.0007999245794763151,
+          "top1_raw_cosine": 0.08557403041049838,
+          "top1_sequence": "dance-twirl",
+          "cluster": "dogs-jump",
+          "moment_rank": 10,
+          "video_rank": 5
+        },
+        {
+          "id": "test-pos-17",
+          "text": "a fluffy dog playing on grass",
+          "kind": "attribute",
+          "top1_score": 0.10948850284346202,
+          "top1_raw_cosine": 0.130255538970232,
+          "top1_sequence": "dogs-jump",
+          "cluster": "dogs-jump",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-18",
+          "text": "a race car drifting in tire smoke",
+          "kind": "attribute",
+          "top1_score": 0.08316843763858814,
+          "top1_raw_cosine": 0.1275566630065441,
+          "top1_sequence": "drift-chicane",
+          "cluster": "drift-chicane",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-19",
+          "text": "a red race car",
+          "kind": "attribute",
+          "top1_score": 0.12960888833333936,
+          "top1_raw_cosine": 0.13195569906383753,
+          "top1_sequence": "drift-straight",
+          "cluster": "drift-straight",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-20",
+          "text": "a black and tan dog behind a fence",
+          "kind": "attribute",
+          "top1_score": 0.25934793838173364,
+          "top1_raw_cosine": 0.13954484649002552,
+          "top1_sequence": "libby",
+          "cluster": "libby",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-21",
+          "text": "a man in a black jacket lifting a box",
+          "kind": "attribute",
+          "top1_score": 0.00936983379414183,
+          "top1_raw_cosine": 0.10749087668955326,
+          "top1_sequence": "loading",
+          "cluster": "loading",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-22",
+          "text": "a man in a blue and gray shirt",
+          "kind": "attribute",
+          "top1_score": 0.013314154452937607,
+          "top1_raw_cosine": 0.11064455914311111,
+          "top1_sequence": "soapbox",
+          "cluster": "loading",
+          "moment_rank": null,
+          "video_rank": 9
+        },
+        {
+          "id": "test-pos-23",
+          "text": "a paraglider pilot wearing a helmet",
+          "kind": "attribute",
+          "top1_score": 0.4256773128930262,
+          "top1_raw_cosine": 0.14620019309222698,
+          "top1_sequence": "paragliding-launch",
+          "cluster": "paragliding-launch",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-24",
+          "text": "a man doing parkour",
+          "kind": "attribute",
+          "top1_score": 0.8622310573106329,
+          "top1_raw_cosine": 0.16513581038452685,
+          "top1_sequence": "parkour",
+          "cluster": "parkour",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-25",
+          "text": "a man in a blue t-shirt and black pants",
+          "kind": "attribute",
+          "top1_score": 0.797024869577998,
+          "top1_raw_cosine": 0.16099852928891778,
+          "top1_sequence": "parkour",
+          "cluster": "parkour",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-26",
+          "text": "a large dark pig",
+          "kind": "attribute",
+          "top1_score": 0.24155678667994546,
+          "top1_raw_cosine": 0.13870341703295708,
+          "top1_sequence": "pigs",
+          "cluster": "pigs",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-27",
+          "text": "a brown piglet with a white band",
+          "kind": "attribute",
+          "top1_score": 0.9110987253909063,
+          "top1_raw_cosine": 0.16951305605471134,
+          "top1_sequence": "pigs",
+          "cluster": "pigs",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-28",
+          "text": "a blue soapbox car with red wheels",
+          "kind": "attribute",
+          "top1_score": 0.015142358844714137,
+          "top1_raw_cosine": 0.11180302361026406,
+          "top1_sequence": "soapbox",
+          "cluster": "soapbox",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-29",
+          "text": "a person driving a soapbox car wearing a helmet",
+          "kind": "attribute",
+          "top1_score": 0.11468689815134438,
+          "top1_raw_cosine": 0.1307192062959075,
+          "top1_sequence": "soapbox",
+          "cluster": "soapbox",
+          "moment_rank": null,
+          "video_rank": 1
+        },
+        {
+          "id": "test-pos-30",
+          "text": "a man running and pushing a cart",
+          "kind": "attribute",
+          "top1_score": 0.9218915024901843,
+          "top1_raw_cosine": 0.1707663203123957,
+          "top1_sequence": "soapbox",
+          "cluster": "soapbox",
+          "moment_rank": 1,
+          "video_rank": 1
+        },
+        {
+          "id": "test-neg-01",
+          "text": "a zebra",
+          "kind": "absent_category",
+          "top1_score": 0.00029436698342862825,
+          "top1_raw_cosine": 0.07669672660995275,
+          "top1_sequence": "libby"
+        },
+        {
+          "id": "test-neg-02",
+          "text": "a helicopter",
+          "kind": "absent_category",
+          "top1_score": 0.0004122844086082686,
+          "top1_raw_cosine": 0.07968782843090594,
+          "top1_sequence": "shooting"
+        },
+        {
+          "id": "test-neg-03",
+          "text": "a lion",
+          "kind": "absent_category",
+          "top1_score": 0.00018384281397182395,
+          "top1_raw_cosine": 0.07251760829240084,
+          "top1_sequence": "pigs"
+        },
+        {
+          "id": "test-neg-04",
+          "text": "a tractor",
+          "kind": "absent_category",
+          "top1_score": 0.02348500691648061,
+          "top1_raw_cosine": 0.11577371275052428,
+          "top1_sequence": "bmx-trees"
+        },
+        {
+          "id": "test-neg-05",
+          "text": "a polar bear",
+          "kind": "absent_category",
+          "top1_score": 0.000119043944923281,
+          "top1_raw_cosine": 0.06865981593728065,
+          "top1_sequence": "camel"
+        },
+        {
+          "id": "test-neg-06",
+          "text": "a piano",
+          "kind": "absent_category",
+          "top1_score": 0.0008216360742335357,
+          "top1_raw_cosine": 0.0858119119075127,
+          "top1_sequence": "shooting"
+        },
+        {
+          "id": "test-neg-07",
+          "text": "a firetruck",
+          "kind": "absent_category",
+          "top1_score": 0.0006811008374324065,
+          "top1_raw_cosine": 0.08414572151377797,
+          "top1_sequence": "india"
+        },
+        {
+          "id": "test-neg-08",
+          "text": "a purple car",
+          "kind": "absent_attribute",
+          "top1_score": 0.006838581860323725,
+          "top1_raw_cosine": 0.10467317886650562,
+          "top1_sequence": "car-roundabout"
+        },
+        {
+          "id": "test-neg-09",
+          "text": "a dalmatian",
+          "kind": "absent_attribute",
+          "top1_score": 0.00013283983812619835,
+          "top1_raw_cosine": 0.06963315699249506,
+          "top1_sequence": "dogs-jump"
+        },
+        {
+          "id": "test-neg-10",
+          "text": "a woman in a wedding dress",
+          "kind": "absent_attribute",
+          "top1_score": 0.0002137202828606838,
+          "top1_raw_cosine": 0.07385441759834066,
+          "top1_sequence": "breakdance"
+        }
+      ]
+    }
+  },
+  "wall_seconds": 38.1
+}

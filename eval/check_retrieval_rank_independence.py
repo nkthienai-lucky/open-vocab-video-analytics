@@ -7,7 +7,8 @@ cleared or flipped. If ranking only reads embeddings and label text the ranked u
 identical. Also reports how many stored observations are recovered ones, how many of the top-50
 results are, and how often a recovered result is a moment hit compared with the others.
 
-    PYTHONPATH=src:. python -m eval.check_retrieval_rank_independence --profile default --out <new.json>
+    PYTHONPATH=src:. python -m eval.check_retrieval_rank_independence --profile default \
+        --out <new.json>
 """
 
 from __future__ import annotations
