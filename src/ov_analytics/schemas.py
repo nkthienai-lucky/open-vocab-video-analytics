@@ -523,7 +523,17 @@ class PipelineConfig(_StrictModel):
 
     @classmethod
     def for_open_vocab(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
-        """Build a PipelineConfig with open-vocab tracker, CMC, adaptive stride, and Re-ID."""
+        """Build a PipelineConfig with open-vocab tracker, CMC, adaptive stride, and Re-ID.
+
+        With OWLv2 this admits low-score objects by objectness (`objectness_recovery`) and keeps a
+        low-score box only if its prompt beats a pool of distractor names (`vocab_competition`),
+        with three-hit confirmation. On the DAVIS dev videos that is recall `0.291 -> 0.380` with
+        no loss of precision and no more false tracks for prompts of absent classes
+        (STATUS.md section 2.15). To get the previous behaviour use `for_open_vocab_classic`, which
+        is also the profile for detectors that report neither objectness nor margins
+        (OmDet-Turbo, the CPU edge grounder): for them recovery would only lower the grounding
+        threshold and competition has nothing to read.
+        """
         defaults: dict[str, Any] = {
             "cam_id": cam_id,
             "keyframe_interval": 5,
@@ -543,6 +553,22 @@ class PipelineConfig(_StrictModel):
         return cls(**defaults)
 
     @classmethod
+    def for_open_vocab_classic(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
+        """`for_open_vocab` as it was before objectness recovery and vocabulary competition.
+
+        Two-hit confirmation, no recovery, no competition. The opt-out for OWLv2, and the profile
+        for detectors that report no objectness and no margin (OmDet-Turbo, the CPU edge grounder):
+        recovery would only lower their grounding threshold and competition has nothing to read.
+        """
+        defaults: dict[str, Any] = {
+            "tracker": open_vocab_tracker_preset(),
+            "objectness_recovery": ObjectnessRecoveryConfig(),
+            "vocab_competition": VocabCompetitionConfig(),
+        }
+        defaults.update(overrides)
+        return cls.for_open_vocab(cam_id, **defaults)
+
+    @classmethod
     def for_cpu_edge(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
         """`for_open_vocab` for a live stream on a CPU-only box.
 
@@ -558,16 +584,16 @@ class PipelineConfig(_StrictModel):
             "cmc_max_width": 320,
         }
         defaults.update(overrides)
-        return cls.for_open_vocab(cam_id, **defaults)
+        return cls.for_open_vocab_classic(cam_id, **defaults)
 
     @classmethod
     def for_open_vocab_search(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
-        """`for_open_vocab` tuned for building a search index: more recall, more false tracks.
+        """`for_open_vocab` tuned for building a search index: more recall, slower to confirm.
 
-        Objectness recovery, keyframe interval 3 and four-hit confirmation, selected and measured
-        together with OWLv2 (STATUS.md section 2.11). Not for live monitoring or class-based
-        alerts: it raises false tracks for prompted classes that are not in the video, and short
-        tracks take longer to appear.
+        Keyframe interval 3 and four-hit confirmation on top of objectness recovery and vocabulary
+        competition, selected and measured together with OWLv2 (STATUS.md sections 2.11 and 2.15).
+        Not for live monitoring or class-based alerts: short tracks take longer to appear, and
+        grounding runs on `39%` more frames.
         """
         defaults: dict[str, Any] = {
             "keyframe_interval": 3,

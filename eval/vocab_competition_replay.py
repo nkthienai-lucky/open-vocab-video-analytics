@@ -34,17 +34,20 @@ from ov_analytics.schemas import OpenVocabDetection
 
 RECOVERY = {"objectness_recovery": {"enabled": True}}
 COMPETITION = {"vocab_competition": {"enabled": True}}
+# `classic` is `for_open_vocab` as it was before this study (STATUS 2.15); the arms are spelled out
+# on top of it so they do not move with the defaults. `search_ref` is the search profile without
+# competition.
 ARMS: dict[str, dict[str, Any]] = {
-    "default": {"profile": "default"},
-    "default_c": {"profile": "default", "pipeline": COMPETITION},
-    "live_r2": {"profile": "default", "pipeline": RECOVERY},
-    "live_c2": {"profile": "default", "pipeline": {**RECOVERY, **COMPETITION}},
+    "default": {"profile": "classic"},
+    "default_c": {"profile": "classic", "pipeline": COMPETITION},
+    "live_r2": {"profile": "classic", "pipeline": RECOVERY},
+    "live_c2": {"profile": "classic", "pipeline": {**RECOVERY, **COMPETITION}},
     "live_c3": {
-        "profile": "default",
+        "profile": "classic",
         "pipeline": {**RECOVERY, **COMPETITION},
         "tracker": {"min_consecutive_frames": 3},
     },
-    "search_ref": {"profile": "search"},
+    "search_ref": {"profile": "search", "pipeline": {"vocab_competition": {"enabled": False}}},
     "search_c": {"profile": "search", "pipeline": COMPETITION},
 }
 MAX_MARGIN = 1000.0

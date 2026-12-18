@@ -51,6 +51,7 @@ MODELS_DIR = REPO_ROOT / "data" / "models"
 SPLIT_PATH = REPO_ROOT / "eval" / "davis_quality" / "split.json"
 PROFILES = {
     "default": PipelineConfig.for_open_vocab,
+    "classic": PipelineConfig.for_open_vocab_classic,
     "search": PipelineConfig.for_open_vocab_search,
 }
 QUERIES_PATH = REPO_ROOT / "eval" / "davis_quality" / "retrieval_queries.json"

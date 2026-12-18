@@ -39,20 +39,32 @@ ABSENT_PROMPTS = (
 
 _RECOVERY = {"objectness_recovery": {"enabled": True}}
 _COMPETITION = {"vocab_competition": {"enabled": True}}
+# What `default` and `search` mean follows `for_open_vocab` and `for_open_vocab_search`. The
+# artifacts of STATUS 2.9-2.14 were made when those had no recovery and no competition; their
+# `default` is `classic` here and their `search` is `search_without_competition`.
 CONFIGS: dict[str, dict[str, Any]] = {
+    "classic": {"profile": "classic", "pipeline": {}},
     "default": {"profile": "default", "pipeline": {}},
     "search": {"profile": "search", "pipeline": {}},
+    "search_without_competition": {
+        "profile": "search",
+        "pipeline": {"vocab_competition": {"enabled": False}},
+    },
     "search_without_recovery": {
         "profile": "search",
-        "pipeline": {"objectness_recovery": {"enabled": False}},
+        "pipeline": {
+            "objectness_recovery": {"enabled": False},
+            "vocab_competition": {"enabled": False},
+        },
     },
-    # Vocabulary competition (STATUS 2.15): the live candidates and the search profile with it.
+    # STATUS 2.15: the live candidate and its ablation, defined on `classic` so they do not move
+    # with the defaults, and the search profile with competition spelled out.
     "live_c3": {
-        "profile": "default",
+        "profile": "classic",
         "pipeline": {**_RECOVERY, **_COMPETITION},
         "tracker": {"min_consecutive_frames": 3},
     },
-    "default_c": {"profile": "default", "pipeline": _COMPETITION},
+    "default_c": {"profile": "classic", "pipeline": _COMPETITION},
     "search_c": {"profile": "search", "pipeline": _COMPETITION},
 }
 
