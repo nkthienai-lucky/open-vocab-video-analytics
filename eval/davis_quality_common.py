@@ -31,6 +31,7 @@ from cv_edge_sdk.ingest.protocol import VideoFrame
 from cv_edge_sdk.tracking.tracker import UnifiedTrackerConfig
 
 from ov_analytics.adapters.grounding_dino import OmDetTurboGrounder
+from ov_analytics.adapters.omdet_trt import DEFAULT_OMDET_TRT_ENGINE, OmdetTurboTrtGrounder
 from ov_analytics.adapters.owlv2 import (
     DEFAULT_OWLV2_MODEL,
     Owlv2Adapter,
@@ -61,6 +62,17 @@ DAVIS_FPS = 24.0
 def load_split(path: Path = SPLIT_PATH) -> dict[str, list[str]]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     return {"dev": list(raw["dev"]), "test": list(raw["test"])}
+
+
+def parse_shard(spec: str | None) -> tuple[int, int] | None:
+    """`"I/N"` -> `(I, N)`: this process takes sequences I, I+N, ... of the sorted split."""
+    if spec is None:
+        return None
+    index, _, count = spec.partition("/")
+    i, n = int(index), int(count)
+    if not 0 <= i < n:
+        raise ValueError(f"shard must be I/N with 0 <= I < N, got {spec!r}")
+    return i, n
 
 
 def load_queries() -> dict[str, Any]:
@@ -138,10 +150,19 @@ def owlv2_grounder(
 ) -> Any:
     """`Owlv2Adapter` in PyTorch, or on a TensorRT engine from `data/models/` if one is named.
 
-    `detector="omdet-turbo"` selects the opt-in OmDet-Turbo grounder instead.
+    `detector="omdet-turbo"` selects the opt-in OmDet-Turbo grounder (PyTorch) instead and
+    `detector="omdet-turbo-trt"` the same model on a TensorRT engine (`engine` names a file in
+    `data/models/`, default `omdet_turbo_dyn_fp16.engine`); a missing engine is an error here, never
+    a silent fall back to another detector.
     """
     if detector == "union":
         return UnionGrounder(device=device, **kwargs)
+    if detector == "omdet-turbo-trt":
+        if kwargs:
+            raise ValueError("omdet-turbo-trt takes no OWLv2 options")
+        return OmdetTurboTrtGrounder(
+            device=device, engine_path=None if engine is None else MODELS_DIR / engine
+        )
     if detector == "omdet-turbo":
         if engine is not None or kwargs:
             raise ValueError("omdet-turbo takes no engine or OWLv2 options")
@@ -221,7 +242,7 @@ def _array_digest(arr: np.ndarray) -> str:
 
 # Optional detection fields that are left out of a memo row while they are None, so that a memo
 # written by this checkout still loads in a checkout whose `OpenVocabDetection` forbids the key.
-_OPTIONAL_MEMO_KEYS = ("margin",)
+_OPTIONAL_MEMO_KEYS = ("margin", "raw_conf")
 
 
 def memo_row(detection: OpenVocabDetection) -> dict[str, Any]:
@@ -271,7 +292,12 @@ class CachedGrounder:
         if self._kwargs.get("detector") is not None:
             parts.append(_source_digest("ov_analytics.adapters.grounding_dino"))
         engine = self._kwargs.get("engine")
-        if engine is not None:
+        if self._kwargs.get("detector") == "omdet-turbo-trt":
+            parts.append(_source_digest("ov_analytics.adapters.omdet_trt"))
+            parts.append(
+                _file_digest(DEFAULT_OMDET_TRT_ENGINE if engine is None else MODELS_DIR / engine)
+            )
+        elif engine is not None:
             parts.append(_source_digest("ov_analytics.adapters.owlv2_fast"))
             parts.append(_file_digest(MODELS_DIR / str(engine)))
         return _digest(*parts)

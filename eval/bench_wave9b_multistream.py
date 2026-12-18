@@ -14,6 +14,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ import cv2
 import numpy as np
 from cv_edge_sdk.ingest.protocol import VideoFrame
 
+from ov_analytics.adapters.omdet_trt import OmdetTurboTrtGrounder
 from ov_analytics.adapters.owlv2 import (
     Owlv2Adapter,
     build_owlv2_trt_engine,
@@ -298,9 +300,10 @@ def _bench_paced_config(
     async_grounding: bool,
     iou_threshold: float,
     probe: NvmlGpuProbe,
+    detector: str = "owlv2",
 ) -> dict[str, Any]:
     owl_runner: TrtMultiTensorRunner | None = None
-    grounder: Owlv2Adapter | None = None
+    grounder: Owlv2Adapter | OmdetTurboTrtGrounder | None = None
     vision_encoder: Siglip2EdgeVisionEncoder | None = None
     text_encoder: Siglip2Encoder | None = None
     with tempfile.TemporaryDirectory(prefix=f"ov_w9b_paced_{name}_") as tmp:
@@ -315,10 +318,16 @@ def _bench_paced_config(
             text_encoder = Siglip2Encoder(device="cpu", batch_size=8, estimated_vram_mb=0)
             text_encoder.load()
             index.set_calibration(text_encoder.logit_scale, text_encoder.logit_bias)
-            owl_runner = TrtMultiTensorRunner(
-                owlv2_engine, backend_name="trt_fp16", verify_sha256=True, strict_meta=True
-            )
-            grounder = Owlv2Adapter(estimated_vram_mb=800, governor=gov, vision_runner=owl_runner)
+            vram_before_load = int(probe.used_vram_mb())
+            if detector == "omdet-turbo-trt":
+                grounder = OmdetTurboTrtGrounder(estimated_vram_mb=600, governor=gov)
+            else:
+                owl_runner = TrtMultiTensorRunner(
+                    owlv2_engine, backend_name="trt_fp16", verify_sha256=True, strict_meta=True
+                )
+                grounder = Owlv2Adapter(
+                    estimated_vram_mb=800, governor=gov, vision_runner=owl_runner
+                )
             vision_encoder = Siglip2EdgeVisionEncoder(
                 siglip2_engine,
                 backend="trt_fp16",
@@ -334,22 +343,45 @@ def _bench_paced_config(
             vision_encoder.load()
             # Warm up kernels and the text-embedding cache outside the timed window.
             warm = [clip.frames[0] for clip in clips.values()]
-            grounder.ground_batch(warm, _PROMPTS)
+            if hasattr(grounder, "ground_batch"):
+                grounder.ground_batch(warm, _PROMPTS)
             grounder.ground(warm[0], _PROMPTS)
             vision_encoder.encode_crops(warm)
+            vram_loaded = int(probe.used_vram_mb())
 
-            result = _run_paced_pool(
-                clips=clips,
-                fps=fps,
-                frames_per_stream=frames_per_stream,
-                async_grounding=async_grounding,
-                grounder=grounder,
-                encoder=vision_encoder,
-                index=index,
-                governor=gov,
-                iou_threshold=iou_threshold,
-            )
+            peak = [vram_loaded]
+            stop_sampling = threading.Event()
+
+            def _sample() -> None:
+                while not stop_sampling.is_set():
+                    peak[0] = max(peak[0], int(probe.used_vram_mb()))
+                    stop_sampling.wait(0.05)
+
+            sampler = threading.Thread(target=_sample, daemon=True)
+            sampler.start()
+            try:
+                result = _run_paced_pool(
+                    clips=clips,
+                    fps=fps,
+                    frames_per_stream=frames_per_stream,
+                    async_grounding=async_grounding,
+                    grounder=grounder,
+                    encoder=vision_encoder,
+                    index=index,
+                    governor=gov,
+                    iou_threshold=iou_threshold,
+                )
+            finally:
+                stop_sampling.set()
+                sampler.join()
             result["nvml_vram_mb_after_run"] = int(probe.used_vram_mb())
+            result["nvml_vram_mb"] = {
+                "before_model_load": vram_before_load,
+                "after_load_and_warmup": vram_loaded,
+                "peak_during_run": peak[0],
+                "device_total": int(probe.total_vram_mb()),
+            }
+            result["detector"] = detector
             result["owlv2_engine"] = str(owlv2_engine)
             return result
         finally:
@@ -377,27 +409,64 @@ def _git_revision() -> dict[str, Any]:
     }
 
 
+def _gpu_idle_sample(seconds: int = 4) -> dict[str, Any]:
+    """`nvidia-smi` utilisation and compute processes other than this one, for a short window."""
+    import os
+
+    time.sleep(1.5)  # utilisation is an average over the last interval: skip our own tail
+    util: list[int] = []
+    for _ in range(seconds):
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        util.append(int(out.split()[0]))
+        time.sleep(1.0)
+    apps = subprocess.run(
+        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    others = [p for p in apps if p.isdigit() and int(p) != os.getpid()]
+    return {
+        "utilization_samples": util,
+        "other_compute_processes": len(others),
+        "idle": max(util) <= 5 and not others,
+    }
+
+
 def _run_paced_benchmark(args: argparse.Namespace, scenes: Sequence[str], out: Path) -> None:
     clips = {s: _load_scene_clip(s) for s in scenes}
     probe = NvmlGpuProbe(device_index=0)
-    runs = {
-        name: _bench_paced_config(
+    modes = {"sync_b1": False, "async_b1": True}
+    all_modes = {**modes, "async_dynamic_b4": True}
+    selected = args.modes or (list(modes) if args.detector != "owlv2" else list(all_modes))
+    runs: dict[str, Any] = {}
+    for name in selected:
+        engine = args.b4_engine if name == "async_dynamic_b4" else args.b1_engine
+        before = _gpu_idle_sample()
+        result = _bench_paced_config(
             name=name,
             owlv2_engine=engine,
             siglip2_engine=args.siglip2_engine,
             clips=clips,
             fps=args.paced_fps,
             frames_per_stream=args.paced_frames_per_stream,
-            async_grounding=is_async,
+            async_grounding=all_modes[name],
             iou_threshold=args.iou_threshold,
             probe=probe,
+            detector=args.detector,
         )
-        for name, engine, is_async in (
-            ("sync_b1", args.b1_engine, False),
-            ("async_b1", args.b1_engine, True),
-            ("async_dynamic_b4", args.b4_engine, True),
-        )
-    }
+        after = _gpu_idle_sample()
+        result["gpu_idle"] = {
+            "before": before,
+            "after": after,
+            "valid": bool(before["idle"] and after["idle"]),
+        }
+        runs[name] = result
     report = {
         "git": _git_revision(),
         "hardware": {"gpu_total_vram_mb": probe.total_vram_mb()},
@@ -841,6 +910,20 @@ def main() -> None:
     )
     parser.add_argument("--paced-frames-per-stream", type=int, default=600)
     parser.add_argument("--iou-threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--detector",
+        choices=("owlv2", "omdet-turbo-trt"),
+        default="owlv2",
+        help="with --paced-fps: the detector under test (default owlv2, b1 engine)",
+    )
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        choices=("sync_b1", "async_b1", "async_dynamic_b4"),
+        default=None,
+        help="with --paced-fps: which modes to run (default: all three for owlv2, the first two "
+        "for omdet-turbo-trt)",
+    )
     args = parser.parse_args()
 
     if args.paced_fps is not None and not args.paced_fps > 0:

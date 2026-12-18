@@ -24,11 +24,13 @@ from fastapi.responses import HTMLResponse
 
 from ov_analytics.adapters import (
     BaseEmbeddingEncoder,
+    OmdetTurboTrtGrounder,
     Owlv2Adapter,
     Sam2VideoTrackerAdapter,
     Siglip2Encoder,
     SmolVLM2Adapter,
 )
+from ov_analytics.adapters.omdet_trt import load_omdet_trt_or_none
 from ov_analytics.api import RtspStreamManager, ServiceState, create_app
 from ov_analytics.api.server import run_server
 from ov_analytics.index import SemanticVideoIndex
@@ -53,6 +55,16 @@ from ov_analytics.schemas import BoxPromptSpec, PipelineConfig, TrackMaskRecord
 #   SmolVLM2    2600: NF4, 2034 MiB NVML above baseline
 #                     (docs/benchmarks/m4_vlm_distillation_benchmark.json); margin 566 MiB (28%)
 OWLV2_ESTIMATED_VRAM_MB = 800
+#   OmDet-Turbo TRT 600: engine 111 MiB + activations 38 MiB, 164-230 MiB device-wide added by
+#                     loading it, CUDA context excluded (docs/benchmarks/omdet_trt_vram_idle.json);
+#                     855 MiB device-wide in use in the paced run with SigLIP 2 loaded
+#                     (docs/benchmarks/omdet_trt_paced_omdet_turbo_trt_run1.json); rounded up
+#                     It replaces OWLv2 (800) in the hot tier when `--detector omdet-turbo-trt`
+#                     is chosen, so the sum only drops
+OMDET_TRT_ESTIMATED_VRAM_MB = 600
+# Detector of the live scenario demo. OmDet-Turbo on TensorRT is opt-in: the frozen rule in
+# eval/davis_quality/selection_rule_omdet_trt.json did not hold (STATUS.md section 2.16).
+LIVE_DETECTOR_DEFAULT = "owlv2"
 SIGLIP2_ESTIMATED_VRAM_MB = 1200
 SAM2_ESTIMATED_VRAM_MB = 1800
 SMOLVLM2_ESTIMATED_VRAM_MB = 2600
@@ -945,11 +957,33 @@ _DASHBOARD_HTML = """<!doctype html>
 """
 
 
+def live_profile(grounder: object, *, classic: bool) -> Callable[..., PipelineConfig]:
+    """The pipeline profile for `grounder`: the classic one if asked for or if it cannot do better.
+
+    `PipelineConfig.for_open_vocab` turns on objectness recovery and vocabulary competition,
+    which read the objectness and margins OWLv2 reports. OmDet-Turbo on TensorRT reports neither
+    (STATUS.md section 2.16 was measured on the classic profile), so with it recovery would only
+    lower the grounding threshold and competition has nothing to read: it always gets the classic
+    profile.
+    """
+    if classic or isinstance(grounder, OmdetTurboTrtGrounder):
+        return PipelineConfig.for_open_vocab_classic
+    return PipelineConfig.for_open_vocab
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Official 3-Tier Open-Vocab Demo Server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8088)
     parser.add_argument("--no-trt-owlv2", action="store_true")
+    parser.add_argument(
+        "--detector",
+        choices=("owlv2", "omdet-turbo-trt"),
+        default=LIVE_DETECTOR_DEFAULT,
+        help="live scenario demo: the open-vocabulary detector. omdet-turbo-trt needs `timm`, "
+        "the weights and an engine (see STATUS.md section 2.16); if any is missing it falls back "
+        "to owlv2 with a one-line warning",
+    )
     parser.add_argument("--no-trt-siglip2", action="store_true")
     parser.add_argument("--no-async-grounding", action="store_true")
     parser.add_argument(
@@ -1003,7 +1037,7 @@ def main() -> None:
     index: SemanticVideoIndex | None = None
     text_encoder: Siglip2Encoder | None = None
     owl_runner: TrtMultiTensorRunner | None = None
-    grounder: Owlv2Adapter | None = None
+    grounder: Owlv2Adapter | OmdetTurboTrtGrounder | None = None
     vision_encoder: BaseEmbeddingEncoder | None = None
     stream_mgr: RtspStreamManager | None = None
     sam2: Sam2VideoTrackerAdapter | None = None
@@ -1023,20 +1057,12 @@ def main() -> None:
         active_scene = {"id": "vn_traffic"}
         scene_lock = threading.RLock()
 
-        make_config = (
-            PipelineConfig.for_open_vocab_classic
-            if args.classic_profile
-            else PipelineConfig.for_open_vocab
-        )
-        cfg = make_config(
-            cam_id="ov_demo_cam0",
-            keyframe_interval=5,
-            max_crops_per_keyframe=6,
-            async_grounding=not args.no_async_grounding,
-            store_thumbnails=True,
-        )
         probe = NvmlGpuProbe(device_index=0)
-        gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
+        # The pipeline profile is chosen once the detector is known (`live_profile`); the VRAM
+        # budget is the same in every profile.
+        gov = VramBudgetGovernor(
+            PipelineConfig.for_open_vocab_classic("ov_demo_cam0").vram_budget, probe=probe
+        )
         index = SemanticVideoIndex(
             tmp_dir / "demo.sqlite3",
             max_entries=10_000,
@@ -1048,16 +1074,21 @@ def main() -> None:
         text_encoder.load()
         index.set_calibration(text_encoder.logit_scale, text_encoder.logit_bias)
 
-        if not args.no_trt_owlv2 and OWLV2_ENGINE_PATH.is_file():
-            owl_runner = TrtMultiTensorRunner(
-                OWLV2_ENGINE_PATH,
-                backend_name="trt_fp16",
-                verify_sha256=True,
-                strict_meta=True,
+        if args.detector == "omdet-turbo-trt":
+            grounder = load_omdet_trt_or_none(
+                estimated_vram_mb=OMDET_TRT_ESTIMATED_VRAM_MB, governor=gov
             )
-        grounder = Owlv2Adapter(
-            estimated_vram_mb=OWLV2_ESTIMATED_VRAM_MB, governor=gov, vision_runner=owl_runner
-        )
+        if grounder is None:
+            if not args.no_trt_owlv2 and OWLV2_ENGINE_PATH.is_file():
+                owl_runner = TrtMultiTensorRunner(
+                    OWLV2_ENGINE_PATH,
+                    backend_name="trt_fp16",
+                    verify_sha256=True,
+                    strict_meta=True,
+                )
+            grounder = Owlv2Adapter(
+                estimated_vram_mb=OWLV2_ESTIMATED_VRAM_MB, governor=gov, vision_runner=owl_runner
+            )
 
         if not args.no_trt_siglip2 and SIGLIP2_ENGINE_PATH.is_file():
             edge_encoder = Siglip2EdgeVisionEncoder(
@@ -1080,6 +1111,13 @@ def main() -> None:
             gpu_siglip.load()
             vision_encoder = gpu_siglip
         grounder.load()
+        cfg = live_profile(grounder, classic=args.classic_profile)(
+            cam_id="ov_demo_cam0",
+            keyframe_interval=5,
+            max_crops_per_keyframe=6,
+            async_grounding=not args.no_async_grounding,
+            store_thumbnails=True,
+        )
 
         pipeline: AnnotatedDemoHotPathPipeline | None = None
         pipeline = AnnotatedDemoHotPathPipeline(

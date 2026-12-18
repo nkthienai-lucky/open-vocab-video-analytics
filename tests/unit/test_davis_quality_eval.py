@@ -295,6 +295,36 @@ def test_cached_grounder_only_builds_the_adapter_on_a_miss(tmp_path: Path) -> No
     other.close()
 
 
+def test_memo_rows_omit_raw_conf_unless_the_detector_reports_one(tmp_path: Path) -> None:
+    """Rows must stay readable by code that predates `OpenVocabDetection.raw_conf`."""
+    plain = OpenVocabDetection(xyxy=(0, 0, 9, 9), conf=0.5, label="dog", prompt_index=0)
+    scored = plain.model_copy(update={"raw_conf": 0.6})
+    assert "raw_conf" not in common.memo_row(plain)
+    assert common.memo_row(scored)["raw_conf"] == 0.6
+    old_schema_keys = {k for k in plain.model_dump() if k not in ("raw_conf", "margin")}
+    assert set(common.memo_row(plain)) == old_schema_keys
+
+    class _Adapter(_ScriptedGrounder):
+        def unload(self) -> None:
+            return None
+
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    grounder = common.CachedGrounder(
+        kwargs={},
+        device="cpu",
+        cache_path=tmp_path / "d.sqlite3",
+        factory=lambda **_k: _Adapter(),  # type: ignore[arg-type,return-value]
+    )
+    grounder.ground(frame, ["a dog"], score_threshold=0.18)
+    key_rows = [
+        json.loads(bytes(v))
+        for (v,) in grounder._store._con.execute("SELECT value FROM kv").fetchall()
+    ]
+    grounder.close()
+    assert key_rows
+    assert all("raw_conf" not in row for rows in key_rows for row in rows)
+
+
 class _FakeSiglip:
     model_id = "fake/siglip"
     revision = "r1"

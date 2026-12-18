@@ -112,6 +112,9 @@ class OpenVocabDetection(_StrictModel):
     prompt_index: int = Field(ge=0)
     # Class-agnostic probability that the box contains an object, if the detector predicts one.
     objectness: float | None = Field(default=None, ge=0.0, le=1.0)
+    # The detector's own score before any monotone map onto the reported scale of `conf`, for
+    # detectors that apply one (OmDet-Turbo). None when `conf` is the detector's own score.
+    raw_conf: float | None = Field(default=None, ge=0.0, le=1.0)
     # Logit of the prompt minus the best logit among the distractor names it competed with in the
     # same class head (`ov_analytics.adapters.vocab_competition`), if the detector computed one.
     margin: float | None = Field(default=None, ge=-1e4, le=1e4)

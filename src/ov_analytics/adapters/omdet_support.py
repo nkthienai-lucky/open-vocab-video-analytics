@@ -23,12 +23,15 @@ def omdet_missing_dependency() -> str | None:
     return None
 
 
-def omdet_unavailable_reason(*, check_weights: bool = True) -> str | None:
+def omdet_unavailable_reason(
+    *, check_weights: bool = True, allow_download: bool = True
+) -> str | None:
     """One-line reason OmDet-Turbo cannot run here (package or weights), or None if it can.
 
     With `check_weights` the pinned checkpoint is looked up in the local Hugging Face cache and
-    fetched if it is missing, so a first run on a machine without network fails here, with a
-    message, and not halfway through indexing.
+    fetched if it is missing (unless `allow_download` is false, which only looks at the cache), so
+    a first run on a machine without network fails here, with a message, and not halfway through
+    indexing.
     """
     reason = omdet_missing_dependency()
     if reason is not None or not check_weights:
@@ -38,11 +41,16 @@ def omdet_unavailable_reason(*, check_weights: bool = True) -> str | None:
 
         from ov_analytics.adapters.grounding_dino import OMDET_TURBO_MODEL, OMDET_TURBO_REVISION
 
-        snapshot_download(OMDET_TURBO_MODEL, revision=OMDET_TURBO_REVISION)
+        snapshot_download(
+            OMDET_TURBO_MODEL,
+            revision=OMDET_TURBO_REVISION,
+            local_files_only=not allow_download,
+        )
     except Exception as exc:
         return (
-            f"the OmDet-Turbo weights ({OMDET_TURBO_MODEL}) are not in the local cache and "
-            f"could not be downloaded: {type(exc).__name__}"
+            f"the OmDet-Turbo weights ({OMDET_TURBO_MODEL}) are not in the local cache"
+            + ("" if not allow_download else " and could not be downloaded")
+            + f": {type(exc).__name__}"
         )
     return None
 
