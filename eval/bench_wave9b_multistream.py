@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -215,6 +216,7 @@ def _run_paced_pool(
     tracker_backend: Literal["auto", "rust", "python"] = "rust",
     governor: VramBudgetGovernor | None = None,
     iou_threshold: float = 0.5,
+    profile: str = "classic",
 ) -> dict[str, Any]:
     """Run one camera per clip at `fps` with drop-oldest capture and summarise output quality."""
     batcher = BatchedGrounderProxy(grounder, max_batch_size=4, max_batch_wait_ms=8.0)
@@ -223,7 +225,12 @@ def _run_paced_pool(
     pipes: dict[str, _RecordingPipeline] = {}
     try:
         for scene, clip in clips.items():
-            cfg = PipelineConfig.for_open_vocab_classic(
+            factory = (
+                PipelineConfig.for_open_vocab
+                if profile == "default"
+                else PipelineConfig.for_open_vocab_classic
+            )
+            cfg = factory(
                 cam_id=scene,
                 keyframe_interval=5,
                 embedding_dim=embedding_dim,
@@ -301,11 +308,13 @@ def _bench_paced_config(
     iou_threshold: float,
     probe: NvmlGpuProbe,
     detector: str = "owlv2",
+    profile: str = "classic",
 ) -> dict[str, Any]:
     owl_runner: TrtMultiTensorRunner | None = None
     grounder: Owlv2Adapter | OmdetTurboTrtGrounder | None = None
     vision_encoder: Siglip2EdgeVisionEncoder | None = None
     text_encoder: Siglip2Encoder | None = None
+    timing_on = [False]
     with tempfile.TemporaryDirectory(prefix=f"ov_w9b_paced_{name}_") as tmp:
         index = SemanticVideoIndex(
             Path(tmp) / f"{name}.sqlite3",
@@ -341,6 +350,28 @@ def _bench_paced_config(
             )
             grounder.load()
             vision_encoder.load()
+            if profile == "default":
+                # The pipelines ask for these when they are built, which is inside the timed
+                # window; the first call encodes the distractor pool, so do it before the warm-up.
+                for name_ in ("enable_objectness", "enable_vocab_competition"):
+                    enable = getattr(grounder, name_, None)
+                    if callable(enable):
+                        enable()
+            ground_ms: list[float] = []
+            for method in ("ground", "ground_batch"):
+                inner = getattr(grounder, method, None)
+                if inner is None:
+                    continue
+
+                def _timed(*a: Any, _inner: Any = inner, **kw: Any) -> Any:
+                    t_call = time.perf_counter()
+                    try:
+                        return _inner(*a, **kw)
+                    finally:
+                        if timing_on[0]:
+                            ground_ms.append((time.perf_counter() - t_call) * 1000.0)
+
+                setattr(grounder, method, _timed)
             # Warm up kernels and the text-embedding cache outside the timed window.
             warm = [clip.frames[0] for clip in clips.values()]
             if hasattr(grounder, "ground_batch"):
@@ -359,6 +390,7 @@ def _bench_paced_config(
 
             sampler = threading.Thread(target=_sample, daemon=True)
             sampler.start()
+            timing_on[0] = True
             try:
                 result = _run_paced_pool(
                     clips=clips,
@@ -370,8 +402,10 @@ def _bench_paced_config(
                     index=index,
                     governor=gov,
                     iou_threshold=iou_threshold,
+                    profile=profile,
                 )
             finally:
+                timing_on[0] = False
                 stop_sampling.set()
                 sampler.join()
             result["nvml_vram_mb_after_run"] = int(probe.used_vram_mb())
@@ -383,6 +417,14 @@ def _bench_paced_config(
             }
             result["detector"] = detector
             result["owlv2_engine"] = str(owlv2_engine)
+            result["profile"] = profile
+            result["adapter_call_ms"] = {
+                "calls": len(ground_ms),
+                "p50": round(float(np.percentile(ground_ms, 50)), 2) if ground_ms else None,
+                "p95": round(float(np.percentile(ground_ms, 95)), 2) if ground_ms else None,
+                "note": "wall time of each ground()/ground_batch() call of the adapter, "
+                "excluding the batcher queue wait; a batch call is one sample",
+            }
             return result
         finally:
             if grounder is not None:
@@ -448,6 +490,7 @@ def _run_paced_benchmark(args: argparse.Namespace, scenes: Sequence[str], out: P
     for name in selected:
         engine = args.b4_engine if name == "async_dynamic_b4" else args.b1_engine
         before = _gpu_idle_sample()
+        load_before = os.getloadavg()[0]
         result = _bench_paced_config(
             name=name,
             owlv2_engine=engine,
@@ -459,7 +502,9 @@ def _run_paced_benchmark(args: argparse.Namespace, scenes: Sequence[str], out: P
             iou_threshold=args.iou_threshold,
             probe=probe,
             detector=args.detector,
+            profile=args.profile,
         )
+        result["loadavg_1min_before_run"] = round(load_before, 2)
         after = _gpu_idle_sample()
         result["gpu_idle"] = {
             "before": before,
@@ -477,6 +522,7 @@ def _run_paced_benchmark(args: argparse.Namespace, scenes: Sequence[str], out: P
             "playback": "DAVIS-2017 480p, all frames of each sequence, ping-pong",
             "capture": "real-time, 1-slot drop-oldest",
             "keyframe_interval": 5,
+            "profile": args.profile,
             "prompts": list(_PROMPTS),
             "box_recall": (
                 f"class-agnostic, one-to-one, IoU >= {args.iou_threshold} against boxes of "
@@ -915,6 +961,13 @@ def main() -> None:
         choices=("owlv2", "omdet-turbo-trt"),
         default="owlv2",
         help="with --paced-fps: the detector under test (default owlv2, b1 engine)",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("classic", "default"),
+        default="classic",
+        help="with --paced-fps: PipelineConfig.for_open_vocab_classic (default, as before) or "
+        "for_open_vocab (recovery + vocabulary competition + three hits)",
     )
     parser.add_argument(
         "--modes",
