@@ -189,13 +189,12 @@ def _ingest_video(
     grounder: BaseOpenVocabGrounder,
     encoder: BaseEmbeddingEncoder,
     prompts: Sequence[str],
+    make_config: Callable[..., PipelineConfig] = PipelineConfig.for_open_vocab_search,
 ) -> int:
     """Run the Tier 1 pipeline over one file, synchronously, and return the frames read."""
     source = OpenCvVideoSource(path, cam_id=cam_id)
     source.open()
-    config = PipelineConfig.for_open_vocab_search(
-        cam_id=cam_id, embedding_dim=encoder.dim, store_thumbnails=True
-    )
+    config = make_config(cam_id=cam_id, embedding_dim=encoder.dim, store_thumbnails=True)
     pipeline = HotPathPipeline(
         config, grounder=grounder, encoder=encoder, index=index, publish_jpeg=False
     )
@@ -215,6 +214,7 @@ def ingest_folder(
     encoder: BaseEmbeddingEncoder,
     make_grounder: Callable[[], BaseOpenVocabGrounder],
     prompts: Sequence[str],
+    make_config: Callable[..., PipelineConfig] = PipelineConfig.for_open_vocab_search,
     log: Callable[[str], None] = print,
 ) -> IngestReport:
     """Bring `index` in line with the videos in `videos_dir`.
@@ -295,7 +295,13 @@ def ingest_folder(
         started = time.monotonic()
         try:
             frames = _ingest_video(
-                target, path, index, grounder=grounder, encoder=encoder, prompts=prompts
+                target,
+                path,
+                index,
+                grounder=grounder,
+                encoder=encoder,
+                prompts=prompts,
+                make_config=make_config,
             )
         except Exception as exc:
             if not _is_video_error(exc):
