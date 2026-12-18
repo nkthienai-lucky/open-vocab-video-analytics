@@ -142,6 +142,9 @@ class _KeyValueStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Several benchmark processes may share one memo; wait for the writer instead of failing.
         self._con = sqlite3.connect(path, timeout=120.0)
+        # A memo can be recomputed, so durability is not worth an fsync per row.
+        self._con.execute("PRAGMA journal_mode=WAL")
+        self._con.execute("PRAGMA synchronous=OFF")
         self._con.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value BLOB)")
 
     def get(self, key: str) -> bytes | None:

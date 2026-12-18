@@ -6,6 +6,7 @@ from typing import Literal
 
 from ov_analytics.adapters.edge_grounder import EdgeOpenVocabAdapter
 from ov_analytics.adapters.grounding_dino import GroundingDinoAdapter, OmDetTurboGrounder
+from ov_analytics.adapters.omdet_support import require_omdet_dependencies
 from ov_analytics.adapters.owlv2 import Owlv2Adapter, export_owlv2_vision_onnx
 from ov_analytics.adapters.protocols import (
     BaseEmbeddingEncoder,
@@ -31,6 +32,7 @@ def create_open_vocab_grounder(
     if name == "owlv2":
         return Owlv2Adapter(device=device)
     if name == "omdet-turbo":
+        require_omdet_dependencies()
         return OmDetTurboGrounder(device=device)
     raise ValueError(f"unknown open-vocabulary grounder {name!r}")
 
