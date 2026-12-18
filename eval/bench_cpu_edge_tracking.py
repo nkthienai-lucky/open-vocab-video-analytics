@@ -201,7 +201,7 @@ def run(args: argparse.Namespace) -> None:
         "provenance": common.provenance(SPLIT),
         "protocol": {
             "vocabulary": list(vocabulary),
-            "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab, sync embedding",
+            "pipeline": "HotPathPipeline, PipelineConfig.for_open_vocab_classic, sync embedding",
             "overrides": PIPELINE,
             "score_map": anchors,
             "lag": "L=0 sync grounding; L>0 async path, detections delivered L frames late",

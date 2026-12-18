@@ -1,0 +1,76 @@
+{
+  "live_c3_vs_default": {
+    "L=0": {
+      "recall": {
+        "before": 0.512,
+        "after": 0.5082,
+        "delta": -0.0038,
+        "delta_ci95": [
+          -0.0139,
+          0.0
+        ]
+      },
+      "precision": {
+        "before": 0.777,
+        "after": 0.781,
+        "delta": 0.004,
+        "delta_ci95": [
+          0.0,
+          0.0133
+        ]
+      },
+      "f1": {
+        "before": 0.6173,
+        "after": 0.6157,
+        "delta": -0.0015,
+        "delta_ci95": [
+          -0.0068,
+          0.0023
+        ]
+      },
+      "fp_per_frame": {
+        "before": 0.2636,
+        "after": 0.2557,
+        "delta": -0.0079,
+        "delta_ci95": [
+          -0.0183,
+          0.0
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "before": 2.5221,
+        "after": 2.5221,
+        "delta": 0.0,
+        "delta_ci95": [
+          0.0,
+          0.0
+        ]
+      },
+      "mota": {
+        "before": 0.3625,
+        "after": 0.3632,
+        "delta": 0.0006,
+        "delta_ci95": [
+          -0.0037,
+          0.0063
+        ]
+      }
+    }
+  },
+  "checks": [
+    {
+      "criterion": "G_unseen F1",
+      "holds": true,
+      "f1": {
+        "before": 0.6173,
+        "after": 0.6157,
+        "delta": -0.0015,
+        "delta_ci95": [
+          -0.0068,
+          0.0023
+        ]
+      }
+    }
+  ],
+  "all_hold": true
+}

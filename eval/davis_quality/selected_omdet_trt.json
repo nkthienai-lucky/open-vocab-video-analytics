@@ -61,5 +61,6 @@
       }
     },
     "artifacts": "docs/benchmarks/omdet_trt_tracking_test_*.json, omdet_trt_absent_test_*.json"
-  }
+  },
+  "profile_note": "Arms R, A1 and A2 were run on the classic behaviour: for_open_vocab as it was before STATUS 2.15 (now for_open_vocab_classic). Artifacts record profile 'default' (or 'search' with recovery disabled) for that behaviour. No comparison against the new default (recovery + vocabulary competition + 3-hit) exists and none was rerun. OmDet-Turbo always runs the classic profile."
 }

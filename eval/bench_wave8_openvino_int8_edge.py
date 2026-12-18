@@ -253,7 +253,7 @@ def _run_e2e_cpu_pair(
     )
     vis.load()
     gov = VramBudgetGovernor(probe=StaticGpuProbe())
-    cfg = PipelineConfig.for_open_vocab(
+    cfg = PipelineConfig.for_open_vocab_classic(
         cam_id=f"cpu-{name}",
         keyframe_interval=8,
         motion_gate=MotionGateConfig(enabled=False),

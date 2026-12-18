@@ -37,13 +37,35 @@ ABSENT_PROMPTS = (
     "a submarine",
 )
 
+_RECOVERY = {"objectness_recovery": {"enabled": True}}
+_COMPETITION = {"vocab_competition": {"enabled": True}}
+# What `default` and `search` mean follows `for_open_vocab` and `for_open_vocab_search`. The
+# artifacts of STATUS 2.9-2.14 were made when those had no recovery and no competition; their
+# `default` is `classic` here and their `search` is `search_without_competition`.
 CONFIGS: dict[str, dict[str, Any]] = {
+    "classic": {"profile": "classic", "pipeline": {}},
     "default": {"profile": "default", "pipeline": {}},
     "search": {"profile": "search", "pipeline": {}},
+    "search_without_competition": {
+        "profile": "search",
+        "pipeline": {"vocab_competition": {"enabled": False}},
+    },
     "search_without_recovery": {
         "profile": "search",
-        "pipeline": {"objectness_recovery": {"enabled": False}},
+        "pipeline": {
+            "objectness_recovery": {"enabled": False},
+            "vocab_competition": {"enabled": False},
+        },
     },
+    # STATUS 2.15: the live candidate and its ablation, defined on `classic` so they do not move
+    # with the defaults, and the search profile with competition spelled out.
+    "live_c3": {
+        "profile": "classic",
+        "pipeline": {**_RECOVERY, **_COMPETITION},
+        "tracker": {"min_consecutive_frames": 3},
+    },
+    "default_c": {"profile": "classic", "pipeline": _COMPETITION},
+    "search_c": {"profile": "search", "pipeline": _COMPETITION},
 }
 
 
@@ -99,7 +121,7 @@ def main() -> None:
                     name,
                     lag=0,
                     pipeline_overrides={**spec["pipeline"], "enable_reid_recovery": False},
-                    tracker_overrides={},
+                    tracker_overrides=spec.get("tracker", {}),
                     profile=spec["profile"],
                 )
                 with common.scratch_dir() as tmp:

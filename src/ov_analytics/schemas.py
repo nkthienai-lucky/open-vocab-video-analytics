@@ -115,6 +115,9 @@ class OpenVocabDetection(_StrictModel):
     # The detector's own score before any monotone map onto the reported scale of `conf`, for
     # detectors that apply one (OmDet-Turbo). None when `conf` is the detector's own score.
     raw_conf: float | None = Field(default=None, ge=0.0, le=1.0)
+    # Logit of the prompt minus the best logit among the distractor names it competed with in the
+    # same class head (`ov_analytics.adapters.vocab_competition`), if the detector computed one.
+    margin: float | None = Field(default=None, ge=-1e4, le=1e4)
 
     @field_validator("label")
     @classmethod
@@ -427,6 +430,20 @@ class ObjectnessRecoveryConfig(_StrictModel):
     spawn_relative_objectness: float = Field(default=0.97, ge=0.0, le=1.0)
 
 
+class VocabCompetitionConfig(_StrictModel):
+    """Which low-score detections lose to a distractor name, see `pipeline/vocab_competition.py`.
+
+    The detector scores every box against the prompts and a pool of other names. A detection whose
+    class score is under `scope` is dropped unless its prompt beats every distractor by `margin`
+    logits. A detector that reports no margin (everything but OWLv2) is not affected.
+    """
+
+    enabled: StrictBool = False
+    margin: float = Field(default=0.0, ge=-100.0, le=100.0)
+    # Detections at or above this class score are never dropped (the tracker spawn threshold).
+    scope: float = Field(default=0.30, ge=0.0, le=1.0)
+
+
 class PipelineConfig(_StrictModel):
     """Top-level configuration for HotPathPipeline and cascade policies."""
 
@@ -461,6 +478,8 @@ class PipelineConfig(_StrictModel):
     async_object_motion: StrictBool = False
     # Let low-score detections with high detector objectness start and extend tracks.
     objectness_recovery: ObjectnessRecoveryConfig = Field(default_factory=ObjectnessRecoveryConfig)
+    # Drop low-score detections that a distractor name explains better than the prompt.
+    vocab_competition: VocabCompetitionConfig = Field(default_factory=VocabCompetitionConfig)
     # Persist a small JPEG of every embedded crop with its observation, for result thumbnails.
     # Off by default: it puts pixels from the video into the index database.
     store_thumbnails: StrictBool = False
@@ -507,7 +526,20 @@ class PipelineConfig(_StrictModel):
 
     @classmethod
     def for_open_vocab(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
-        """Build a PipelineConfig with open-vocab tracker, CMC, adaptive stride, and Re-ID."""
+        """Build a PipelineConfig with open-vocab tracker, CMC, adaptive stride, and Re-ID.
+
+        With OWLv2 this admits low-score objects by objectness (`objectness_recovery`) and keeps a
+        low-score box only if its prompt beats a pool of distractor names (`vocab_competition`),
+        with three-hit confirmation. On the DAVIS dev videos that is recall `0.291 -> 0.380`;
+        precision is not distinguishable from unchanged (`+0.033`, 95% CI `-0.043` to `+0.100`)
+        and so are false tracks for prompts of absent classes (`3 -> 3` over 50 videos). That was
+        measured with prompts that are LVIS names; hypernyms, unlisted names, non-English
+        prompts, attribute phrases and large vocabularies were not measured and may do worse than
+        before (STATUS.md section 2.15). To get the previous behaviour use
+        `for_open_vocab_classic`, which is also the profile for detectors that report neither
+        objectness nor margins (OmDet-Turbo, the CPU edge grounder): for them recovery would only
+        lower the grounding threshold and competition has nothing to read.
+        """
         defaults: dict[str, Any] = {
             "cam_id": cam_id,
             "keyframe_interval": 5,
@@ -521,10 +553,29 @@ class PipelineConfig(_StrictModel):
             # Chosen on the DAVIS dev split (docs/benchmarks/quality_tracking_dev_*.json).
             # Only has an effect together with async_grounding=True.
             "async_object_motion": True,
-            "tracker": open_vocab_tracker_preset(),
+            # Selected together with recovery and competition, STATUS.md section 2.15.
+            "tracker": open_vocab_tracker_preset(min_consecutive_frames=3),
+            "objectness_recovery": ObjectnessRecoveryConfig(enabled=True),
+            "vocab_competition": VocabCompetitionConfig(enabled=True),
         }
         defaults.update(overrides)
         return cls(**defaults)
+
+    @classmethod
+    def for_open_vocab_classic(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
+        """`for_open_vocab` as it was before objectness recovery and vocabulary competition.
+
+        Two-hit confirmation, no recovery, no competition. The opt-out for OWLv2, and the profile
+        for detectors that report no objectness and no margin (OmDet-Turbo, the CPU edge grounder):
+        recovery would only lower their grounding threshold and competition has nothing to read.
+        """
+        defaults: dict[str, Any] = {
+            "tracker": open_vocab_tracker_preset(),
+            "objectness_recovery": ObjectnessRecoveryConfig(),
+            "vocab_competition": VocabCompetitionConfig(),
+        }
+        defaults.update(overrides)
+        return cls.for_open_vocab(cam_id, **defaults)
 
     @classmethod
     def for_cpu_edge(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
@@ -542,16 +593,16 @@ class PipelineConfig(_StrictModel):
             "cmc_max_width": 320,
         }
         defaults.update(overrides)
-        return cls.for_open_vocab(cam_id, **defaults)
+        return cls.for_open_vocab_classic(cam_id, **defaults)
 
     @classmethod
     def for_open_vocab_search(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
-        """`for_open_vocab` tuned for building a search index: more recall, more false tracks.
+        """`for_open_vocab` tuned for building a search index: more recall, slower to confirm.
 
-        Objectness recovery, keyframe interval 3 and four-hit confirmation, selected and measured
-        together with OWLv2 (STATUS.md section 2.11). Not for live monitoring or class-based
-        alerts: it raises false tracks for prompted classes that are not in the video, and short
-        tracks take longer to appear.
+        Keyframe interval 3 and four-hit confirmation on top of objectness recovery and vocabulary
+        competition, selected and measured together with OWLv2 (STATUS.md sections 2.11 and 2.15).
+        Not for live monitoring or class-based alerts: short tracks take longer to appear, and
+        grounding runs on `39%` more frames.
         """
         defaults: dict[str, Any] = {
             "keyframe_interval": 3,

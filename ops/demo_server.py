@@ -957,6 +957,20 @@ _DASHBOARD_HTML = """<!doctype html>
 """
 
 
+def live_profile(grounder: object, *, classic: bool) -> Callable[..., PipelineConfig]:
+    """The pipeline profile for `grounder`: the classic one if asked for or if it cannot do better.
+
+    `PipelineConfig.for_open_vocab` turns on objectness recovery and vocabulary competition,
+    which read the objectness and margins OWLv2 reports. OmDet-Turbo on TensorRT reports neither
+    (STATUS.md section 2.16 was measured on the classic profile), so with it recovery would only
+    lower the grounding threshold and competition has nothing to read: it always gets the classic
+    profile.
+    """
+    if classic or isinstance(grounder, OmdetTurboTrtGrounder):
+        return PipelineConfig.for_open_vocab_classic
+    return PipelineConfig.for_open_vocab
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Official 3-Tier Open-Vocab Demo Server")
     parser.add_argument("--host", default="127.0.0.1")
@@ -972,6 +986,12 @@ def main() -> None:
     )
     parser.add_argument("--no-trt-siglip2", action="store_true")
     parser.add_argument("--no-async-grounding", action="store_true")
+    parser.add_argument(
+        "--classic-profile",
+        action="store_true",
+        help="use PipelineConfig.for_open_vocab_classic: no objectness recovery, no vocabulary "
+        "competition, two-hit confirmation (the live profile before STATUS 2.15)",
+    )
     parser.add_argument("--vn-traffic-src", type=Path, default=DEFAULT_VN_TRAFFIC_SRC)
     parser.add_argument(
         "--videos",
@@ -1037,15 +1057,12 @@ def main() -> None:
         active_scene = {"id": "vn_traffic"}
         scene_lock = threading.RLock()
 
-        cfg = PipelineConfig.for_open_vocab(
-            cam_id="ov_demo_cam0",
-            keyframe_interval=5,
-            max_crops_per_keyframe=6,
-            async_grounding=not args.no_async_grounding,
-            store_thumbnails=True,
-        )
         probe = NvmlGpuProbe(device_index=0)
-        gov = VramBudgetGovernor(cfg.vram_budget, probe=probe)
+        # The pipeline profile is chosen once the detector is known (`live_profile`); the VRAM
+        # budget is the same in every profile.
+        gov = VramBudgetGovernor(
+            PipelineConfig.for_open_vocab_classic("ov_demo_cam0").vram_budget, probe=probe
+        )
         index = SemanticVideoIndex(
             tmp_dir / "demo.sqlite3",
             max_entries=10_000,
@@ -1094,6 +1111,13 @@ def main() -> None:
             gpu_siglip.load()
             vision_encoder = gpu_siglip
         grounder.load()
+        cfg = live_profile(grounder, classic=args.classic_profile)(
+            cam_id="ov_demo_cam0",
+            keyframe_interval=5,
+            max_crops_per_keyframe=6,
+            async_grounding=not args.no_async_grounding,
+            store_thumbnails=True,
+        )
 
         pipeline: AnnotatedDemoHotPathPipeline | None = None
         pipeline = AnnotatedDemoHotPathPipeline(

@@ -156,7 +156,7 @@ def main() -> None:
     pool: MultiStreamEdgePool | None = None
 
     try:
-        cfg_ref = PipelineConfig.for_open_vocab(cam_id="w6-ref", keyframe_interval=5)
+        cfg_ref = PipelineConfig.for_open_vocab_classic(cam_id="w6-ref", keyframe_interval=5)
         gov = VramBudgetGovernor(cfg_ref.vram_budget, probe=probe)
         index = SemanticVideoIndex(
             tmp_dir / "w6_pool.sqlite3",
@@ -196,7 +196,7 @@ def main() -> None:
         pool = MultiStreamEdgePool(index=index, batcher=batcher, governor=gov)
 
         for s in scenes:
-            cam_cfg = PipelineConfig.for_open_vocab(
+            cam_cfg = PipelineConfig.for_open_vocab_classic(
                 cam_id=s,
                 keyframe_interval=5,
                 motion_gate=MotionGateConfig(enabled=False),

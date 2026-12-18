@@ -1,0 +1,97 @@
+{
+  "benchmark": "vocabulary competition cost, HotPathPipeline, OWLv2 + SigLIP 2 TRT FP16",
+  "provenance": {
+    "harness": {
+      "sha": "f30a24f85d38dd1fa3a0cb8cce66d42d781aedd7",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "f30a24f85d38dd1fa3a0cb8cce66d42d781aedd7",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "gpu_before": {
+    "utilization_pct": 0,
+    "memory_used_mib": 0
+  },
+  "gpu_after": {
+    "utilization_pct": 20,
+    "memory_used_mib": 1268
+  },
+  "protocol": {
+    "mode": "memory, arm on only",
+    "sequences": [
+      "bike-packing",
+      "bmx-trees",
+      "breakdance",
+      "camel",
+      "goat",
+      "gold-fish",
+      "horsejump-high",
+      "india",
+      "judo",
+      "kite-surf",
+      "lab-coat",
+      "mbike-trick",
+      "motocross-jump",
+      "scooter-black",
+      "shooting"
+    ],
+    "grounding": "synchronous",
+    "embedding": "synchronous",
+    "repeats": 1,
+    "configs": {
+      "live_c3": {
+        "objectness_recovery": {
+          "enabled": true
+        },
+        "tracker": {
+          "min_consecutive_frames": 3
+        }
+      }
+    },
+    "competition_overrides": {
+      "vocab_competition": {
+        "enabled": true
+      }
+    },
+    "grounder": {
+      "engine": "owlv2_vision_fp16.engine"
+    },
+    "summary": "median over repeats"
+  },
+  "summary": {
+    "live_c3/on": {
+      "p50_ms": 5.24,
+      "p95_ms": 31.33,
+      "mean_ms": 11.32,
+      "fps": 88.35,
+      "ground_call_p50_ms": 22.62,
+      "ground_call_p95_ms": 24.36
+    }
+  },
+  "paired": {},
+  "device_memory_in_use_mib_after_each_run": {
+    "live_c3/on": [
+      1268
+    ]
+  },
+  "runs": {
+    "live_c3/on": [
+      {
+        "frames": 955,
+        "grounding_calls": 248,
+        "grounding_calls_per_frame": 0.2597,
+        "p50_ms": 5.24,
+        "p95_ms": 31.33,
+        "mean_ms": 11.32,
+        "fps": 88.35,
+        "ground_call_p50_ms": 22.62,
+        "ground_call_p95_ms": 24.36,
+        "torch_peak_mib": 282.00927734375
+      }
+    ]
+  }
+}

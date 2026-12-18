@@ -35,7 +35,7 @@ from ov_analytics.adapters.omdet_trt import (
 )
 from ov_analytics.adapters.protocols import BaseOpenVocabGrounder
 from ov_analytics.errors import ov_error
-from ov_analytics.schemas import OpenVocabDetection
+from ov_analytics.schemas import OpenVocabDetection, PipelineConfig
 
 FRAME = np.zeros((48, 64, 3), dtype=np.uint8)
 
@@ -427,6 +427,30 @@ def test_the_demo_server_selects_through_that_helper() -> None:
     source = (Path(__file__).resolve().parents[2] / "ops" / "demo_server.py").read_text()
     assert "load_omdet_trt_or_none(" in source
     assert 'LIVE_DETECTOR_DEFAULT = "owlv2"' in source
+
+
+def test_omdet_reports_neither_objectness_nor_margins_so_it_gets_the_classic_profile() -> None:
+    """Recovery and vocabulary competition read what OWLv2 reports; OmDet-Turbo reports neither."""
+    from ops.demo_server import live_profile
+
+    omdet = OmdetTurboTrtGrounder()
+    assert not hasattr(omdet, "enable_objectness")
+    assert not hasattr(omdet, "enable_vocab_competition")
+    for classic in (False, True):
+        cfg = live_profile(omdet, classic=classic)("cam")
+        assert not cfg.objectness_recovery.enabled
+        assert not cfg.vocab_competition.enabled
+        assert (
+            cfg.tracker.min_consecutive_frames
+            == PipelineConfig.for_open_vocab_classic("cam").tracker.min_consecutive_frames
+        )
+    owl = Owlv2Adapter()
+    assert live_profile(owl, classic=False) == PipelineConfig.for_open_vocab
+    assert live_profile(owl, classic=True) == PipelineConfig.for_open_vocab_classic
+    # the detections OmDet gives carry neither, whatever the profile asks for
+    det = OpenVocabDetection(xyxy=(0, 0, 9, 9), conf=0.5, label="dog", prompt_index=0, raw_conf=0.6)
+    assert det.objectness is None
+    assert det.margin is None
 
 
 def test_a_directory_as_model_dir_means_the_default_engine_name_inside_it(

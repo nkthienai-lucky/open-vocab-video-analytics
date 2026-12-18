@@ -163,7 +163,7 @@ def _bench_cpu_edge_mode(
             else:
                 top1_ious.append(0.0)
 
-        cfg = PipelineConfig.for_open_vocab(
+        cfg = PipelineConfig.for_open_vocab_classic(
             cam_id=f"cpu-{label}",
             keyframe_interval=8,
             motion_gate=MotionGateConfig(enabled=False),
@@ -283,7 +283,7 @@ def main() -> None:
         if not args.cpu_only and VN_TRAFFIC_CLIP.is_file():
             probe = NvmlGpuProbe(device_index=0)
             baseline_nvml = probe.used_vram_mb()
-            gpu_cfg_ref = PipelineConfig.for_open_vocab(cam_id="gpu-w9a")
+            gpu_cfg_ref = PipelineConfig.for_open_vocab_classic(cam_id="gpu-w9a")
             gov = VramBudgetGovernor(gpu_cfg_ref.vram_budget, probe=probe)
             owl_runner = TrtMultiTensorRunner(
                 Path("data/models/owlv2_vision_fp16.engine"),
@@ -342,7 +342,7 @@ def main() -> None:
                 ):
                     idx_g = SemanticVideoIndex(tmp_dir / f"{run_name}.sqlite3", max_entries=5000)
                     try:
-                        cfg_g = PipelineConfig.for_open_vocab(
+                        cfg_g = PipelineConfig.for_open_vocab_classic(
                             cam_id=run_name,
                             keyframe_interval=5,
                             motion_gate=MotionGateConfig(enabled=False),

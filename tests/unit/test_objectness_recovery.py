@@ -337,11 +337,57 @@ def test_pipeline_asks_the_grounder_for_the_score_floor_only_with_recovery(tmp_p
     assert set(on.thresholds) == {0.10}
 
 
-def test_open_vocab_defaults_do_not_include_any_part_of_the_search_profile() -> None:
+def test_open_vocab_default_has_recovery_and_competition_but_not_the_search_stride() -> None:
+    # STATUS 2.15 made recovery, competition and three-hit confirmation the default; the keyframe
+    # interval of the search profile (3) and its four hits are still not.
     config = PipelineConfig.for_open_vocab(cam_id="cam")
-    assert config.objectness_recovery.enabled is False
+    assert config.objectness_recovery.enabled is True
+    assert config.vocab_competition.enabled is True
+    assert config.keyframe_interval == 5
+    assert config.tracker == open_vocab_tracker_preset(min_consecutive_frames=3)
+
+
+def test_classic_profile_is_the_open_vocab_default_before_recovery_and_competition() -> None:
+    config = PipelineConfig.for_open_vocab_classic(cam_id="cam")
+    assert config.objectness_recovery == ObjectnessRecoveryConfig()
+    assert config.vocab_competition.enabled is False
     assert config.keyframe_interval == 5
     assert config.tracker == open_vocab_tracker_preset()
+    assert config.tracker.min_consecutive_frames == 2
+
+
+def test_classic_profile_differs_from_the_default_only_in_those_three_settings() -> None:
+    default = PipelineConfig.for_open_vocab(cam_id="cam")
+    classic = PipelineConfig.for_open_vocab_classic(cam_id="cam")
+    assert (
+        default.model_copy(
+            update={
+                "objectness_recovery": classic.objectness_recovery,
+                "vocab_competition": classic.vocab_competition,
+                "tracker": classic.tracker,
+            }
+        )
+        == classic
+    )
+
+
+def test_the_default_is_the_configuration_measured_in_the_vocabulary_competition_study() -> None:
+    selected = json.loads(
+        common.SPLIT_PATH.with_name("selected_vocab_competition.json").read_text(encoding="utf-8")
+    )["chosen"]
+    measured = PipelineConfig.for_open_vocab_classic(
+        cam_id="cam",
+        **selected["pipeline_json"],
+        tracker=open_vocab_tracker_preset(**selected["tracker_json"]),
+    )
+    assert PipelineConfig.for_open_vocab(cam_id="cam") == measured
+
+
+def test_the_cpu_edge_profile_keeps_the_classic_grounding_settings() -> None:
+    # TextConditionedCpuGrounder reports no objectness and no margin.
+    config = PipelineConfig.for_cpu_edge(cam_id="cam")
+    assert config.objectness_recovery.enabled is False
+    assert config.vocab_competition.enabled is False
     assert config.tracker.min_consecutive_frames == 2
 
 
@@ -355,7 +401,7 @@ def test_search_profile_is_the_configuration_measured_on_the_held_out_test() -> 
     assert PipelineConfig.for_open_vocab_search(cam_id="cam") == expected
 
 
-@pytest.mark.parametrize(("profile", "hits"), [("default", 2), ("search", 4)])
+@pytest.mark.parametrize(("profile", "hits"), [("default", 3), ("classic", 2), ("search", 4)])
 def test_harness_tracker_overrides_apply_on_top_of_the_profile_tracker(
     profile: str, hits: int
 ) -> None:

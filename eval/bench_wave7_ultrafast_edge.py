@@ -279,7 +279,7 @@ def main() -> None:
         cpu_idx = SemanticVideoIndex(tmp_dir / "cpu_e2e.sqlite3", max_entries=5000)
         cpu_gov = VramBudgetGovernor(probe=StaticGpuProbe())
 
-        cpu_cfg = PipelineConfig.for_open_vocab(
+        cpu_cfg = PipelineConfig.for_open_vocab_classic(
             cam_id="cpu-edge-cam0",
             keyframe_interval=8,
             motion_gate=MotionGateConfig(enabled=False),
@@ -345,7 +345,7 @@ def main() -> None:
         if not args.cpu_only:
             probe = NvmlGpuProbe(device_index=0)
             baseline_nvml = probe.used_vram_mb()
-            gpu_cfg_ref = PipelineConfig.for_open_vocab(cam_id="gpu-w7-ref")
+            gpu_cfg_ref = PipelineConfig.for_open_vocab_classic(cam_id="gpu-w7-ref")
             gov = VramBudgetGovernor(gpu_cfg_ref.vram_budget, probe=probe)
             owl_runner = TrtMultiTensorRunner(
                 "data/models/owlv2_vision_fp16.engine",
@@ -395,7 +395,7 @@ def main() -> None:
                 async_idx = SemanticVideoIndex(tmp_dir / "gpu_async.sqlite3", max_entries=10_000)
                 try:
                     p_sync = HotPathPipeline(
-                        PipelineConfig.for_open_vocab(
+                        PipelineConfig.for_open_vocab_classic(
                             cam_id="gpu-sync",
                             keyframe_interval=5,
                             motion_gate=MotionGateConfig(enabled=False),
@@ -414,7 +414,7 @@ def main() -> None:
                     )
 
                     p_async = HotPathPipeline(
-                        PipelineConfig.for_open_vocab(
+                        PipelineConfig.for_open_vocab_classic(
                             cam_id="gpu-wave7",
                             keyframe_interval=5,
                             motion_gate=MotionGateConfig(enabled=False),

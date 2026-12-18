@@ -301,7 +301,7 @@ def test_memo_rows_omit_raw_conf_unless_the_detector_reports_one(tmp_path: Path)
     scored = plain.model_copy(update={"raw_conf": 0.6})
     assert "raw_conf" not in common.memo_row(plain)
     assert common.memo_row(scored)["raw_conf"] == 0.6
-    old_schema_keys = {k for k in plain.model_dump() if k != "raw_conf"}
+    old_schema_keys = {k for k in plain.model_dump() if k not in ("raw_conf", "margin")}
     assert set(common.memo_row(plain)) == old_schema_keys
 
     class _Adapter(_ScriptedGrounder):
