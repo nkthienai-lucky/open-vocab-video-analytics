@@ -1,0 +1,429 @@
+{
+  "checks": [
+    {
+      "criterion": "V1 recall",
+      "holds": true,
+      "recall_L0": {
+        "before": 0.2908,
+        "after": 0.3803,
+        "delta": 0.0895,
+        "delta_ci95": [
+          0.0441,
+          0.1405
+        ]
+      },
+      "recall_L3": {
+        "before": 0.2122,
+        "after": 0.2716,
+        "delta": 0.0593,
+        "delta_ci95": [
+          0.0251,
+          0.0967
+        ]
+      }
+    },
+    {
+      "criterion": "V2 precision",
+      "holds": true,
+      "precision_L0": {
+        "before": 0.6318,
+        "after": 0.6646,
+        "delta": 0.0328,
+        "delta_ci95": [
+          -0.0428,
+          0.1003
+        ]
+      }
+    },
+    {
+      "criterion": "V3 absent",
+      "holds": true,
+      "absent": {
+        "false_boxes_per_frame": {
+          "before": 0.0336,
+          "after": 0.0155,
+          "delta": -0.0181,
+          "delta_ci95": [
+            -0.0487,
+            0.0
+          ]
+        },
+        "false_tracks": {
+          "before": 3.0,
+          "after": 3.0,
+          "delta": 0.0,
+          "delta_ci95": [
+            0.0,
+            0.0
+          ]
+        }
+      }
+    },
+    {
+      "criterion": "V4 F1",
+      "holds": true,
+      "f1_L0": {
+        "before": 0.3983,
+        "after": 0.4838,
+        "delta": 0.0855,
+        "delta_ci95": [
+          0.0389,
+          0.141
+        ]
+      }
+    },
+    {
+      "criterion": "V5 synonyms",
+      "holds": true,
+      "recall": {
+        "before": 0.2142,
+        "after": 0.2643,
+        "delta": 0.0501,
+        "delta_ci95": [
+          -0.0028,
+          0.1059
+        ]
+      },
+      "precision": {
+        "before": 0.6799,
+        "after": 0.6724,
+        "delta": -0.0075,
+        "delta_ci95": [
+          -0.086,
+          0.0701
+        ]
+      }
+    },
+    {
+      "criterion": "search profile takes the competition",
+      "holds": true,
+      "recall": {
+        "before": 0.4266,
+        "after": 0.4114,
+        "delta": -0.0151,
+        "delta_ci95": [
+          -0.0475,
+          0.016
+        ]
+      },
+      "precision": {
+        "before": 0.6666,
+        "after": 0.6859,
+        "delta": 0.0193,
+        "delta_ci95": [
+          -0.0095,
+          0.0583
+        ]
+      },
+      "absent": {
+        "false_boxes_per_frame": {
+          "before": 0.1005,
+          "after": 0.0098,
+          "delta": -0.0907,
+          "delta_ci95": [
+            -0.1786,
+            -0.0228
+          ]
+        },
+        "false_tracks": {
+          "before": 9.0,
+          "after": 2.0,
+          "delta": -7.0,
+          "delta_ci95": [
+            -13.0,
+            -2.0
+          ]
+        }
+      }
+    }
+  ],
+  "live_c3_vs_default": {
+    "L=0": {
+      "recall": {
+        "before": 0.2908,
+        "after": 0.3803,
+        "delta": 0.0895,
+        "delta_ci95": [
+          0.0441,
+          0.1405
+        ]
+      },
+      "precision": {
+        "before": 0.6318,
+        "after": 0.6646,
+        "delta": 0.0328,
+        "delta_ci95": [
+          -0.0428,
+          0.1003
+        ]
+      },
+      "f1": {
+        "before": 0.3983,
+        "after": 0.4838,
+        "delta": 0.0855,
+        "delta_ci95": [
+          0.0389,
+          0.141
+        ]
+      },
+      "fp_per_frame": {
+        "before": 0.3593,
+        "after": 0.4069,
+        "delta": 0.0476,
+        "delta_ci95": [
+          -0.0563,
+          0.1527
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "before": 0.7014,
+        "after": 1.8235,
+        "delta": 1.1222,
+        "delta_ci95": [
+          0.0,
+          2.4844
+        ]
+      },
+      "mota": {
+        "before": 0.1206,
+        "after": 0.1866,
+        "delta": 0.0659,
+        "delta_ci95": [
+          0.0095,
+          0.1295
+        ]
+      }
+    },
+    "L=3": {
+      "recall": {
+        "before": 0.2122,
+        "after": 0.2716,
+        "delta": 0.0593,
+        "delta_ci95": [
+          0.0251,
+          0.0967
+        ]
+      },
+      "precision": {
+        "before": 0.5035,
+        "after": 0.5335,
+        "delta": 0.03,
+        "delta_ci95": [
+          -0.0322,
+          0.0956
+        ]
+      },
+      "f1": {
+        "before": 0.2986,
+        "after": 0.3599,
+        "delta": 0.0613,
+        "delta_ci95": [
+          0.0242,
+          0.1072
+        ]
+      },
+      "fp_per_frame": {
+        "before": 0.4438,
+        "after": 0.5036,
+        "delta": 0.0598,
+        "delta_ci95": [
+          -0.042,
+          0.1661
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "before": 0.9819,
+        "after": 1.543,
+        "delta": 0.5611,
+        "delta_ci95": [
+          -0.1745,
+          1.6005
+        ]
+      },
+      "mota": {
+        "before": 0.002,
+        "after": 0.0325,
+        "delta": 0.0306,
+        "delta_ci95": [
+          -0.0164,
+          0.0855
+        ]
+      }
+    }
+  },
+  "absent_live_c3_vs_default": {
+    "false_boxes_per_frame": {
+      "before": 0.0336,
+      "after": 0.0155,
+      "delta": -0.0181,
+      "delta_ci95": [
+        -0.0487,
+        0.0
+      ]
+    },
+    "false_tracks": {
+      "before": 3.0,
+      "after": 3.0,
+      "delta": 0.0,
+      "delta_ci95": [
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "synonym_vocabulary_live_c3_vs_default": {
+    "recall": {
+      "before": 0.2142,
+      "after": 0.2643,
+      "delta": 0.0501,
+      "delta_ci95": [
+        -0.0028,
+        0.1059
+      ]
+    },
+    "precision": {
+      "before": 0.6799,
+      "after": 0.6724,
+      "delta": -0.0075,
+      "delta_ci95": [
+        -0.086,
+        0.0701
+      ]
+    },
+    "f1": {
+      "before": 0.3258,
+      "after": 0.3794,
+      "delta": 0.0537,
+      "delta_ci95": [
+        -0.0074,
+        0.124
+      ]
+    },
+    "fp_per_frame": {
+      "before": 0.2139,
+      "after": 0.2731,
+      "delta": 0.0592,
+      "delta_ci95": [
+        -0.0037,
+        0.129
+      ]
+    },
+    "id_switches_per_1k_gt": {
+      "before": 1.4027,
+      "after": 1.543,
+      "delta": 0.1403,
+      "delta_ci95": [
+        -1.079,
+        1.1561
+      ]
+    },
+    "mota": {
+      "before": 0.1119,
+      "after": 0.134,
+      "delta": 0.022,
+      "delta_ci95": [
+        -0.0232,
+        0.0714
+      ]
+    }
+  },
+  "search_c_vs_search_ref": {
+    "L=0": {
+      "recall": {
+        "before": 0.4266,
+        "after": 0.4114,
+        "delta": -0.0151,
+        "delta_ci95": [
+          -0.0475,
+          0.016
+        ]
+      },
+      "precision": {
+        "before": 0.6666,
+        "after": 0.6859,
+        "delta": 0.0193,
+        "delta_ci95": [
+          -0.0095,
+          0.0583
+        ]
+      },
+      "f1": {
+        "before": 0.5202,
+        "after": 0.5143,
+        "delta": -0.0059,
+        "delta_ci95": [
+          -0.0398,
+          0.0275
+        ]
+      },
+      "fp_per_frame": {
+        "before": 0.4524,
+        "after": 0.3995,
+        "delta": -0.0529,
+        "delta_ci95": [
+          -0.1039,
+          -0.0138
+        ]
+      },
+      "id_switches_per_1k_gt": {
+        "before": 2.5249,
+        "after": 2.8054,
+        "delta": 0.2805,
+        "delta_ci95": [
+          -0.2774,
+          0.8185
+        ]
+      },
+      "mota": {
+        "before": 0.2107,
+        "after": 0.2202,
+        "delta": 0.0095,
+        "delta_ci95": [
+          -0.0314,
+          0.0606
+        ]
+      }
+    },
+    "absent": {
+      "false_boxes_per_frame": {
+        "before": 0.1005,
+        "after": 0.0098,
+        "delta": -0.0907,
+        "delta_ci95": [
+          -0.1786,
+          -0.0228
+        ]
+      },
+      "false_tracks": {
+        "before": 9.0,
+        "after": 2.0,
+        "delta": -7.0,
+        "delta_ci95": [
+          -13.0,
+          -2.0
+        ]
+      }
+    }
+  },
+  "ablation_default_c_absent_vs_default": {
+    "false_boxes_per_frame": {
+      "before": 0.0336,
+      "after": 0.017,
+      "delta": -0.0167,
+      "delta_ci95": [
+        -0.047,
+        0.0
+      ]
+    },
+    "false_tracks": {
+      "before": 3.0,
+      "after": 3.0,
+      "delta": 0.0,
+      "delta_ci95": [
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "all_hold": true
+}
