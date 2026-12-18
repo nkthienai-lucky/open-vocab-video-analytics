@@ -15,6 +15,7 @@ This module never imports torch or TensorRT: the adapter passes them in.
 from __future__ import annotations
 
 import threading
+import weakref
 from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass
@@ -80,10 +81,26 @@ def _spare_contexts(runner: Any) -> list[Any]:
             runner._ov_spare_contexts = spares
         close_runner = getattr(runner, "close", None)
         if close_runner is not None and not getattr(runner, "_ov_close_releases_spares", False):
+            # Neither the wrapper nor the original may hold the runner strongly: both live in the
+            # runner's own `__dict__`, so a strong reference would be a cycle and a runner dropped
+            # without `close()` would keep its engine until the cyclic collector ran.
+            runner_ref = weakref.ref(runner)
+            if getattr(close_runner, "__self__", None) is runner:
+                close_runner = close_runner.__func__
+
+                def call_original(target: Any) -> None:
+                    close_runner(target)
+            else:
+
+                def call_original(target: Any) -> None:
+                    close_runner()
 
             def close() -> None:
-                _spare_contexts(runner).clear()
-                close_runner()
+                target = runner_ref()
+                if target is None:
+                    return
+                _spare_contexts(target).clear()
+                call_original(target)
 
             runner.close = close
             runner._ov_close_releases_spares = True
