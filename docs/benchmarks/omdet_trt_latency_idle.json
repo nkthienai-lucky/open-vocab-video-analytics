@@ -1,0 +1,132 @@
+{
+  "benchmark": "ground() latency, OmDet-Turbo TensorRT against OWLv2 TensorRT, interleaved",
+  "provenance": {
+    "harness": {
+      "sha": "af94a781f64109889e1397994dbd6fb9a478b15e",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "af94a781f64109889e1397994dbd6fb9a478b15e",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "engine": {
+    "omdet": "omdet_turbo_dyn_fp16.engine",
+    "omdet_sha256": "493845717bcf38d29815c7edd1e30d49bcd9229cfda1f9112691267a1fcd2d2e",
+    "owlv2": "owlv2_vision_fp16.engine",
+    "owlv2_sha256": "c3b18ab6727c9551c267eff0373524f56f94333738e3b3732d4c15ebbc3a1b9d"
+  },
+  "protocol": {
+    "frames": 3362,
+    "videos": "dev of split_recall.json, all frames",
+    "prompts": 15,
+    "score_threshold": 0.18,
+    "repeats": 3,
+    "summary": "median over repeats of the per-repeat percentile",
+    "jpeg_decode": "outside the timed region"
+  },
+  "gpu_idle": true,
+  "gpu_states": [
+    {
+      "utilization_samples": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "memory_used_mib": 882,
+      "other_compute_processes": 0,
+      "idle": true,
+      "loadavg_1min": 0.65
+    },
+    {
+      "utilization_samples": [
+        0,
+        0,
+        0
+      ],
+      "memory_used_mib": 902,
+      "other_compute_processes": 0,
+      "idle": true,
+      "loadavg_1min": 1.0
+    },
+    {
+      "utilization_samples": [
+        0,
+        0,
+        0
+      ],
+      "memory_used_mib": 902,
+      "other_compute_processes": 0,
+      "idle": true,
+      "loadavg_1min": 1.54
+    },
+    {
+      "utilization_samples": [
+        0,
+        0,
+        0
+      ],
+      "memory_used_mib": 902,
+      "other_compute_processes": 0,
+      "idle": true,
+      "loadavg_1min": 6.6
+    }
+  ],
+  "device_memory_used_mib": {
+    "before_load": 1132,
+    "after_load_and_warmup": 1902
+  },
+  "wall_seconds": 335.8,
+  "summary": {
+    "owlv2_trt_default": {
+      "p50_ms": 21.731,
+      "p95_ms": 22.219,
+      "mean_ms": 21.77
+    },
+    "omdet_turbo_trt": {
+      "p50_ms": 8.235,
+      "p95_ms": 8.789,
+      "mean_ms": 8.282
+    }
+  },
+  "runs": {
+    "owlv2_trt_default": [
+      {
+        "p50_ms": 21.68,
+        "p95_ms": 22.169,
+        "mean_ms": 21.746
+      },
+      {
+        "p50_ms": 21.747,
+        "p95_ms": 22.231,
+        "mean_ms": 21.788
+      },
+      {
+        "p50_ms": 21.731,
+        "p95_ms": 22.219,
+        "mean_ms": 21.77
+      }
+    ],
+    "omdet_turbo_trt": [
+      {
+        "p50_ms": 8.211,
+        "p95_ms": 8.756,
+        "mean_ms": 8.274
+      },
+      {
+        "p50_ms": 8.255,
+        "p95_ms": 8.79,
+        "mean_ms": 8.306
+      },
+      {
+        "p50_ms": 8.235,
+        "p95_ms": 8.789,
+        "mean_ms": 8.282
+      }
+    ]
+  }
+}

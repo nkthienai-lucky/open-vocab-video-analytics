@@ -1,0 +1,44 @@
+{
+  "benchmark": "device memory of OmdetTurboTrtGrounder",
+  "provenance": {
+    "harness": {
+      "sha": "af94a781f64109889e1397994dbd6fb9a478b15e",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "af94a781f64109889e1397994dbd6fb9a478b15e",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "engine_sha256": "493845717bcf38d29815c7edd1e30d49bcd9229cfda1f9112691267a1fcd2d2e",
+  "engine_file_mib": 111.3,
+  "engine_activation_mib": 37.7,
+  "device_wide_mib_added_per_round": [
+    {
+      "load": 230.0,
+      "after_1_labels": 230.0,
+      "after_15_labels": 230.0,
+      "after_64_labels": 230.0,
+      "after_100_labels": 230.0
+    },
+    {
+      "load": 164.0,
+      "after_1_labels": 164.0,
+      "after_15_labels": 164.0,
+      "after_64_labels": 164.0,
+      "after_100_labels": 164.0
+    },
+    {
+      "load": 164.0,
+      "after_1_labels": 164.0,
+      "after_15_labels": 164.0,
+      "after_64_labels": 164.0,
+      "after_100_labels": 164.0
+    }
+  ],
+  "other_compute_processes_at_end": 0,
+  "valid_as_device_figure": true,
+  "note": "device-wide memory in use, excluding the CUDA context of this process; every other process's allocations in the same window are in it too"
+}

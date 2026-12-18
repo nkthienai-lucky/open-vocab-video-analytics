@@ -3,7 +3,7 @@
   "rule": "eval/davis_quality/selection_rule_omdet_trt.json (committed in d049332 before any engine was built)",
   "selected": null,
   "verdict": "opt_in_other",
-  "reason": "D2 fails: dev precision delta A1 - R at L=0 is -0.0448, 95% CI [-0.181, +0.095], lower bound below the floor -0.08. D7 fails: unseen-12 F1 delta at L=0 is -0.1673 against a guard of -0.10 (R 0.6384, A1 0.4712). D1, D3 and P1 hold (recall +0.2814 [+0.1319, +0.397]; absent false tracks 0 against 2; parity 96.3% / 98.1%). D4, D5, D6 and T1-T3 were skipped by the rule's early exit and are not established; the GPU was never idle.",
+  "reason": "D2 and D7 fail (see above), so the verdict is opt-in whatever the held-out test shows. D4, D5 and D6 hold on an idle GPU. T1-T3 are run once per arm after this file is committed, as report-only for the decision.",
   "default_change": "none",
   "engine": {
     "file": "data/models/omdet_turbo_dyn_fp16.engine",
@@ -14,5 +14,25 @@
   "opt_in": [
     "create_open_vocab_grounder('omdet-turbo-trt')",
     "ops/demo_server.py --detector omdet-turbo-trt"
-  ]
+  ],
+  "updated": "2026-12-18, after the idle-GPU D4-D6 runs and BEFORE the held-out test run",
+  "timing_criteria_measured": {
+    "gpu_idle": "nvidia-smi 0 % and no other compute process before and after every timed run (recorded in each artifact)",
+    "D4": {
+      "result": "holds",
+      "R_p50_ms": 21.731,
+      "A1_p50_ms": 8.235,
+      "artifact": "docs/benchmarks/omdet_trt_latency_idle.json"
+    },
+    "D5": {
+      "result": "holds",
+      "note": "medians of 3 runs, 4 streams at 30 fps; A1 processed 2399 / 2400 frames (sync / async) against R's 2202 / 2396; fresh detections 25.65 Hz against 23.34 / 25.65",
+      "artifacts": "docs/benchmarks/omdet_trt_paced_*_run{1,2,3}.json"
+    },
+    "D6": {
+      "result": "holds",
+      "note": "estimate sum 6200 <= 6656; peak device-wide in use during the paced run with SigLIP 2 loaded 855 MiB (R: 1283)",
+      "artifacts": "docs/benchmarks/omdet_trt_paced_*, omdet_trt_vram_idle.json"
+    }
+  }
 }
