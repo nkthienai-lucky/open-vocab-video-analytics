@@ -875,6 +875,13 @@ class TextConditionedCpuGrounder(_OpenVinoDetrGrounder):
             )
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
         anchors = profile.get("score_map")
+        if anchors is None and not raw_scores:
+            raise ov_error(
+                "CV_MODEL_001",
+                f"{profile_path} has no score_map: the pipeline thresholds (0.18, 0.30) are "
+                "meant for mapped scores. Run training/cpu_edge/apply_score_map.py, or pass "
+                "raw_scores=True if you map the scores yourself.",
+            )
         super().__init__(num_threads, None if raw_scores or anchors is None else ScoreMap(anchors))
         self._detector = self.model_dir / str(profile["detector"])
         self._text_encoder = self.model_dir / str(profile["text_encoder"])

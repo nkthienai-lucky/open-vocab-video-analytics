@@ -67,7 +67,9 @@ def run(args: argparse.Namespace) -> None:
     if args.split == "test":
         if args.videos or args.checkpoint_root:
             raise SystemExit("--videos and --checkpoint-root are for checks on dev")
-        require_frozen(args.arm, fingerprint=fingerprint)
+        require_frozen(
+            args.arm, fingerprint=fingerprint, strict_fingerprint=arm.strict_fingerprint()
+        )
     vocabulary = tuple(common.load_queries()["index_vocabulary"])
     split_names = common.load_split(SPLIT)[args.split]
     if args.videos:

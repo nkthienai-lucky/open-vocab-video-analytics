@@ -331,7 +331,27 @@
         "ring",
         "necklace",
         "wheel"
-      ]
+      ],
+      "unseen_with_indirect_supervision": {
+        "names": [
+          "duck",
+          "owl",
+          "pigeon",
+          "parrot",
+          "polar bear"
+        ],
+        "why": "Kept out of the vocabulary, but the classes are COCO bird and bear, whose human boxes the student was trained on. They are not unseen in a useful sense and are excluded from the unseen-name AP."
+      },
+      "distilled_box_coverage": {
+        "with_fewer_than_20_boxes": 36,
+        "with_no_boxes": [
+          "hamster",
+          "race car",
+          "racket",
+          "pistol"
+        ],
+        "note": "counted from train_targets.npz; names with no boxes are only trained as negatives"
+      }
     },
     "images_in_lvis_train": 26059,
     "boxes": {

@@ -126,6 +126,21 @@ def test_test_split_is_locked_to_the_committed_arms_files_and_lags(
     with pytest.raises(RuntimeError, match="frozen at lags"):
         cpu_edge_freeze.require_frozen("student", fingerprint="bbb", lags=[0, 3])
 
+    strict = {**frozen, "report_only": {**frozen["report_only"], "strict_fingerprint": "s1"}}
+    selected.write_text(json.dumps(strict))
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "strict freeze")
+    assert (
+        cpu_edge_freeze.require_frozen("student", fingerprint="bbb", strict_fingerprint="s1")[
+            "strict_fingerprint"
+        ]
+        == "s1"
+    )
+    with pytest.raises(RuntimeError, match="differ from the frozen"):
+        cpu_edge_freeze.require_frozen("student", fingerprint="bbb", strict_fingerprint="s2")
+    with pytest.raises(RuntimeError, match="differ from the frozen"):
+        cpu_edge_freeze.require_frozen("student", fingerprint="bbb")
+
     selected.write_text(json.dumps({**frozen, "selected": frozen["report_only"]}))
     with pytest.raises(RuntimeError, match="must be committed"):
         cpu_edge_freeze.require_frozen("student", fingerprint="bbb")
@@ -139,3 +154,33 @@ def test_cache_keys_follow_the_grounder_source(tmp_path: Path) -> None:
     source.write_text("def ground(): return 2\n")
     assert cpu_edge_arms.code_key(source) != before
     assert cpu_edge_arms.EDGE_GROUNDER_SOURCE.is_file()
+
+
+def test_strict_fingerprint_sees_profile_settings_tokenizer_and_source_but_not_the_score_map(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "tokenizer").mkdir()
+    (tmp_path / "tokenizer" / "vocab.json").write_text("{}")
+    profile = {"input_size": 512, "text_template": "a photo of a {}", "score_map": None}
+    (tmp_path / "profile.json").write_text(json.dumps(profile))
+    source = tmp_path / "edge_grounder.py"
+    source.write_text("x = 1\n")
+    monkeypatch.setattr(cpu_edge_arms, "EDGE_GROUNDER_SOURCE", source)
+    monkeypatch.setattr(cpu_edge_arms.common, "MODELS_DIR", tmp_path)
+    model = tmp_path / "m.xml"
+    model.write_text("<net/>")
+    arm = cpu_edge_arms.Arm(
+        "a", (model,), lambda _t: None, lambda: cpu_edge_arms.student_identity(tmp_path)
+    )
+    base = arm.strict_fingerprint()
+    (tmp_path / "profile.json").write_text(json.dumps({**profile, "score_map": [[0, 0], [1, 1]]}))
+    assert arm.strict_fingerprint() == base
+    (tmp_path / "profile.json").write_text(json.dumps({**profile, "text_template": "{}"}))
+    assert arm.strict_fingerprint() != base
+    (tmp_path / "profile.json").write_text(json.dumps(profile))
+    assert arm.strict_fingerprint() == base
+    (tmp_path / "tokenizer" / "vocab.json").write_text('{"a": 1}')
+    assert arm.strict_fingerprint() != base
+    (tmp_path / "tokenizer" / "vocab.json").write_text("{}")
+    source.write_text("x = 2\n")
+    assert arm.strict_fingerprint() != base

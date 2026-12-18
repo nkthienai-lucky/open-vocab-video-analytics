@@ -156,6 +156,7 @@ def main() -> None:
             "input_size": size,
             "text_template": TEXT_TEMPLATE,
             "text_max_length": MAX_LENGTH,
+            # Raw scores do not meet the pipeline thresholds; apply_score_map.py fills this in.
             "score_map": None,
             "precision": "fp32",
             "provenance": {

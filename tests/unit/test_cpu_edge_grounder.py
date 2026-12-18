@@ -55,7 +55,7 @@ def _student(
     boxes: list[list[float]],
     *,
     score_map: list[list[float]] | None = None,
-    raw_scores: bool = False,
+    raw_scores: bool | None = None,
 ) -> tuple[TextConditionedCpuGrounder, _FakeRunner, _FakeRunner, _FakeTokenizer]:
     profile = {
         "detector": "detector.xml",
@@ -66,7 +66,9 @@ def _student(
         "score_map": score_map,
     }
     (tmp_path / "profile.json").write_text(json.dumps(profile))
-    grounder = TextConditionedCpuGrounder(tmp_path, raw_scores=raw_scores)
+    grounder = TextConditionedCpuGrounder(
+        tmp_path, raw_scores=score_map is None if raw_scores is None else raw_scores
+    )
     detector = _FakeRunner(
         {"scores": np.asarray([scores], np.float32), "boxes": np.asarray([boxes], np.float32)}
     )
@@ -231,8 +233,17 @@ def test_cpu_edge_profile_is_opt_in() -> None:
 
 
 def test_factory_builds_the_cpu_edge_grounder_from_a_model_dir(tmp_path: Path) -> None:
-    _student(tmp_path, [[0.9]], [[0.5, 0.5, 0.5, 0.5]])
+    _student(tmp_path, [[0.9]], [[0.5, 0.5, 0.5, 0.5]], score_map=ANCHORS)
     grounder = create_open_vocab_grounder("cpu-edge", model_dir=tmp_path)
     assert isinstance(grounder, TextConditionedCpuGrounder)
     with pytest.raises(ValueError, match="model_dir"):
         create_open_vocab_grounder("cpu-edge")
+
+
+def test_a_profile_without_a_score_map_is_refused_unless_raw_scores_are_asked_for(
+    tmp_path: Path,
+) -> None:
+    _student(tmp_path, [[0.9]], [[0.5, 0.5, 0.5, 0.5]])
+    with pytest.raises(AppError, match="apply_score_map"):
+        TextConditionedCpuGrounder(tmp_path)
+    TextConditionedCpuGrounder(tmp_path, raw_scores=True)

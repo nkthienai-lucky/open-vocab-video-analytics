@@ -111,9 +111,9 @@ class Mapped:
 EDGE_GROUNDER_SOURCE = common.REPO_ROOT / "src" / "ov_analytics" / "adapters" / "edge_grounder.py"
 
 
-def code_key(source: Path = EDGE_GROUNDER_SOURCE) -> str:
+def code_key(source: Path | None = None) -> str:
     """Digest of the grounder source: cached detections and checkpoints must not outlive it."""
-    return hashlib.sha256(source.read_bytes()).hexdigest()
+    return hashlib.sha256((source or EDGE_GROUNDER_SOURCE).read_bytes()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -121,6 +121,20 @@ class Arm:
     description: str
     files: tuple[Path, ...]
     build: Callable[[int], Any]
+    # Anything else that decides what the arm computes: profile settings, tokenizer.
+    identity: Callable[[], bytes] | None = None
+
+    def strict_fingerprint(self) -> str:
+        """`fingerprint()` plus `identity()` and the grounder source: what a new freeze records.
+
+        The first freeze (`d93d1b1`) recorded only `fingerprint()`, so its profile, tokenizer and
+        source were not enforced at test time.
+        """
+        h = hashlib.sha256()
+        h.update(self.fingerprint().encode())
+        h.update(b"" if self.identity is None else self.identity())
+        h.update(code_key().encode())
+        return h.hexdigest()
 
     def fingerprint(self) -> str:
         h = hashlib.sha256()
@@ -220,6 +234,9 @@ def _student_arm(dirname: str) -> Arm:
     def build(threads: int) -> Any:
         return TextConditionedCpuGrounder(root, num_threads=threads, raw_scores=True)
 
+    def identity() -> bytes:
+        return student_identity(root)
+
     size, precision = profile["input_size"], str(profile["precision"]).upper()
     run = profile["provenance"]["run"]
     base = "D-FINE-S" if "small" in profile["provenance"]["base_model"] else "D-FINE-N"
@@ -227,7 +244,19 @@ def _student_arm(dirname: str) -> Arm:
         f"text-conditioned {base} student ({run}) {size}x{size} OpenVINO {precision}",
         files,
         build,
+        identity,
     )
+
+
+def student_identity(root: Path) -> bytes:
+    """Profile without its score map (set after export) and the tokenizer files, as bytes."""
+    profile = json.loads((root / "profile.json").read_text(encoding="utf-8"))
+    for key in ("score_map", "score_map_source"):
+        profile.pop(key, None)
+    parts = [json.dumps(profile, sort_keys=True).encode()]
+    for path in sorted((root / "tokenizer").iterdir()):
+        parts.append(path.name.encode() + hashlib.sha256(path.read_bytes()).digest())
+    return b"".join(parts)
 
 
 def _register_exported_students() -> None:

@@ -106,7 +106,12 @@ def run(args: argparse.Namespace) -> None:
     if args.split == "test":
         if args.videos or args.checkpoint_root:
             raise SystemExit("--videos and --checkpoint-root are for checks on dev")
-        entry = require_frozen(args.arm, fingerprint=fingerprint, lags=args.lags)
+        entry = require_frozen(
+            args.arm,
+            fingerprint=fingerprint,
+            lags=args.lags,
+            strict_fingerprint=arm.strict_fingerprint(),
+        )
         if not args.raw:
             anchors = entry["score_map"]
     elif not args.raw:

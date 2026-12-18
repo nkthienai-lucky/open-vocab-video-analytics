@@ -32,7 +32,11 @@ def load_frozen() -> dict[str, Any]:
 
 
 def require_frozen(
-    arm: str, *, fingerprint: str, lags: Sequence[int] | None = None
+    arm: str,
+    *,
+    fingerprint: str,
+    lags: Sequence[int] | None = None,
+    strict_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """The frozen entry of `arm`. Raises unless the model files and lags are the frozen ones.
 
@@ -47,6 +51,10 @@ def require_frozen(
         frozen_fp = entry["model_fingerprint"]
         raise RuntimeError(
             f"model files of {arm} have fingerprint {fingerprint}, frozen {frozen_fp}"
+        )
+    if "strict_fingerprint" in entry and strict_fingerprint != entry["strict_fingerprint"]:
+        raise RuntimeError(
+            f"profile, tokenizer or grounder source of {arm} differ from the frozen ones"
         )
     if lags is not None and list(lags) != [0, int(entry["L_arm"])]:
         raise RuntimeError(f"{arm} is frozen at lags {[0, int(entry['L_arm'])]}, got {list(lags)}")
