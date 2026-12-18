@@ -33,6 +33,7 @@ from ov_analytics.pipeline.async_grounder import AsyncGroundResult, AsyncKeyfram
 from ov_analytics.pipeline.object_motion import compensate_object_motion
 from ov_analytics.pipeline.objectness_recovery import AdmittedDetection, admit_detections
 from ov_analytics.pipeline.reid_recovery import AppearanceReIdLinker
+from ov_analytics.pipeline.vocab_competition import apply_vocab_competition
 from ov_analytics.runtime import VramBudgetGovernor
 from ov_analytics.schemas import PipelineConfig
 
@@ -204,6 +205,10 @@ class HotPathPipeline:
             enable_objectness = getattr(grounder, "enable_objectness", None)
             if callable(enable_objectness):
                 enable_objectness()
+        if config.vocab_competition.enabled:
+            enable_competition = getattr(grounder, "enable_vocab_competition", None)
+            if callable(enable_competition):
+                enable_competition()
         self._encoder = encoder
         self._index = index
         cal_scale = getattr(encoder, "logit_scale", None)
@@ -236,6 +241,14 @@ class HotPathPipeline:
                 f"objectness_recovery is enabled but {type(grounder).__name__} has no "
                 "enable_objectness(); unless it reports objectness by itself, recovery will "
                 "admit nothing. A wrapper around Owlv2Adapter must forward enable_objectness()."
+            )
+        if config.vocab_competition.enabled and not callable(
+            getattr(grounder, "enable_vocab_competition", None)
+        ):
+            self._logger.info(
+                f"vocab_competition is enabled but {type(grounder).__name__} has no "
+                "enable_vocab_competition(); its detections are not filtered unless it reports "
+                "margins by itself. A wrapper around Owlv2Adapter must forward it."
             )
         self._publish_jpeg = bool(publish_jpeg)
         self._always_publish_jpeg = bool(always_publish_jpeg)
@@ -791,6 +804,7 @@ class HotPathPipeline:
 
             ground_threshold = min(float(score_threshold), float(self.config.tracker.conf_low))
             recovery = self.config.objectness_recovery
+            competition = self.config.vocab_competition
             if recovery.enabled:
                 ground_threshold = min(ground_threshold, recovery.score_floor)
 
@@ -830,6 +844,11 @@ class HotPathPipeline:
                         async_res = None
                 if async_res is not None and async_res.frame_idx >= self._async_epoch_min_frame:
                     admitted: list[AdmittedDetection] | None = None
+                    if competition.enabled:
+                        async_res = replace(
+                            async_res,
+                            detections=apply_vocab_competition(async_res.detections, competition),
+                        )
                     if recovery.enabled:
                         admitted = admit_detections(
                             async_res.detections, recovery, self.config.tracker
@@ -934,6 +953,7 @@ class HotPathPipeline:
                     self._record_grounding_outcome(False)
                     raise
                 self._record_grounding_outcome(True)
+                detections = apply_vocab_competition(detections, competition)
                 admitted = None
                 if recovery.enabled:
                     admitted = admit_detections(detections, recovery, self.config.tracker)

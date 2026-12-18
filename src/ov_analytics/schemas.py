@@ -112,6 +112,9 @@ class OpenVocabDetection(_StrictModel):
     prompt_index: int = Field(ge=0)
     # Class-agnostic probability that the box contains an object, if the detector predicts one.
     objectness: float | None = Field(default=None, ge=0.0, le=1.0)
+    # Logit of the prompt minus the best logit among the distractor names it competed with in the
+    # same class head (`ov_analytics.adapters.vocab_competition`), if the detector computed one.
+    margin: float | None = Field(default=None, ge=-1e4, le=1e4)
 
     @field_validator("label")
     @classmethod
@@ -424,6 +427,20 @@ class ObjectnessRecoveryConfig(_StrictModel):
     spawn_relative_objectness: float = Field(default=0.97, ge=0.0, le=1.0)
 
 
+class VocabCompetitionConfig(_StrictModel):
+    """Which low-score detections lose to a distractor name, see `pipeline/vocab_competition.py`.
+
+    The detector scores every box against the prompts and a pool of other names. A detection whose
+    class score is under `scope` is dropped unless its prompt beats every distractor by `margin`
+    logits. A detector that reports no margin (everything but OWLv2) is not affected.
+    """
+
+    enabled: StrictBool = False
+    margin: float = Field(default=0.0, ge=-100.0, le=100.0)
+    # Detections at or above this class score are never dropped (the tracker spawn threshold).
+    scope: float = Field(default=0.30, ge=0.0, le=1.0)
+
+
 class PipelineConfig(_StrictModel):
     """Top-level configuration for HotPathPipeline and cascade policies."""
 
@@ -458,6 +475,8 @@ class PipelineConfig(_StrictModel):
     async_object_motion: StrictBool = False
     # Let low-score detections with high detector objectness start and extend tracks.
     objectness_recovery: ObjectnessRecoveryConfig = Field(default_factory=ObjectnessRecoveryConfig)
+    # Drop low-score detections that a distractor name explains better than the prompt.
+    vocab_competition: VocabCompetitionConfig = Field(default_factory=VocabCompetitionConfig)
     # Persist a small JPEG of every embedded crop with its observation, for result thumbnails.
     # Off by default: it puts pixels from the video into the index database.
     store_thumbnails: StrictBool = False

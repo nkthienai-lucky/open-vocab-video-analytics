@@ -37,6 +37,8 @@ ABSENT_PROMPTS = (
     "a submarine",
 )
 
+_RECOVERY = {"objectness_recovery": {"enabled": True}}
+_COMPETITION = {"vocab_competition": {"enabled": True}}
 CONFIGS: dict[str, dict[str, Any]] = {
     "default": {"profile": "default", "pipeline": {}},
     "search": {"profile": "search", "pipeline": {}},
@@ -44,6 +46,14 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "profile": "search",
         "pipeline": {"objectness_recovery": {"enabled": False}},
     },
+    # Vocabulary competition (STATUS 2.15): the live candidates and the search profile with it.
+    "live_c3": {
+        "profile": "default",
+        "pipeline": {**_RECOVERY, **_COMPETITION},
+        "tracker": {"min_consecutive_frames": 3},
+    },
+    "default_c": {"profile": "default", "pipeline": _COMPETITION},
+    "search_c": {"profile": "search", "pipeline": _COMPETITION},
 }
 
 
@@ -89,7 +99,7 @@ def main() -> None:
                     name,
                     lag=0,
                     pipeline_overrides={**spec["pipeline"], "enable_reid_recovery": False},
-                    tracker_overrides={},
+                    tracker_overrides=spec.get("tracker", {}),
                     profile=spec["profile"],
                 )
                 with common.scratch_dir() as tmp:

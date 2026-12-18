@@ -26,6 +26,7 @@ from cv_edge_sdk.inference.runner import (
 from cv_edge_sdk.observability.errors import AppError
 from cv_edge_sdk.observability.logging import get_logger
 
+from ov_analytics.adapters import vocab_competition as vc
 from ov_analytics.adapters.owlv2_fast import Owlv2GraphExecutor
 from ov_analytics.errors import ov_error
 from ov_analytics.runtime import BaseMultiTensorRunner, VramBudgetGovernor
@@ -37,6 +38,9 @@ _OWLV2_PROMPT_TEMPLATES: tuple[str, ...] = (
     "a camera view of a {}",
 )
 _LEADING_ARTICLE = re.compile(r"^(?:a|an|the)\s+", re.IGNORECASE)
+# A margin is a difference of two logits; the bound only keeps the value storable when every
+# distractor is excluded and the competitor logit is the mask value.
+_MAX_MARGIN = 1000.0
 _OWLV2_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
 _OWLV2_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
 
@@ -469,6 +473,8 @@ class Owlv2Adapter:
         box_precision: Literal["model", "fp32"] = "model",
         rect_margin_rows: int = 0,
         cuda_graph: bool = False,
+        competition_pool: str = "full",
+        competition_similarity: float = 0.90,
     ) -> None:
         if (
             isinstance(max_prompts_per_call, bool)
@@ -529,6 +535,21 @@ class Owlv2Adapter:
         self.strip_leading_article = bool(strip_leading_article)
         # The objectness head costs a forward pass and only objectness recovery reads it.
         self.compute_objectness = bool(compute_objectness)
+        # Vocabulary competition: see `enable_vocab_competition`. The pool and the similarity
+        # above which a distractor is dropped for being too close to a prompt are fixed for the
+        # life of the adapter, so every pipeline sharing it sees the same margins.
+        vc.load_pool(competition_pool)  # fail on a bad pool name here, not on the first frame
+        if not 0.0 < float(competition_similarity) <= 1.0:
+            raise ValueError(
+                f"competition_similarity must be in (0, 1], got {competition_similarity!r}"
+            )
+        self.competition_pool = competition_pool
+        self.competition_similarity = float(competition_similarity)
+        self._competition = False
+        self._distractor_embeds: Any = None
+        self._distractor_unit: np.ndarray | None = None
+        self._exclusion_cache = vc.ExclusionCache()
+        self._joint_cache = vc.ExclusionCache()
         self._truncation_warned: set[str] = set()
         self._lock = threading.RLock()
         self._processor: Any = None
@@ -555,6 +576,16 @@ class Owlv2Adapter:
         it off again, because one adapter may serve several pipelines.
         """
         self.compute_objectness = True
+
+    def enable_vocab_competition(self) -> None:
+        """Report each box's `margin` over the distractor names from now on.
+
+        The class head then scores every box against the distractor pool in the same matmul, which
+        costs about a millisecond per frame. Whether a margin drops a detection is decided by the
+        pipeline (`PipelineConfig.vocab_competition`), so pipelines sharing this adapter keep their
+        own setting. There is no way to switch it off again, as with `enable_objectness`.
+        """
+        self._competition = True
 
     @property
     def is_loaded(self) -> bool:
@@ -661,6 +692,10 @@ class Owlv2Adapter:
             self._image_embedder_has_interp = False
             self._model_dtype = None
             self._text_cache.clear()
+            self._distractor_embeds = None
+            self._distractor_unit = None
+            self._exclusion_cache.clear()
+            self._joint_cache.clear()
             self._cuda_mean_std = None
             gc.collect()
             try:
@@ -709,6 +744,14 @@ class Owlv2Adapter:
             return cached
 
         self._warn_if_truncated(texts)
+        result = self._encode_texts(chunk, texts)
+        self._text_cache[key] = result
+        while len(self._text_cache) > 64:
+            self._text_cache.popitem(last=False)
+        return result
+
+    def _encode_texts(self, chunk: Sequence[str], texts: list[str]) -> tuple[Any, Any]:
+        """Run the text tower on `texts` (`chunk` with templates applied) and merge templates."""
         # Without truncation a prompt over the text tower's 16 positions fails every keyframe.
         text_inputs = self._processor(text=[texts], truncation=True, return_tensors="pt")
         input_ids = text_inputs["input_ids"].to(self.device)
@@ -754,11 +797,74 @@ class Owlv2Adapter:
         if self._model_dtype is not None:
             query_embeds = query_embeds.to(dtype=self._model_dtype)
         query_mask = reshaped_ids[..., 0] > 0
-
-        self._text_cache[key] = (query_embeds, query_mask)
-        while len(self._text_cache) > 64:
-            self._text_cache.popitem(last=False)
         return query_embeds, query_mask
+
+    def _ensure_distractors(self, torch_mod: Any) -> None:
+        """Encode the distractor pool, or read it from the per-revision cache. Idempotent."""
+        if self._distractor_embeds is not None:
+            return
+        pool = vc.load_pool(self.competition_pool)
+        revision = getattr(getattr(self._model, "config", None), "_commit_hash", None)
+        key = vc.embedding_cache_key(
+            pool,
+            model_id=self.model_id,
+            revision=revision,
+            templates=_OWLV2_PROMPT_TEMPLATES if self.enable_prompt_ensembling else (),
+        )
+        cached = vc.load_cached_embeddings(key) if revision else None
+        if cached is not None and cached.shape[0] == len(pool):
+            embeds = torch_mod.from_numpy(cached).to(self.device)
+        else:
+            parts = []
+            step = 64
+            for start in range(0, len(pool), step):
+                chunk = list(pool.names[start : start + step])
+                emb, _mask = self._encode_texts(chunk, self._texts_for_chunk(chunk))
+                parts.append(emb.reshape(len(chunk), -1).float())
+            embeds = torch_mod.cat(parts, dim=0)
+            if revision:
+                vc.store_cached_embeddings(key, embeds.cpu().numpy())
+        unit = embeds / embeds.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        self._distractor_unit = unit.cpu().numpy().astype(np.float32)
+        dtype = self._model_dtype if self._model_dtype is not None else embeds.dtype
+        self._distractor_embeds = embeds.to(dtype=dtype).unsqueeze(0)
+
+    def _distractor_inputs(self, prompts: Sequence[str], torch_mod: Any) -> tuple[Any, Any]:
+        """`(embeds, mask)` of the distractors that compete with `prompts`: shape `(1, D, dim)` and
+        `(1, D)`. A distractor that is a synonym, hyponym or close neighbour of a prompt is masked
+        out instead of removed, so the matmul keeps one shape whatever the prompts are."""
+        self._ensure_distractors(torch_mod)
+        key = tuple(prompts)
+        mask = self._exclusion_cache.get(key)
+        if mask is None:
+            pool = vc.load_pool(self.competition_pool)
+            excluded = vc.excluded_by_name(pool, key)
+            prompt_unit = []
+            for start in range(0, len(key), self.max_prompts_per_call):
+                emb, _ = self._get_cached_text_features(
+                    key[start : start + self.max_prompts_per_call]
+                )
+                emb = emb.reshape(-1, emb.shape[-1]).float()
+                prompt_unit.append((emb / emb.norm(dim=-1, keepdim=True).clamp(min=1e-6)).cpu())
+            if prompt_unit and self._distractor_unit is not None:
+                excluded |= vc.excluded_by_similarity(
+                    self._distractor_unit,
+                    torch_mod.cat(prompt_unit, dim=0).numpy().astype(np.float32),
+                    self.competition_similarity,
+                )
+            mask = torch_mod.from_numpy(~excluded).to(self.device).unsqueeze(0)
+            self._exclusion_cache.put(key, mask)
+        return self._distractor_embeds, mask
+
+    def _competitor_max(self, image_feats: Any, prompts: Sequence[str], torch_mod: Any) -> Any:
+        """Best distractor logit of every patch, `(B, N)` float32."""
+        embeds, mask = self._distractor_inputs(prompts, torch_mod)
+        batch = int(image_feats.shape[0])
+        if batch > 1:
+            embeds = embeds.expand(batch, -1, -1)
+            mask = mask.expand(batch, -1)
+        logits, _ = self._model.class_predictor(image_feats, embeds, mask)
+        return logits.float().max(dim=-1).values
 
     def _validate_inputs(
         self,
@@ -842,20 +948,45 @@ class Owlv2Adapter:
         logits: Any,
         score_threshold: float,
         torch_mod: Any,
+        with_objectness: bool = True,
+        competitor_max: Any = None,
     ) -> Any:
-        """Attach each kept box's objectness probability to the post-processed results."""
+        """Attach each kept box's objectness probability and competition margin to the results.
+
+        `competitor_max` is the best distractor logit of every patch, `(B, N)`; the margin is the
+        box's own logit (its best prompt) minus that.
+        """
         predictor = getattr(self._model, "objectness_predictor", None)
-        if predictor is None or not results:
+        objectness = (
+            torch_mod.sigmoid(predictor(image_feats).float())
+            if with_objectness and predictor is not None
+            else None
+        )
+        if (objectness is None and competitor_max is None) or not results:
             return results
-        objectness = torch_mod.sigmoid(predictor(image_feats).float())
+        margin = (
+            None
+            if competitor_max is None
+            else (torch_mod.max(logits, dim=-1).values.float() - competitor_max.float()).clamp(
+                -_MAX_MARGIN, _MAX_MARGIN
+            )
+        )
         out: list[Any] = []
         for b_idx, res in enumerate(results):
             # Same selection as the HF post-processor, which keeps boxes in index order.
             keep = torch_mod.sigmoid(torch_mod.max(logits[b_idx], dim=-1).values) > float(
                 score_threshold
             )
-            kept = objectness[b_idx].reshape(-1)[keep]
-            out.append({**res, "objectness": kept} if len(kept) == len(res["scores"]) else res)
+            extra: dict[str, Any] = {}
+            if objectness is not None:
+                kept = objectness[b_idx].reshape(-1)[keep]
+                if len(kept) == len(res["scores"]):
+                    extra["objectness"] = kept
+            if margin is not None:
+                kept_margin = margin[b_idx].reshape(-1)[keep]
+                if len(kept_margin) == len(res["scores"]):
+                    extra["margin"] = kept_margin
+            out.append({**res, **extra})
         return out
 
     def _append_post_result_detections(
@@ -872,11 +1003,13 @@ class Owlv2Adapter:
         scores = res_item["scores"].detach().float().cpu().numpy()
         raw_labels = res_item.get("text_labels", res_item.get("labels", []))
         objectness_t = res_item.get("objectness")
+        margin_t = res_item.get("margin")
         self._append_detections(
             boxes,
             scores,
             raw_labels,
             None if objectness_t is None else objectness_t.detach().float().cpu().numpy(),
+            None if margin_t is None else margin_t.detach().float().cpu().numpy(),
             chunk=chunk,
             chunk_start=chunk_start,
             score_threshold=score_threshold,
@@ -890,6 +1023,7 @@ class Owlv2Adapter:
         scores: Any,
         raw_labels: Any,
         objectness_values: Any | None,
+        margin_values: Any | None,
         *,
         chunk: list[str],
         chunk_start: int,
@@ -904,8 +1038,12 @@ class Owlv2Adapter:
             else [float(v) for v in objectness_values]
         )
 
-        for box, score_val, raw_lbl, obj_val in zip(
-            boxes, scores, raw_labels, objectness, strict=False
+        margins: list[float | None] = (
+            [None] * len(scores) if margin_values is None else [float(v) for v in margin_values]
+        )
+
+        for box, score_val, raw_lbl, obj_val, margin_val in zip(
+            boxes, scores, raw_labels, objectness, margins, strict=False
         ):
             score = float(score_val)
             if score < score_threshold:
@@ -935,6 +1073,7 @@ class Owlv2Adapter:
                     label=canonical_label,
                     prompt_index=chunk_start + local_idx,
                     objectness=None if obj_val is None else min(1.0, max(0.0, obj_val)),
+                    margin=margin_val,
                 )
             )
 
@@ -1053,6 +1192,19 @@ class Owlv2Adapter:
 
         h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
         query_embeds, query_mask = self._get_cached_text_features(chunk)
+        n_prompts = len(chunk)
+        if self._competition:
+            # One matmul for the prompts and the distractors: the executor splits the logits.
+            joint_key = tuple(chunk)
+            joint = self._joint_cache.get(joint_key)
+            if joint is None:
+                dis_embeds, dis_mask = self._distractor_inputs(chunk, torch_mod)
+                joint = (
+                    torch_mod.cat([query_embeds, dis_embeds], dim=1),
+                    torch_mod.cat([query_mask, dis_mask], dim=1),
+                )
+                self._joint_cache.put(joint_key, joint)
+            query_embeds, query_mask = joint
         if self._cuda_mean_std is None:
             self._cuda_mean_std = (
                 torch_mod.tensor(
@@ -1092,6 +1244,7 @@ class Owlv2Adapter:
                 score_threshold=score_threshold,
                 with_objectness=self.compute_objectness
                 and getattr(self._model, "objectness_predictor", None) is not None,
+                n_prompts=n_prompts if self._competition else None,
             )
         except Exception as exc:
             if _is_cuda_oom(exc):
@@ -1111,6 +1264,7 @@ class Owlv2Adapter:
             out.scores,
             [chunk[i] for i in out.prompt_indices],
             out.objectness,
+            out.margin,
             chunk=chunk,
             chunk_start=0,
             score_threshold=score_threshold,
@@ -1211,6 +1365,10 @@ class Owlv2Adapter:
                 expected_batch=1,
             )
 
+        competitor_max: Any = None
+        if self._competition and supports_decoupled and image_feats is not None:
+            competitor_max = self._competitor_max(image_feats, valid_prompts, torch_mod)
+
         for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
             chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
             if supports_decoupled and image_feats is not None and pred_boxes is not None:
@@ -1245,7 +1403,7 @@ class Owlv2Adapter:
             if not results:
                 continue
             if (
-                self.compute_objectness
+                (self.compute_objectness or competitor_max is not None)
                 and supports_decoupled
                 and image_feats is not None
                 and pred_boxes is not None
@@ -1256,6 +1414,8 @@ class Owlv2Adapter:
                     logits=pred_logits,
                     score_threshold=score_threshold,
                     torch_mod=torch_mod,
+                    with_objectness=self.compute_objectness,
+                    competitor_max=competitor_max,
                 )
             self._append_post_result_detections(
                 results[0],
@@ -1356,6 +1516,11 @@ class Owlv2Adapter:
         )
 
         per_frame_dets: list[list[OpenVocabDetection]] = [[] for _ in range(batch_sz)]
+        competitor_max: Any = (
+            self._competitor_max(image_feats, valid_prompts, torch_mod)
+            if self._competition
+            else None
+        )
         for chunk_start in range(0, len(valid_prompts), self.max_prompts_per_call):
             chunk = valid_prompts[chunk_start : chunk_start + self.max_prompts_per_call]
             query_embeds, query_mask = self._get_cached_text_features(chunk)
@@ -1386,13 +1551,15 @@ class Owlv2Adapter:
             results = post_fn(outputs=outputs, **post_kwargs)
             if not results:
                 continue
-            if self.compute_objectness:
+            if self.compute_objectness or competitor_max is not None:
                 results = self._with_objectness(
                     results,
                     image_feats=image_feats,
                     logits=pred_logits,
                     score_threshold=score_threshold,
                     torch_mod=torch_mod,
+                    with_objectness=self.compute_objectness,
+                    competitor_max=competitor_max,
                 )
             for b_idx in range(min(batch_sz, len(results))):
                 h_b, w_b = hw_list[b_idx]
@@ -1621,6 +1788,90 @@ class Owlv2Adapter:
         xyxy[:, 0::2] = np.clip(xyxy[:, 0::2], 0.0, float(w))
         xyxy[:, 1::2] = np.clip(xyxy[:, 1::2], 0.0, float(h))
         return xyxy.astype(np.float32), np.concatenate(score_chunks, axis=1)
+
+    def competition_text(self, vocabularies: dict[str, Sequence[str]]) -> dict[str, np.ndarray]:
+        """Unit text embeddings of the distractor pool (`bank_unit`) and of each vocabulary
+        (`unit_<key>`), for offline replay of vocabulary competition."""
+        with self._lock:
+            self.load()
+            import torch
+
+            with torch.inference_mode():
+                self._ensure_distractors(torch)
+                out: dict[str, np.ndarray] = {}
+                assert self._distractor_unit is not None
+                out["bank_unit"] = self._distractor_unit
+                for key, prompts in vocabularies.items():
+                    emb, _ = self._get_cached_text_features(list(prompts))
+                    unit = emb.reshape(-1, emb.shape[-1]).float()
+                    unit = unit / unit.norm(dim=-1, keepdim=True)
+                    out[f"unit_{key}"] = unit.cpu().numpy()
+            return out
+
+    def competition_patches(
+        self,
+        frame_bgr: np.ndarray,
+        vocabularies: dict[str, Sequence[str]],
+        *,
+        floor: float,
+    ) -> dict[str, np.ndarray]:
+        """Raw class-head output of one frame for offline replay of vocabulary competition.
+
+        Returns the patches whose best score over any vocabulary is above `floor`: `box` (pixels,
+        as the post-processor scales them), `obj`, `l_<key>` (logits for each vocabulary's
+        prompts) and `ld` (logits against the whole distractor pool, none excluded). All come
+        from the model's own class head over the full patch grid, in the adapter's dtype.
+        """
+        from transformers.models.owlv2.image_processing_owlv2 import (
+            _scale_boxes,
+            center_to_corners_format,
+        )
+
+        _validate_owlv2_bgr_frame(frame_bgr)
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+        with self._lock:
+            self.load()
+            import torch
+
+            with torch.inference_mode():
+                self._ensure_distractors(torch)
+                pv = _preprocess_owlv2_bgr_to_cuda_tensor(
+                    frame_bgr,
+                    self._vision_input_hw((h, w)),
+                    device=self.device,
+                    torch_mod=torch,
+                )
+                feats, pbox = self._run_vision_tensor_locked(
+                    pv_gpu_pre=pv, pv_np=None, pv_tensor=None, torch_mod=torch, expected_batch=1
+                )
+                logits = {
+                    key: self._model.class_predictor(
+                        feats, *self._get_cached_text_features(list(prompts))
+                    )[0][0].float()
+                    for key, prompts in vocabularies.items()
+                }
+                floor_logit = float(np.log(floor / (1.0 - floor)))
+                keep = torch.zeros(feats.shape[1], dtype=torch.bool, device=feats.device)
+                for lg in logits.values():
+                    keep |= lg.max(-1).values > floor_logit
+                rows = keep.nonzero().squeeze(-1)
+                everything = torch.ones(
+                    self._distractor_embeds.shape[:2], dtype=torch.bool, device=feats.device
+                )
+                ld = self._model.class_predictor(feats, self._distractor_embeds, everything)[0][0]
+                objectness = torch.sigmoid(self._model.objectness_predictor(feats).float())
+                boxes = _scale_boxes(
+                    center_to_corners_format(pbox),
+                    torch.tensor([[h, w]], device=feats.device),
+                )[0]
+                out = {
+                    "box": boxes[rows].float().cpu().numpy(),
+                    "obj": objectness[0].reshape(-1)[rows].cpu().numpy(),
+                    "ld": ld.float()[rows].cpu().numpy(),
+                }
+                for key, lg in logits.items():
+                    out[f"l_{key}"] = lg[rows].cpu().numpy()
+                return out
 
     def ground(
         self,
