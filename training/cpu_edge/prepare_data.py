@@ -151,8 +151,10 @@ def main() -> None:
     ids_path.write_text("".join(f"{i}\n" for i in kept))
     values, counts = np.unique(distance, return_counts=True)
     manifest = {
-        "description": "Training images of the CPU edge student. No other image is used to train "
-        "it or to calibrate its quantisation.",
+        "description": "Fine-tuning images of the CPU edge student. No other image is used to "
+        "fine-tune it or to calibrate its quantisation. The initial D-FINE-N weights were trained "
+        "on all of COCO train2017, including images under non-commercial licences that the "
+        "filter below excludes from fine-tuning.",
         "images": {
             "source": "COCO 2017 train split, http://images.cocodataset.org/train2017/",
             "licence_filter": {str(k): v for k, v in ALLOWED_LICENSES.items()},

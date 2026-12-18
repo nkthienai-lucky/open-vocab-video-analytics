@@ -1,0 +1,388 @@
+{
+  "benchmark": "LVIS v1 val (COCO val2017 images) class-aware AP50, 24-prompt sets",
+  "provenance": {
+    "harness": {
+      "sha": "a2915f520de7a2c758471ac34f81467d4d0d93bc",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "a2915f520de7a2c758471ac34f81467d4d0d93bc",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "protocol": {
+    "images_per_set": {
+      "unseen": 400,
+      "trained_distilled": 400
+    },
+    "image_choice": "seeded sample of val2017 images with >= 1 box of a category in the set; this enriches for positives, so the AP is not comparable to LVIS AP",
+    "min_boxes_per_category": 10,
+    "score_floor": 0.02,
+    "postprocessing": "filter_and_nms_detections with its defaults",
+    "prompt_sets": {
+      "unseen": [
+        "broom",
+        "candle",
+        "deer",
+        "fan",
+        "frog",
+        "guitar",
+        "ladder",
+        "lamp",
+        "lion",
+        "monkey",
+        "necklace",
+        "pillow",
+        "rabbit",
+        "ring",
+        "squirrel",
+        "tripod",
+        "turtle",
+        "wheel",
+        "wheelchair"
+      ],
+      "trained_distilled": [
+        "pole",
+        "shoe",
+        "hat",
+        "cabinet",
+        "shirt",
+        "sunglasses",
+        "ski pole",
+        "street sign",
+        "plate",
+        "jacket",
+        "glove",
+        "baseball cap",
+        "shorts",
+        "helmet",
+        "cone",
+        "flamingo",
+        "banner",
+        "flag",
+        "watch",
+        "belt",
+        "basket",
+        "dress",
+        "toy",
+        "blanket"
+      ]
+    },
+    "unseen_names_dropped": [
+      "duck",
+      "owl",
+      "pigeon",
+      "parrot",
+      "polar bear"
+    ],
+    "single_run": "one run, no confidence intervals"
+  },
+  "results": {
+    "owlvit768_shipped": {
+      "description": "owlvit-base-patch32 768x768 OpenVINO FP32, prompts as the pipeline passes them",
+      "model_fingerprint": "14c43d8d5fd6b523918e4b6e0a3f9f4cb6aab6759c15e65ca11bfae585139331",
+      "unseen": {
+        "categories_scored": 10,
+        "mean_ap50": 0.357,
+        "per_category": {
+          "candle": {
+            "gt_boxes": 124,
+            "ap50": 0.2007
+          },
+          "deer": {
+            "gt_boxes": 25,
+            "ap50": 0.3525
+          },
+          "fan": {
+            "gt_boxes": 31,
+            "ap50": 0.5016
+          },
+          "guitar": {
+            "gt_boxes": 11,
+            "ap50": 0.396
+          },
+          "ladder": {
+            "gt_boxes": 30,
+            "ap50": 0.1308
+          },
+          "lamp": {
+            "gt_boxes": 151,
+            "ap50": 0.4247
+          },
+          "necklace": {
+            "gt_boxes": 123,
+            "ap50": 0.3781
+          },
+          "pillow": {
+            "gt_boxes": 215,
+            "ap50": 0.5115
+          },
+          "ring": {
+            "gt_boxes": 64,
+            "ap50": 0.205
+          },
+          "wheel": {
+            "gt_boxes": 460,
+            "ap50": 0.4688
+          }
+        }
+      },
+      "trained_distilled": {
+        "categories_scored": 24,
+        "mean_ap50": 0.3811,
+        "per_category": {
+          "pole": {
+            "gt_boxes": 200,
+            "ap50": 0.1221
+          },
+          "shoe": {
+            "gt_boxes": 96,
+            "ap50": 0.6174
+          },
+          "hat": {
+            "gt_boxes": 74,
+            "ap50": 0.1795
+          },
+          "cabinet": {
+            "gt_boxes": 94,
+            "ap50": 0.2136
+          },
+          "shirt": {
+            "gt_boxes": 108,
+            "ap50": 0.2986
+          },
+          "sunglasses": {
+            "gt_boxes": 129,
+            "ap50": 0.1893
+          },
+          "ski pole": {
+            "gt_boxes": 105,
+            "ap50": 0.3743
+          },
+          "street sign": {
+            "gt_boxes": 104,
+            "ap50": 0.4647
+          },
+          "plate": {
+            "gt_boxes": 68,
+            "ap50": 0.4835
+          },
+          "jacket": {
+            "gt_boxes": 79,
+            "ap50": 0.3123
+          },
+          "glove": {
+            "gt_boxes": 74,
+            "ap50": 0.4593
+          },
+          "baseball cap": {
+            "gt_boxes": 76,
+            "ap50": 0.3965
+          },
+          "shorts": {
+            "gt_boxes": 57,
+            "ap50": 0.662
+          },
+          "helmet": {
+            "gt_boxes": 77,
+            "ap50": 0.258
+          },
+          "cone": {
+            "gt_boxes": 51,
+            "ap50": 0.6821
+          },
+          "flamingo": {
+            "gt_boxes": 161,
+            "ap50": 0.0
+          },
+          "banner": {
+            "gt_boxes": 16,
+            "ap50": 0.2656
+          },
+          "flag": {
+            "gt_boxes": 66,
+            "ap50": 0.3752
+          },
+          "watch": {
+            "gt_boxes": 62,
+            "ap50": 0.2176
+          },
+          "belt": {
+            "gt_boxes": 35,
+            "ap50": 0.4201
+          },
+          "basket": {
+            "gt_boxes": 30,
+            "ap50": 0.4609
+          },
+          "dress": {
+            "gt_boxes": 49,
+            "ap50": 0.6458
+          },
+          "toy": {
+            "gt_boxes": 39,
+            "ap50": 0.4037
+          },
+          "blanket": {
+            "gt_boxes": 27,
+            "ap50": 0.6447
+          }
+        }
+      }
+    },
+    "dfine_n_text_512": {
+      "description": "text-conditioned D-FINE-N student (dfine_n_text) 512x512 OpenVINO FP32",
+      "model_fingerprint": "5b8f577a575456d6db38156175083cf4abc4a79ddcef9b4857746d3a790c2eb0",
+      "unseen": {
+        "categories_scored": 10,
+        "mean_ap50": 0.0596,
+        "per_category": {
+          "candle": {
+            "gt_boxes": 124,
+            "ap50": 0.042
+          },
+          "deer": {
+            "gt_boxes": 25,
+            "ap50": 0.3077
+          },
+          "fan": {
+            "gt_boxes": 31,
+            "ap50": 0.0
+          },
+          "guitar": {
+            "gt_boxes": 11,
+            "ap50": 0.0
+          },
+          "ladder": {
+            "gt_boxes": 30,
+            "ap50": 0.0333
+          },
+          "lamp": {
+            "gt_boxes": 151,
+            "ap50": 0.0499
+          },
+          "necklace": {
+            "gt_boxes": 123,
+            "ap50": 0.0058
+          },
+          "pillow": {
+            "gt_boxes": 215,
+            "ap50": 0.1423
+          },
+          "ring": {
+            "gt_boxes": 64,
+            "ap50": 0.0
+          },
+          "wheel": {
+            "gt_boxes": 460,
+            "ap50": 0.0146
+          }
+        }
+      },
+      "trained_distilled": {
+        "categories_scored": 24,
+        "mean_ap50": 0.3133,
+        "per_category": {
+          "pole": {
+            "gt_boxes": 200,
+            "ap50": 0.127
+          },
+          "shoe": {
+            "gt_boxes": 96,
+            "ap50": 0.5356
+          },
+          "hat": {
+            "gt_boxes": 74,
+            "ap50": 0.4339
+          },
+          "cabinet": {
+            "gt_boxes": 94,
+            "ap50": 0.2509
+          },
+          "shirt": {
+            "gt_boxes": 108,
+            "ap50": 0.1407
+          },
+          "sunglasses": {
+            "gt_boxes": 129,
+            "ap50": 0.096
+          },
+          "ski pole": {
+            "gt_boxes": 105,
+            "ap50": 0.2755
+          },
+          "street sign": {
+            "gt_boxes": 104,
+            "ap50": 0.4265
+          },
+          "plate": {
+            "gt_boxes": 68,
+            "ap50": 0.4894
+          },
+          "jacket": {
+            "gt_boxes": 79,
+            "ap50": 0.3169
+          },
+          "glove": {
+            "gt_boxes": 74,
+            "ap50": 0.3478
+          },
+          "baseball cap": {
+            "gt_boxes": 76,
+            "ap50": 0.0132
+          },
+          "shorts": {
+            "gt_boxes": 57,
+            "ap50": 0.5652
+          },
+          "helmet": {
+            "gt_boxes": 77,
+            "ap50": 0.3129
+          },
+          "cone": {
+            "gt_boxes": 51,
+            "ap50": 0.5721
+          },
+          "flamingo": {
+            "gt_boxes": 161,
+            "ap50": 0.0
+          },
+          "banner": {
+            "gt_boxes": 16,
+            "ap50": 0.55
+          },
+          "flag": {
+            "gt_boxes": 66,
+            "ap50": 0.2829
+          },
+          "watch": {
+            "gt_boxes": 62,
+            "ap50": 0.2172
+          },
+          "belt": {
+            "gt_boxes": 35,
+            "ap50": 0.4904
+          },
+          "basket": {
+            "gt_boxes": 30,
+            "ap50": 0.1589
+          },
+          "dress": {
+            "gt_boxes": 49,
+            "ap50": 0.3298
+          },
+          "toy": {
+            "gt_boxes": 39,
+            "ap50": 0.4017
+          },
+          "blanket": {
+            "gt_boxes": 27,
+            "ap50": 0.184
+          }
+        }
+      }
+    }
+  }
+}

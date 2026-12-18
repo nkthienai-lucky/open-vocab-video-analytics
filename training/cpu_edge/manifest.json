@@ -1,5 +1,5 @@
 {
-  "description": "Training images of the CPU edge student. No other image is used to train it or to calibrate its quantisation.",
+  "description": "Fine-tuning images of the CPU edge student. No other image is used to fine-tune it or to calibrate its quantisation. The initial D-FINE-N weights were trained on all of COCO train2017, including images under non-commercial licences that the licence filter below excludes from fine-tuning.",
   "images": {
     "source": "COCO 2017 train split, http://images.cocodataset.org/train2017/",
     "licence_filter": {
@@ -15,7 +15,14 @@
     },
     "count": 30784,
     "ids_file": "manifest_image_ids.txt",
-    "ids_sha256": "2a5af99fe5dc4c17121ee4755784de55f592f51619359cd8a4f7df326b4a7099"
+    "ids_sha256": "2a5af99fe5dc4c17121ee4755784de55f592f51619359cd8a4f7df326b4a7099",
+    "licence_shares": {
+      "CC BY 2.0 (id 4)": "19470 of 30836 (63.1%)",
+      "CC BY-SA 2.0 (id 5)": "10901 of 30836 (35.4%)",
+      "No known copyright restrictions (id 7)": "465 of 30836 (1.5%)",
+      "basis": "counted before the near-duplicate check; the 52 dropped images are not broken down by licence"
+    },
+    "attribution_and_sharealike": "CC BY images need attribution and CC BY-SA images carry ShareAlike. Per-image author and Flickr URL are in instances_train2017.json (the 'flickr_url' and 'license' fields) for every id in manifest_image_ids.txt. The images themselves are not redistributed. Whether trained weights are an adaptation of CC BY-SA images is not settled; the CC BY-SA share (35.4%) is disclosed here so that anyone shipping the weights can decide."
   },
   "annotations": [
     {
@@ -270,7 +277,8 @@
       "20": 719,
       "21": 101,
       "22": 6
-    }
+    },
+    "limits": "A difference hash catches re-encodes and resizes of a DAVIS frame. It does not catch crops, re-framings or neighbouring frames of the same source video, so 'no near-duplicates' is a statement about copies, not about the same scenes. COCO is Flickr photography and DAVIS is video, and no overlap was observed, but the check cannot prove it."
   },
   "supervision": {
     "description": "Human boxes (COCO for the 80 COCO names, LVIS v1 for the distilled names that are LVIS categories) merged with OmDet-Turbo pseudo-labels for the distilled names. No supervision of any kind for the unseen names.",
