@@ -1,0 +1,52 @@
+{
+  "written": "2026-12-18, before any OmDet-Turbo TensorRT engine of this branch was built or run on any video, dev, test or unseen",
+  "purpose": "Decide whether OmDet-Turbo on a TensorRT FP16 engine (ov_analytics.adapters.omdet_trt.OmdetTurboTrtGrounder) becomes the default detector of the live profile (PipelineConfig.for_open_vocab as used by ops/demo_server.py and the multi-stream pool). Folder ingest (for_open_vocab_search + OWLv2) is out of scope and does not change.",
+  "split": "eval/davis_quality/split_recall.json. Every decision criterion D* uses the 50 dev videos only. The 28 test videos were run before in 2.11 and 2.12 for other arms (seen data, never tuned on); here they are run once per arm after the freeze file is committed. The 12 unseen videos (eval/davis_quality/split_unseen.json) are report-only except for guard D7.",
+  "vocabulary": "index_vocabulary of eval/davis_quality/retrieval_queries.json (15 prompts, articles as written). OWLv2 receives them exactly as the pipeline gives them (its adapter templates); OmDet-Turbo receives bare names through omdet_class_names (no article; a leading article wrecked this model once, STATUS 2.12 history). Unseen guard vocabulary: bear, boat, bus, elephant, koala, airplane, rhino, sheep, ball, tractor, train, lizard, person, car, dog. Absent-class run: the 10 prompts of eval/bench_davis_absent_prompts.py.",
+  "operating_point": {
+    "grounding_threshold": "whatever HotPathPipeline passes with PipelineConfig.for_open_vocab (0.18 on the reported scale at the tracker's conf_low, spawn 0.30), unchanged for both detectors.",
+    "score_map": "OmDet-Turbo raw sigmoid scores go through ov_analytics.adapters.grounding_dino.OMDET_TURBO_SCORE_ANCHORS, (0,0) (0.361,0.18) (0.585,0.30) (1,1), fixed from dev PyTorch scores in 2.12 and NOT re-fitted for the TensorRT engine. The raw score is emitted next to it as OpenVocabDetection.raw_conf.",
+    "engine": "data/models/omdet_turbo_dyn_fp16.engine, built once from the pinned weights (omlab/omdet-turbo-swin-tiny-hf @ 0baefcd002897ce30b1f5e840591fe0e7b99d3fb) with a 1..64 label profile. Its sha256 is written to eval/davis_quality/selected_omdet_trt.json before the test run and is the only engine used for any number in the report. It is not rebuilt after seeing dev or test results."
+  },
+  "reference": "R = what the live profile runs today: Owlv2Adapter on data/models/owlv2_vision_fp16.engine (square FP16, default fast path, TensorRT), PipelineConfig.for_open_vocab, synchronous embedding, no recovery. Measured again in this branch at the same commit as the candidate, not copied from earlier sections.",
+  "arms": {
+    "R": "the reference above.",
+    "A1": "OmdetTurboTrtGrounder + PipelineConfig.for_open_vocab, nothing else changed. The ONLY arm that can become the default.",
+    "A2": "OmdetTurboTrtGrounder + for_open_vocab with keyframe_interval 3 and 4-hit confirmation (the search tracker settings) and no objectness recovery (OmDet-Turbo reports none). Report-only on dev and test: four-hit confirmation delays short tracks, the wrong trade for live monitoring (STATUS 2.11), so A2 can never become the live default. It is measured because the owner asked for it and it tells whether tracker settings change the verdict."
+  },
+  "metrics": {
+    "pipeline": "eval.bench_davis_tracking, class-agnostic CLEAR MOT at IoU 0.5, lags 0 and 3 (L=0 decides, L=3 is reported). Paired 95% percentile bootstrap over videos, 10000 resamples, seed 0 (eval.compare_davis_quality).",
+    "absent": "eval.bench_davis_absent_prompts, default profile, 10 absent-class prompts: false tracks (count over videos) and false boxes per frame.",
+    "latency": "ground() wall time with the 15 index prompts, same frames in both detectors, interleaved frame by frame, one warm-up pass discarded, median over 3 repeats of the per-repeat p50, all 3362 dev frames at least once.",
+    "paced": "eval/bench_wave9b_multistream.py --paced-fps 30 (4 DAVIS streams, 600 frames each, real-time capture, 1-slot drop-oldest), modes sync_b1 and async_b1, 3 runs per detector and mode, median per metric. OmDet-Turbo is run through the same harness with the grounder swapped, OWLv2 with the b1 engine as before.",
+    "vram": "device-wide memory in use (NVML) added by loading the detector, then growth after grounding with 1, 15 and 64 labels; plus the sum of estimated_vram_mb that ops/demo_server.py registers with the governor for the grounder, SigLIP 2, SAM 2.1 and SmolVLM2, with OmDet-Turbo's measured figure replacing OWLv2's."
+  },
+  "idle_gpu_condition": "Latency, paced throughput and VRAM are only valid on an otherwise idle GPU: nvidia-smi shows <= 5% utilisation and no compute process other than the one being measured for 5 consecutive 1 s samples immediately before the run and immediately after it. A run that violates this is discarded and repeated. If no idle window can be obtained, D4, D5 and D6 are recorded as NOT ESTABLISHED, and the default cannot flip on this branch (the verdict is then 'opt-in', with that reason).",
+  "dev_criteria_all_required_for_default": [
+    "D1 recall: A1 minus R at L=0, lower bound of the paired 95% CI > 0 AND point estimate >= +0.10.",
+    "D2 precision: A1 minus R at L=0, lower bound of the paired 95% CI >= -0.08.",
+    "D3 absent-class false tracks: A1 false tracks (count over the 50 dev videos) not above R's.",
+    "D4 latency: A1 ground() p50 not above R's p50 (the figure of the latency metric above).",
+    "D5 paced multi-stream throughput: in both sync_b1 and async_b1, A1 frames_processed >= R - 1% of frames_offered and fresh_detection_hz_all_streams >= 0.97 x R's (medians of 3 runs).",
+    "D6 VRAM: the detector's measured device memory plus SigLIP 2, SAM 2.1 and SmolVLM2 at the demo's estimates stays within the 6656 MiB governor budget, AND the peak device-wide memory in use during the paced run with SigLIP 2 loaded is <= 6656 MiB.",
+    "D7 unseen-vocabulary guard: A1 F1 at L=0 on the 12 unseen videos >= R F1 on the same videos minus 0.10 (R here is the live default profile, not the search profile). Point estimates.",
+    "P1 parity: on 100 dev frames the production grounder against the existing PyTorch OmDetTurboGrounder path, at the pipeline threshold, >= 95% of the PyTorch detections have a TensorRT detection with the same label and IoU >= 0.5, and >= 95% the other way round.",
+    "F1 fallback: unit tests show that with timm, the weights, TensorRT or the engine missing, create_open_vocab_grounder('omdet-turbo-trt') and the live-demo constructor take the OWLv2 path with a one-line warning and no exception."
+  ],
+  "test_criteria_all_required_for_default": [
+    "T1 recall: A1 minus R at L=0 on the 28 test videos, lower bound of the paired 95% CI > 0.",
+    "T2 precision: A1 minus R at L=0, lower bound >= -0.08.",
+    "T3 absent-class false tracks on test: A1 not above R's."
+  ],
+  "verdict": {
+    "default": "all of D1-D7, P1, F1, T1-T3 hold: OmDet-Turbo TensorRT becomes the default detector of the live profile, with a documented opt-out.",
+    "opt_in_known_vocabulary": "all of D1-D6, P1, F1, T1-T3 hold and only D7 fails: it stays opt-in, and the report says it is for known-vocabulary deployments (it is a closed-ish detector for words far from its training vocabulary).",
+    "opt_in_other": "any other criterion fails or is not established: it stays opt-in and the failing criterion is named. Nothing changes by default."
+  },
+  "early_exit": "Order of work: P1 and F1 first; then dev tracking (D1, D2) and absent (D3) for R and A1 from the same cached detections; if D1, D2 or D3 fails, the timing runs (D4-D6) and the test run are skipped (the verdict is already 'opt-in'); the unseen run is still made as report-only evidence. If D1-D3 hold, D4-D6 are measured, the unseen run (D7) is made, then the freeze file is committed, then the test run is made once per arm (R, A1, A2).",
+  "test": {
+    "arms": "R, A1 and A2, once each, never re-run after seeing the numbers. eval.bench_davis_tracking --split test --lags 0 3 and eval.bench_davis_absent_prompts --split test.",
+    "if_it_fails": "No test, threshold, anchor, profile or rule is edited to make a criterion pass (LESSONS 2026-12-16). A corrected harness bug is disclosed with the wrong run kept."
+  },
+  "not_selection_evidence": "Detector-level recall at fixed precision (bake-off style) and the engine-vs-PyTorch parity are reported for context. Anything measured after the freeze file is report-only."
+}
