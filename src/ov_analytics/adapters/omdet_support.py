@@ -16,7 +16,34 @@ OMDET_EXTRA_HINT = "install it with `uv sync --extra gpu --extra omdet` (or `pip
 def omdet_missing_dependency() -> str | None:
     """One-line reason OmDet-Turbo cannot be used here, or None if its dependencies are present."""
     if importlib.util.find_spec("timm") is None:
-        return f"OmDet-Turbo needs the optional package 'timm', which is not installed; {OMDET_EXTRA_HINT}"
+        return (
+            "OmDet-Turbo needs the optional package 'timm', which is not installed; "
+            f"{OMDET_EXTRA_HINT}"
+        )
+    return None
+
+
+def omdet_unavailable_reason(*, check_weights: bool = True) -> str | None:
+    """One-line reason OmDet-Turbo cannot run here (package or weights), or None if it can.
+
+    With `check_weights` the pinned checkpoint is looked up in the local Hugging Face cache and
+    fetched if it is missing, so a first run on a machine without network fails here, with a
+    message, and not halfway through indexing.
+    """
+    reason = omdet_missing_dependency()
+    if reason is not None or not check_weights:
+        return reason
+    try:
+        from huggingface_hub import snapshot_download
+
+        from ov_analytics.adapters.grounding_dino import OMDET_TURBO_MODEL, OMDET_TURBO_REVISION
+
+        snapshot_download(OMDET_TURBO_MODEL, revision=OMDET_TURBO_REVISION)
+    except Exception as exc:
+        return (
+            f"the OmDet-Turbo weights ({OMDET_TURBO_MODEL}) are not in the local cache and "
+            f"could not be downloaded: {type(exc).__name__}"
+        )
     return None
 
 

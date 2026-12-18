@@ -6,6 +6,7 @@ Entry point: `python ops/demo_server.py --videos <folder>`.
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import ipaddress
 import json
@@ -29,14 +30,16 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from ov_analytics.adapters import (
     BaseEmbeddingEncoder,
     BaseOpenVocabGrounder,
+    OmDetTurboGrounder,
     Owlv2Adapter,
     Siglip2Encoder,
 )
+from ov_analytics.adapters.omdet_support import omdet_unavailable_reason
 from ov_analytics.api import ServiceState, create_app
 from ov_analytics.api.server import run_server
 from ov_analytics.index import SemanticVideoIndex
 from ov_analytics.pipeline import HotPathPipeline
-from ov_analytics.schemas import PipelineConfig
+from ov_analytics.schemas import ObjectnessRecoveryConfig, PipelineConfig
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 INDEX_ROOT = PROJECT_ROOT / "data/demo-index"
@@ -60,6 +63,7 @@ DEFAULT_PROMPTS = (
     "animal",
 )
 SCORE_THRESHOLD = 0.22
+GROUNDER_CHOICES = ("owlv2", "omdet-turbo")
 # Bump when the same settings would index different rows, so existing indexes are rebuilt.
 # 2: indexing switched to `PipelineConfig.for_open_vocab_search`.
 _MANIFEST_VERSION = 2
@@ -215,6 +219,7 @@ def ingest_folder(
     make_grounder: Callable[[], BaseOpenVocabGrounder],
     prompts: Sequence[str],
     make_config: Callable[..., PipelineConfig] = PipelineConfig.for_open_vocab_search,
+    detector: str = "owlv2",
     log: Callable[[str], None] = print,
 ) -> IngestReport:
     """Bring `index` in line with the videos in `videos_dir`.
@@ -235,6 +240,9 @@ def ingest_folder(
         # Search only serves embeddings of the loaded revision.
         "encoder_revision": getattr(encoder, "revision", None),
     }
+    if detector != "owlv2":
+        # Absent for the default, so indexes built before this option existed stay valid.
+        settings["detector"] = detector
     folder = str(videos_dir.expanduser().resolve())
     manifest = _load_manifest(manifest_path)
     owner = manifest.get("videos_dir")
@@ -463,6 +471,7 @@ def run(
     port: int,
     prompts: Sequence[str] = DEFAULT_PROMPTS,
     index_dir: Path | None = None,
+    detector: str = "owlv2",
 ) -> int:
     videos_dir = videos_dir.expanduser().resolve()
     if not videos_dir.is_dir():
@@ -479,20 +488,51 @@ def run(
     print(f"videos: {videos_dir}\nindex:  {index_dir}")
     try:
         with lock_index_dir(index_dir):
-            return _index_and_serve(videos_dir, index_dir, host=host, port=port, prompts=prompts)
+            return _index_and_serve(
+                videos_dir, index_dir, host=host, port=port, prompts=prompts, detector=detector
+            )
     except (IndexBusyError, IndexFolderMismatchError) as exc:
         print(f"error: {exc}")
         return 2
 
 
-def _index_and_serve(
-    videos_dir: Path, index_dir: Path, *, host: str, port: int, prompts: Sequence[str]
-) -> int:
-    encoder = Siglip2Encoder(batch_size=8)
-    grounder = Owlv2Adapter()
+def resolve_detector(requested: str, *, log: Callable[[str], None] = print) -> str:
+    """`requested`, or `"owlv2"` with a one-line warning if OmDet-Turbo cannot run here."""
+    if requested not in GROUNDER_CHOICES:
+        raise ValueError(f"unknown detector {requested!r}; choose one of {GROUNDER_CHOICES}")
+    if requested == "omdet-turbo":
+        reason = omdet_unavailable_reason()
+        if reason is not None:
+            log(f"warning: {reason}; indexing with OWLv2 instead")
+            return "owlv2"
+    return requested
 
-    def _make_grounder() -> Owlv2Adapter:
-        print("loading OWLv2 (first run downloads ~620 MB) ...")
+
+def _index_and_serve(
+    videos_dir: Path,
+    index_dir: Path,
+    *,
+    host: str,
+    port: int,
+    prompts: Sequence[str],
+    detector: str = "owlv2",
+) -> int:
+    detector = resolve_detector(detector)
+    encoder = Siglip2Encoder(batch_size=8)
+    grounder: Owlv2Adapter | OmDetTurboGrounder
+    make_config: Callable[..., PipelineConfig] = PipelineConfig.for_open_vocab_search
+    if detector == "omdet-turbo":
+        grounder = OmDetTurboGrounder()
+        # OmDet-Turbo reports no objectness, so recovery would admit nothing.
+        make_config = functools.partial(
+            PipelineConfig.for_open_vocab_search,
+            objectness_recovery=ObjectnessRecoveryConfig(enabled=False),
+        )
+    else:
+        grounder = Owlv2Adapter()
+
+    def _make_grounder() -> Owlv2Adapter | OmDetTurboGrounder:
+        print(f"loading {'OmDet-Turbo' if detector == 'omdet-turbo' else 'OWLv2'} ...")
         grounder.load()
         if not grounder.device.startswith("cuda"):
             print("warning: no CUDA device visible, indexing on the CPU will be very slow")
@@ -510,6 +550,8 @@ def _index_and_serve(
             encoder=encoder,
             make_grounder=_make_grounder,
             prompts=prompts,
+            make_config=make_config,
+            detector=detector,
         )
         grounder.unload()
         print(

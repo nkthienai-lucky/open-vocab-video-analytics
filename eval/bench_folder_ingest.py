@@ -23,13 +23,14 @@ from pathlib import Path
 from typing import Any
 
 import cv2
-from ops import folder_demo
-from ov_analytics.adapters import OmDetTurboGrounder, Owlv2Adapter, Siglip2Encoder
-from ov_analytics.schemas import ObjectnessRecoveryConfig, PipelineConfig
 
 from eval import davis_quality_common as common
+from ops import folder_demo
+from ov_analytics.adapters import OmDetTurboGrounder, Owlv2Adapter, Siglip2Encoder
+from ov_analytics.adapters.owlv2 import CudaProbe
+from ov_analytics.schemas import ObjectnessRecoveryConfig, PipelineConfig
 
-# Sequences written to mp4 next to the four demo videos; content only sets how many tracks there are.
+# Sequences written to mp4 next to the four demo videos; content only sets the track count.
 DAVIS_SEQUENCES = ("blackswan", "camel", "car-shadow", "libby", "parkour", "soapbox")
 VIDEO_DIR = common.CACHE_DIR / "ingest_bench_videos"
 VRAM_LIMIT_MIB = 6656
@@ -73,18 +74,14 @@ def build_videos() -> list[Path]:
 
 class VramSampler:
     def __init__(self, interval: float = 0.05) -> None:
-        import pynvml
-
-        pynvml.nvmlInit()
-        self._nvml = pynvml
-        self._handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        self._probe = CudaProbe()
         self._interval = interval
         self.peak_mib = 0.0
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def used_mib(self) -> float:
-        return float(self._nvml.nvmlDeviceGetMemoryInfo(self._handle).used) / 2**20
+        return self._probe.used_device_memory_mb()
 
     def _run(self) -> None:
         while not self._stop.is_set():
