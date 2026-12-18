@@ -18,7 +18,7 @@ import argparse
 import json
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from multiprocessing import Pool
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ import numpy as np
 from eval import davis_quality_common as common
 from ov_analytics.adapters import vocab_competition as vc
 from ov_analytics.adapters.owlv2 import filter_and_nms_detections
+from ov_analytics.eval_metrics.moment_retrieval import box_iou
 from ov_analytics.eval_metrics.tracking_eval import TrackingCounts, score_tracking_sequence
 from ov_analytics.index.semantic_store import SemanticVideoIndex
 from ov_analytics.schemas import OpenVocabDetection
@@ -220,6 +221,23 @@ def run_video(
     return seq, emitted
 
 
+def first_alert_delays(
+    gt: Sequence[Mapping[int, Any]], emitted: Sequence[Sequence[tuple[int, Any]]]
+) -> list[int | None]:
+    """Per GT object: frames from its first appearance to the first emitted box that matches it
+    (IoU >= 0.5), or None if it is never matched. What a live alert on the object would wait."""
+    first: dict[int, int] = {}
+    for f, objects in enumerate(gt):
+        for obj in objects:
+            first.setdefault(obj, f)
+    delays: dict[int, int | None] = {obj: None for obj in first}
+    for f, (objects, boxes) in enumerate(zip(gt, emitted, strict=True)):
+        for obj, box in objects.items():
+            if delays[obj] is None and any(box_iou(box, b) >= 0.5 for _, b in boxes):
+                delays[obj] = f - first[obj]
+    return [delays[obj] for obj in sorted(delays)]
+
+
 def _task(args: tuple[str, Path, dict[str, Any]]) -> dict[str, Any]:
     name, root, spec = args
     text = Text(root)
@@ -242,6 +260,7 @@ def _task(args: tuple[str, Path, dict[str, Any]]) -> dict[str, Any]:
                 "tp": c.tp,
                 "fp": c.fp,
                 "idsw": c.id_switches,
+                "alert_delays": first_alert_delays(seq.gt, emitted),
             }
     return {"video": name, "counts": out}
 
@@ -264,7 +283,18 @@ def summarize(videos: Sequence[dict[str, Any]]) -> dict[str, Any]:
             fp = sum(r["fp"] for r in rows)
             recall = tp / gt
             precision = tp / max(1, tp + fp)
+            delays = [d for r in rows for d in r.get("alert_delays", [])]
+            alerts: dict[str, Any] = {}
+            if delays:
+                got = sorted(d for d in delays if d is not None)
+                alerts = {
+                    "objects": len(delays),
+                    "objects_alerted": len(got),
+                    "alert_delay_median_frames": float(got[len(got) // 2]) if got else None,
+                    "alert_delay_mean_frames": round(sum(got) / len(got), 2) if got else None,
+                }
             summary[vocab] = {
+                **alerts,
                 "recall": round(recall, 4),
                 "precision": round(precision, 4),
                 "f1": round(2 * recall * precision / max(1e-9, recall + precision), 4),
