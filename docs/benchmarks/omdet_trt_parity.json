@@ -1,0 +1,121 @@
+{
+  "benchmark": "OmdetTurboTrtGrounder against the PyTorch OmDetTurboGrounder",
+  "provenance": {
+    "harness": {
+      "sha": "d0493327d9a643cbb1a302153a15f35234eeb9db",
+      "dirty": true
+    },
+    "ov_analytics": {
+      "sha": "d0493327d9a643cbb1a302153a15f35234eeb9db",
+      "dirty": true
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "engine": "omdet_turbo_dyn_fp16.engine",
+  "engine_sha256": "493845717bcf38d29815c7edd1e30d49bcd9229cfda1f9112691267a1fcd2d2e",
+  "protocol": {
+    "frames": "2 per dev video of split_recall.json (at 1/4 and 3/4 of the video), 100",
+    "vocabulary": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "threshold": 0.18,
+    "reference": "OmDetTurboGrounder, HuggingFace OmDet-Turbo, BF16 autocast",
+    "matching": "same prompt index, IoU >= 0.5, greedy one to one",
+    "label_count_sweep": "every 10th of the 100 frames (10 frames), first N of the 15 index prompts plus COCO class names; PyTorch gets all N in one call"
+  },
+  "result": {
+    "frames": 100,
+    "pytorch_detections": 377,
+    "trt_detections": 370,
+    "matched": 363,
+    "pytorch_matched_fraction": 0.9629,
+    "trt_matched_fraction": 0.9811,
+    "mean_iou_matched": 0.9881,
+    "mean_abs_raw_score_diff_matched": 0.0085,
+    "max_abs_raw_score_diff_matched": 0.0846
+  },
+  "label_count_sweep": {
+    "1": {
+      "frames": 10,
+      "pytorch_detections": 15,
+      "trt_detections": 16,
+      "matched": 15,
+      "pytorch_matched_fraction": 1.0,
+      "trt_matched_fraction": 0.9375,
+      "mean_iou_matched": 0.9749,
+      "mean_abs_raw_score_diff_matched": 0.0088,
+      "max_abs_raw_score_diff_matched": 0.0239
+    },
+    "6": {
+      "frames": 10,
+      "pytorch_detections": 29,
+      "trt_detections": 26,
+      "matched": 25,
+      "pytorch_matched_fraction": 0.8621,
+      "trt_matched_fraction": 0.9615,
+      "mean_iou_matched": 0.9884,
+      "mean_abs_raw_score_diff_matched": 0.0075,
+      "max_abs_raw_score_diff_matched": 0.0301
+    },
+    "24": {
+      "frames": 10,
+      "pytorch_detections": 35,
+      "trt_detections": 34,
+      "matched": 31,
+      "pytorch_matched_fraction": 0.8857,
+      "trt_matched_fraction": 0.9118,
+      "mean_iou_matched": 0.9899,
+      "mean_abs_raw_score_diff_matched": 0.0088,
+      "max_abs_raw_score_diff_matched": 0.0336
+    },
+    "40": {
+      "frames": 10,
+      "pytorch_detections": 45,
+      "trt_detections": 43,
+      "matched": 41,
+      "pytorch_matched_fraction": 0.9111,
+      "trt_matched_fraction": 0.9535,
+      "mean_iou_matched": 0.9898,
+      "mean_abs_raw_score_diff_matched": 0.0075,
+      "max_abs_raw_score_diff_matched": 0.0329
+    },
+    "64": {
+      "frames": 10,
+      "pytorch_detections": 45,
+      "trt_detections": 45,
+      "matched": 42,
+      "pytorch_matched_fraction": 0.9333,
+      "trt_matched_fraction": 0.9333,
+      "mean_iou_matched": 0.9891,
+      "mean_abs_raw_score_diff_matched": 0.0076,
+      "max_abs_raw_score_diff_matched": 0.0391
+    },
+    "100_in_two_chunks": {
+      "frames": 10,
+      "pytorch_detections": 49,
+      "trt_detections": 47,
+      "matched": 41,
+      "pytorch_matched_fraction": 0.8367,
+      "trt_matched_fraction": 0.8723,
+      "mean_iou_matched": 0.9886,
+      "mean_abs_raw_score_diff_matched": 0.0113,
+      "max_abs_raw_score_diff_matched": 0.0559
+    }
+  },
+  "wall_seconds": 37.5
+}

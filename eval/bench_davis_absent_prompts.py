@@ -67,12 +67,22 @@ def main() -> None:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--configs", nargs="+", choices=sorted(CONFIGS), default=list(CONFIGS))
     parser.add_argument("--grounder-json", type=json.loads, default={})
+    parser.add_argument(
+        "--shard",
+        default=None,
+        metavar="I/N",
+        help="run only sequences I, I+N, ... of the sorted split; merge with "
+        "eval/merge_davis_shards.py",
+    )
     args = parser.parse_args()
     if args.out.exists():
         parser.error(f"{args.out} already exists and will not be overwritten; pass a new --out")
 
     cv2.setNumThreads(1)
     names = sorted(common.load_split(args.split_file)[args.split])
+    shard = common.parse_shard(args.shard)
+    if shard is not None:
+        names = names[shard[0] :: shard[1]]
     grounder = common.CachedGrounder(
         kwargs=args.grounder_json,
         device=args.device,
@@ -131,6 +141,7 @@ def main() -> None:
     report = {
         "benchmark": "davis2017 false tracks under prompts for absent classes",
         "split": f"{args.split} of {args.split_file.name} ({len(names)} videos)",
+        "shard": args.shard,
         "provenance": common.provenance(args.split_file),
         "protocol": {
             "vocabulary": list(ABSENT_PROMPTS),

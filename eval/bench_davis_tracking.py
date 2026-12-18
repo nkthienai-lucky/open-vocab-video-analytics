@@ -50,6 +50,13 @@ def main() -> None:
         help="prompts to use instead of the index vocabulary of retrieval_queries.json",
     )
     parser.add_argument("--lags", type=int, nargs="+", default=[0, 3, 6])
+    parser.add_argument(
+        "--shard",
+        default=None,
+        metavar="I/N",
+        help="run only sequences I, I+N, I+2N, ... of the sorted split; combine the partial "
+        "artifacts with eval/merge_davis_shards.py (per-sequence counts, so the merge is exact)",
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--iou-threshold", type=float, default=0.5)
     parser.add_argument("--pipeline-json", type=json.loads, default={})
@@ -65,6 +72,9 @@ def main() -> None:
     cv2.setNumThreads(1)
     t0 = time.perf_counter()
     names = sorted(common.load_split(args.split_file)[args.split])
+    shard = common.parse_shard(args.shard)
+    if shard is not None:
+        names = names[shard[0] :: shard[1]]
     vocabulary = tuple(args.vocabulary_json or common.load_queries()["index_vocabulary"])
     grounder = common.CachedGrounder(
         kwargs=args.grounder_json,
@@ -118,6 +128,7 @@ def main() -> None:
             else "davis2017-trainval tracking, fixed detection lag"
         ),
         "split": args.split,
+        "shard": args.shard,
         "provenance": common.provenance(args.split_file),
         "protocol": {
             "vocabulary": list(vocabulary),

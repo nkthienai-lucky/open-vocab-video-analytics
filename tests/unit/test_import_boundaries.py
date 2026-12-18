@@ -29,6 +29,7 @@ ML_ALLOWED_FILES = frozenset(
         "src/ov_analytics/adapters/edge_grounder.py",
         "src/ov_analytics/adapters/grounding_dino.py",
         "src/ov_analytics/adapters/omdet_support.py",
+        "src/ov_analytics/adapters/omdet_trt.py",
         "src/ov_analytics/adapters/owlv2.py",
         "src/ov_analytics/adapters/sam2_tracker.py",
         "src/ov_analytics/adapters/siglip2.py",
