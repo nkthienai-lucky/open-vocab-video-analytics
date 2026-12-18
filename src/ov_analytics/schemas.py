@@ -524,6 +524,24 @@ class PipelineConfig(_StrictModel):
         return cls(**defaults)
 
     @classmethod
+    def for_cpu_edge(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
+        """`for_open_vocab` for a live stream on a CPU-only box.
+
+        Grounding and embedding run off the frame loop, and every second frame is offered to the
+        detector, so a 30 fps stream can get up to 15 detector results per second. Meant to be used
+        with `TextConditionedCpuGrounder`; measured in STATUS.md section 2.13.
+        """
+        defaults: dict[str, Any] = {
+            "keyframe_interval": 2,
+            "async_grounding": True,
+            "async_embedding": True,
+            "max_crops_per_keyframe": 4,
+            "cmc_max_width": 320,
+        }
+        defaults.update(overrides)
+        return cls.for_open_vocab(cam_id, **defaults)
+
+    @classmethod
     def for_open_vocab_search(cls, cam_id: str, **overrides: Any) -> PipelineConfig:
         """`for_open_vocab` tuned for building a search index: more recall, more false tracks.
 

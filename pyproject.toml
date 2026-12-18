@@ -99,6 +99,8 @@ select = ["E", "F", "I", "UP", "B", "SIM", "TID251"]
 "src/ov_analytics/adapters/sam2_tracker.py" = ["TID251"]
 "src/ov_analytics/adapters/siglip2.py" = ["TID251"]
 "src/ov_analytics/adapters/smolvlm2.py" = ["TID251"]
+# Offline training and export of the CPU edge student; not imported by the runtime.
+"training/cpu_edge/*.py" = ["TID251"]
 
 [tool.mypy]
 python_version = "3.12"

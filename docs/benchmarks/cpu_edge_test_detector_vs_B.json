@@ -1,0 +1,54 @@
+{
+  "benchmark": "davis2017-trainval CPU edge detector accuracy, held-out test",
+  "provenance": {
+    "harness": {
+      "sha": "d93d1b15c1aaf0c7c030f71874cc1be582f03355",
+      "dirty": true
+    },
+    "ov_analytics": {
+      "sha": "d93d1b15c1aaf0c7c030f71874cc1be582f03355",
+      "dirty": true
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "arms": {
+    "reference": "owlvit768_shipped",
+    "candidate": "dfine_n_text_512"
+  },
+  "candidate_role": "report_only",
+  "thresholds": {
+    "B": 0.144,
+    "report_only": 0.541
+  },
+  "bootstrap": "paired over videos, 10000 resamples, seed 0, 95% percentile interval",
+  "deltas": {
+    "recall": {
+      "reference": 0.5930592852716381,
+      "candidate": 0.6151621565792191,
+      "delta": 0.02210287130758104,
+      "ci95": [
+        -0.04652177846756311,
+        0.11790372785340719
+      ]
+    },
+    "precision": {
+      "reference": 0.4852121007267196,
+      "candidate": 0.5431333211745395,
+      "delta": 0.05792122044781989,
+      "ci95": [
+        0.005295420326782289,
+        0.14273891410553993
+      ]
+    },
+    "false_boxes_per_frame_absent_prompts": {
+      "reference": 0.12844036697247707,
+      "candidate": 0.004077471967380225,
+      "delta": -0.12436289500509684,
+      "ci95": [
+        -0.24636346672756304,
+        -0.029223841542116026
+      ]
+    }
+  }
+}

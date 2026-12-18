@@ -1,0 +1,239 @@
+{
+  "benchmark": "CPU edge detector latency, ground() interleaved",
+  "provenance": {
+    "harness": {
+      "sha": "debd0f988ab1d73d78c5098735661e0234ca84fd",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "debd0f988ab1d73d78c5098735661e0234ca84fd",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "cpu": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz",
+    "logical_cpus": 16,
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "load_average_before": 0.89,
+    "CUDA_VISIBLE_DEVICES": ""
+  },
+  "protocol": {
+    "frames": "200 frames spread evenly over the 50 dev videos, preloaded",
+    "prompts": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "timed": "ground(): preprocessing, inference, postprocessing, NMS; text cached",
+    "openvino": "LATENCY hint, hyper-threading off, inference_threads per arm",
+    "cv2_threads": 1,
+    "interleaving": "every frame goes through every arm, in rotating order",
+    "repeats": 3,
+    "summary": "median over repeats"
+  },
+  "arms": {
+    "owlvit768_shipped": {
+      "description": "owlvit-base-patch32 768x768 OpenVINO FP32, prompts as the pipeline passes them",
+      "model_fingerprint": "14c43d8d5fd6b523918e4b6e0a3f9f4cb6aab6759c15e65ca11bfae585139331",
+      "inference_threads": 8,
+      "p50_ms": 335.46,
+      "p95_ms": 385.34,
+      "mean_ms": 339.32,
+      "detections_per_second_back_to_back": 2.95,
+      "lag_frames_at_30fps": 11,
+      "repeats": [
+        {
+          "p50_ms": 326.17,
+          "p95_ms": 383.48,
+          "mean_ms": 322.5
+        },
+        {
+          "p50_ms": 335.46,
+          "p95_ms": 385.34,
+          "mean_ms": 339.58
+        },
+        {
+          "p50_ms": 336.32,
+          "p95_ms": 388.98,
+          "mean_ms": 339.32
+        }
+      ]
+    },
+    "dfine_n_text_640": {
+      "description": "text-conditioned D-FINE-N student (dfine_n_text) 640x640 OpenVINO FP32",
+      "model_fingerprint": "9eed0fc1067625296e07ada41970c86ad1f65f4fef1c65abdcb1d4ceff8aab09",
+      "inference_threads": 8,
+      "p50_ms": 34.71,
+      "p95_ms": 44.34,
+      "mean_ms": 34.96,
+      "detections_per_second_back_to_back": 28.6,
+      "lag_frames_at_30fps": 2,
+      "repeats": [
+        {
+          "p50_ms": 33.98,
+          "p95_ms": 42.75,
+          "mean_ms": 33.76
+        },
+        {
+          "p50_ms": 34.71,
+          "p95_ms": 44.34,
+          "mean_ms": 34.96
+        },
+        {
+          "p50_ms": 34.82,
+          "p95_ms": 45.3,
+          "mean_ms": 35.75
+        }
+      ]
+    },
+    "dfine_n_text_512": {
+      "description": "text-conditioned D-FINE-N student (dfine_n_text) 512x512 OpenVINO FP32",
+      "model_fingerprint": "5b8f577a575456d6db38156175083cf4abc4a79ddcef9b4857746d3a790c2eb0",
+      "inference_threads": 8,
+      "p50_ms": 24.43,
+      "p95_ms": 33.86,
+      "mean_ms": 25.25,
+      "detections_per_second_back_to_back": 39.6,
+      "lag_frames_at_30fps": 1,
+      "repeats": [
+        {
+          "p50_ms": 23.71,
+          "p95_ms": 33.37,
+          "mean_ms": 24.41
+        },
+        {
+          "p50_ms": 24.43,
+          "p95_ms": 34.82,
+          "mean_ms": 25.25
+        },
+        {
+          "p50_ms": 24.72,
+          "p95_ms": 33.86,
+          "mean_ms": 25.35
+        }
+      ]
+    },
+    "dfine_n_text_416": {
+      "description": "text-conditioned D-FINE-N student (dfine_n_text) 416x416 OpenVINO FP32",
+      "model_fingerprint": "3907a1a70e58ec60517218c60d3864daf05e843d9165a26240daa34b82794c1b",
+      "inference_threads": 8,
+      "p50_ms": 18.59,
+      "p95_ms": 27.03,
+      "mean_ms": 19.51,
+      "detections_per_second_back_to_back": 51.26,
+      "lag_frames_at_30fps": 1,
+      "repeats": [
+        {
+          "p50_ms": 18.45,
+          "p95_ms": 26.83,
+          "mean_ms": 19.03
+        },
+        {
+          "p50_ms": 18.59,
+          "p95_ms": 27.03,
+          "mean_ms": 19.51
+        },
+        {
+          "p50_ms": 19.22,
+          "p95_ms": 27.76,
+          "mean_ms": 19.98
+        }
+      ]
+    },
+    "dfine_n_text_640_int8": {
+      "description": "text-conditioned D-FINE-N student (dfine_n_text) 640x640 OpenVINO INT8",
+      "model_fingerprint": "07b9ba2f389cc1952e2c3b92c38a3dfcc52c6b96efaaabeb654765a09128e497",
+      "inference_threads": 8,
+      "p50_ms": 31.3,
+      "p95_ms": 35.95,
+      "mean_ms": 30.96,
+      "detections_per_second_back_to_back": 32.3,
+      "lag_frames_at_30fps": 1,
+      "repeats": [
+        {
+          "p50_ms": 30.47,
+          "p95_ms": 35.08,
+          "mean_ms": 30.08
+        },
+        {
+          "p50_ms": 31.3,
+          "p95_ms": 35.95,
+          "mean_ms": 30.96
+        },
+        {
+          "p50_ms": 31.65,
+          "p95_ms": 36.18,
+          "mean_ms": 31.27
+        }
+      ]
+    },
+    "dfine_n_text_512_int8": {
+      "description": "text-conditioned D-FINE-N student (dfine_n_text) 512x512 OpenVINO INT8",
+      "model_fingerprint": "d1392df1afc9ec20bf32b12ab57915e5728f83668b6df1a0fa19356c1f3ed463",
+      "inference_threads": 8,
+      "p50_ms": 24.31,
+      "p95_ms": 29.89,
+      "mean_ms": 24.32,
+      "detections_per_second_back_to_back": 41.12,
+      "lag_frames_at_30fps": 1,
+      "repeats": [
+        {
+          "p50_ms": 23.93,
+          "p95_ms": 30.1,
+          "mean_ms": 23.9
+        },
+        {
+          "p50_ms": 24.31,
+          "p95_ms": 29.83,
+          "mean_ms": 24.32
+        },
+        {
+          "p50_ms": 24.46,
+          "p95_ms": 29.89,
+          "mean_ms": 24.8
+        }
+      ]
+    },
+    "dfine_n_text_416_int8": {
+      "description": "text-conditioned D-FINE-N student (dfine_n_text) 416x416 OpenVINO INT8",
+      "model_fingerprint": "b937f118f8ddd8efd3c97ff8d09e5477ef362f4c28be8769648645dc9f15c692",
+      "inference_threads": 8,
+      "p50_ms": 18.99,
+      "p95_ms": 24.0,
+      "mean_ms": 19.33,
+      "detections_per_second_back_to_back": 51.73,
+      "lag_frames_at_30fps": 1,
+      "repeats": [
+        {
+          "p50_ms": 18.72,
+          "p95_ms": 23.65,
+          "mean_ms": 18.97
+        },
+        {
+          "p50_ms": 18.99,
+          "p95_ms": 24.03,
+          "mean_ms": 19.33
+        },
+        {
+          "p50_ms": 19.74,
+          "p95_ms": 24.0,
+          "mean_ms": 20.0
+        }
+      ]
+    }
+  }
+}
