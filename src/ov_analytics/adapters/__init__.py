@@ -9,9 +9,9 @@ from ov_analytics.adapters.edge_grounder import EdgeOpenVocabAdapter, TextCondit
 from ov_analytics.adapters.grounding_dino import GroundingDinoAdapter, OmDetTurboGrounder
 from ov_analytics.adapters.omdet_support import require_omdet_dependencies
 from ov_analytics.adapters.omdet_trt import (
+    DEFAULT_OMDET_TRT_ENGINE,
     OmdetTurboTrtGrounder,
-    omdet_trt_unavailable_reason,
-    warn_and_fall_back,
+    load_omdet_trt_or_none,
 )
 from ov_analytics.adapters.owlv2 import Owlv2Adapter, export_owlv2_vision_onnx
 from ov_analytics.adapters.protocols import (
@@ -35,9 +35,11 @@ def create_open_vocab_grounder(
 ) -> Owlv2Adapter | OmDetTurboGrounder | OmdetTurboTrtGrounder | TextConditionedCpuGrounder:
     """Open-vocabulary detector for `HotPathPipeline`, by name. OWLv2 is the default.
 
-    `"omdet-turbo-trt"` is OmDet-Turbo on a TensorRT FP16 engine (`model_dir` overrides the
-    engine path); see `OmdetTurboTrtGrounder` and STATUS.md section 2.16. If `timm`, the weights,
-    TensorRT or the engine are missing it logs one warning line and returns the OWLv2 grounder.
+    `"omdet-turbo-trt"` is OmDet-Turbo on a TensorRT FP16 engine (`model_dir` overrides the engine
+    file, or the directory that holds it); see `OmdetTurboTrtGrounder` and STATUS.md section 2.16.
+    If `timm`, the weights, TensorRT or the engine are missing, or the engine does not load
+    (corrupt, out of memory), it logs one warning line and returns the OWLv2 grounder; the
+    TensorRT grounder is returned already loaded.
     `"omdet-turbo"` is opt-in: see `OmDetTurboGrounder` for what it needs and STATUS.md §2.12 for
     how the two compare. `"cpu-edge"` is opt-in: a small text-conditioned detector on OpenVINO CPU
     loaded from `model_dir`, meant for `PipelineConfig.for_cpu_edge`; see STATUS.md §2.13.
@@ -48,11 +50,11 @@ def create_open_vocab_grounder(
         require_omdet_dependencies()
         return OmDetTurboGrounder(device=device)
     if name == "omdet-turbo-trt":
-        reason = omdet_trt_unavailable_reason(model_dir)
-        if reason is not None:
-            warn_and_fall_back(reason)
-            return Owlv2Adapter(device=device)
-        return OmdetTurboTrtGrounder(device=device, engine_path=model_dir)
+        engine = None if model_dir is None else Path(model_dir)
+        if engine is not None and engine.is_dir():
+            engine = engine / DEFAULT_OMDET_TRT_ENGINE.name
+        grounder = load_omdet_trt_or_none(engine_path=engine, device=device)
+        return grounder if grounder is not None else Owlv2Adapter(device=device)
     if name == "cpu-edge":
         if model_dir is None:
             raise ValueError(

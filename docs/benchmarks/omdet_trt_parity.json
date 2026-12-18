@@ -9,7 +9,7 @@
       "sha": "d4b0b3d5a5fcd507bebb8054885333c3dd0380fe",
       "dirty": true
     },
-    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
     "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
   },
   "engine": "omdet_turbo_dyn_fp16.engine",
@@ -117,5 +117,6 @@
       "max_abs_raw_score_diff_matched": 0.0559
     }
   },
-  "wall_seconds": 128.2
+  "wall_seconds": 128.2,
+  "provenance_note": "split_sha256 corrected after the run, by metadata only: the run recorded split.json's hash (default argument of provenance()); the frames come from split_recall.json dev"
 }

@@ -1,6 +1,6 @@
 {
   "benchmark": "davis2017-trainval tracking, fixed detection lag",
-  "split": "test",
+  "split": "unseen-12 (key 'test' of split_unseen.json; not the held-out test set)",
   "provenance": {
     "harness": {
       "sha": "ed72fedb2646b0188640a68024fb06d0ffeebc64",

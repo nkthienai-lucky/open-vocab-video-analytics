@@ -235,6 +235,15 @@ def _array_digest(arr: np.ndarray) -> str:
     return _digest(str(arr.shape), str(arr.dtype), np.ascontiguousarray(arr).tobytes())
 
 
+def memo_row(detection: OpenVocabDetection) -> dict[str, Any]:
+    """A detection as stored in the memo. `raw_conf` is left out when it is None, so rows of
+    detectors that do not report one are exactly what code without the field wrote and reads."""
+    row = detection.model_dump()
+    if row.get("raw_conf") is None:
+        row.pop("raw_conf", None)
+    return row
+
+
 class CachedGrounder:
     """OWLv2 behind an on-disk memo. The model is only loaded on the first cache miss."""
 
@@ -309,7 +318,7 @@ class CachedGrounder:
         dets: list[OpenVocabDetection] = list(
             self._adapter.ground(frame_bgr, prompts, score_threshold=score_threshold)
         )
-        self._store.put(key, json.dumps([d.model_dump() for d in dets]).encode())
+        self._store.put(key, json.dumps([memo_row(d) for d in dets]).encode())
         return dets
 
     def close(self) -> None:

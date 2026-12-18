@@ -30,7 +30,7 @@ from ov_analytics.adapters import (
     Siglip2Encoder,
     SmolVLM2Adapter,
 )
-from ov_analytics.adapters.omdet_trt import omdet_trt_unavailable_reason, warn_and_fall_back
+from ov_analytics.adapters.omdet_trt import load_omdet_trt_or_none
 from ov_analytics.api import RtspStreamManager, ServiceState, create_app
 from ov_analytics.api.server import run_server
 from ov_analytics.index import SemanticVideoIndex
@@ -1057,20 +1057,9 @@ def main() -> None:
         index.set_calibration(text_encoder.logit_scale, text_encoder.logit_bias)
 
         if args.detector == "omdet-turbo-trt":
-            reason = omdet_trt_unavailable_reason()
-            if reason is None:
-                omdet = OmdetTurboTrtGrounder(
-                    estimated_vram_mb=OMDET_TRT_ESTIMATED_VRAM_MB, governor=gov
-                )
-                try:
-                    omdet.load()
-                except Exception as exc:
-                    omdet.unload()
-                    reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:120]}"
-                else:
-                    grounder = omdet
-            if grounder is None:
-                warn_and_fall_back(reason or "unknown")
+            grounder = load_omdet_trt_or_none(
+                estimated_vram_mb=OMDET_TRT_ESTIMATED_VRAM_MB, governor=gov
+            )
         if grounder is None:
             if not args.no_trt_owlv2 and OWLV2_ENGINE_PATH.is_file():
                 owl_runner = TrtMultiTensorRunner(

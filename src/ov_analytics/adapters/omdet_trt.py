@@ -107,7 +107,21 @@ def split_labels(n_labels: int, max_labels: int = MAX_LABELS) -> list[tuple[int,
 # --- Engine fingerprint ------------------------------------------------------------------------
 
 
-def engine_fingerprint_problem(engine_path: Path | str) -> str | None:
+_SHA_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _engine_sha256(path: Path) -> str:
+    """SHA-256 of an engine file, computed once per (path, mtime, size)."""
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    cached = _SHA_CACHE.get(key)
+    if cached is None:
+        cached = sha256_file(path)
+        _SHA_CACHE[key] = cached
+    return cached
+
+
+def engine_fingerprint_problem(engine_path: Path | str, device: str = "cuda:0") -> str | None:
     """Why the engine at `engine_path` must not be used here, or None if its fingerprint holds.
 
     Checks the sidecar written by `build_omdet_trt_engine`: the engine bytes against their recorded
@@ -133,7 +147,7 @@ def engine_fingerprint_problem(engine_path: Path | str) -> str | None:
     if meta.get("max_labels") is None or int(meta["max_labels"]) < MAX_LABELS:
         return f"{path.name} supports fewer than {MAX_LABELS} labels"
     expected = meta.get("engine_sha256")
-    if not expected or str(expected).lower() != sha256_file(path).lower():
+    if not expected or str(expected).lower() != _engine_sha256(path).lower():
         return f"{path.name} does not match the SHA-256 recorded in its sidecar"
     try:
         import tensorrt as trt
@@ -145,7 +159,8 @@ def engine_fingerprint_problem(engine_path: Path | str) -> str | None:
                 f"this is {trt.__version__}"
             )
         if torch.cuda.is_available():
-            major, minor = torch.cuda.get_device_capability(0)
+            index = torch.device(device).index or 0
+            major, minor = torch.cuda.get_device_capability(index)
             if meta.get("sm_capability") != f"sm_{major}{minor}":
                 return (
                     f"{path.name} was built for {meta.get('sm_capability')}, "
@@ -157,12 +172,16 @@ def engine_fingerprint_problem(engine_path: Path | str) -> str | None:
 
 
 def omdet_trt_unavailable_reason(
-    engine_path: Path | str | None = None, *, check_weights: bool = True
+    engine_path: Path | str | None = None,
+    *,
+    check_weights: bool = True,
+    device: str = "cuda:0",
 ) -> str | None:
     """One-line reason the TensorRT OmDet-Turbo grounder cannot run here, or None if it can.
 
     Covers, in order: `timm` (needed to build the model object whose text tower is used),
     TensorRT, CUDA, the engine and its fingerprint, and the pinned weights in the local cache.
+    Never downloads anything: weights that are not cached are a reason, not a download.
     """
     reason = omdet_missing_dependency()
     if reason is not None:
@@ -174,10 +193,12 @@ def omdet_trt_unavailable_reason(
 
     if not torch.cuda.is_available():
         return "OmDet-Turbo on TensorRT needs a CUDA device, none is available"
-    problem = engine_fingerprint_problem(engine_path or DEFAULT_OMDET_TRT_ENGINE)
+    problem = engine_fingerprint_problem(engine_path or DEFAULT_OMDET_TRT_ENGINE, device)
     if problem is not None:
         return problem
-    return omdet_unavailable_reason(check_weights=True) if check_weights else None
+    if not check_weights:
+        return None
+    return omdet_unavailable_reason(check_weights=True, allow_download=False)
 
 
 # --- Export and engine build (offline) ---------------------------------------------------------
@@ -379,7 +400,6 @@ class OmdetTurboTrtGrounder:
         self._outputs: dict[int, tuple[Any, Any]] = {}
         self._text_cache: OrderedDict[tuple[str, ...], tuple[Any, Any, Any]] = OrderedDict()
         self._last_shapes: dict[str, tuple[int, ...]] = {}
-        self._last_peak_vram_mb: float | None = None
         if governor is not None:
             governor.register_shed_handler("hot", self.unload, key=f"OmdetTurboTrt:{id(self)}")
 
@@ -389,10 +409,6 @@ class OmdetTurboTrtGrounder:
     def is_loaded(self) -> bool:
         with self._lock:
             return self._engine is not None and self._text_model is not None
-
-    @property
-    def last_peak_vram_mb(self) -> float | None:
-        return self._last_peak_vram_mb
 
     def calibrated(self, raw_score: float) -> float:
         return calibrated_score(raw_score)
@@ -405,7 +421,9 @@ class OmdetTurboTrtGrounder:
         with self._lock:
             if self.is_loaded:
                 return
-            problem = omdet_trt_unavailable_reason(self.engine_path, check_weights=False)
+            problem = omdet_trt_unavailable_reason(
+                self.engine_path, check_weights=False, device=self.device
+            )
             if problem is not None:
                 raise ov_error("CV_GROUND_001", problem)
             try:
@@ -460,6 +478,10 @@ class OmdetTurboTrtGrounder:
         self._runtime = runtime
         self._engine = engine
         self._context = engine.create_execution_context()
+        if self._context is None:
+            raise ov_error(
+                "CV_MODEL_002", "Cannot create a TensorRT execution context (out of memory?)"
+            )
         self._dtypes = {
             n: {
                 trt.DataType.FLOAT: torch.float32,
@@ -535,8 +557,11 @@ class OmdetTurboTrtGrounder:
         value = (
             cf.to(self.device, torch.float32).contiguous(),
             tf.to(self.device, torch.float32).contiguous(),
-            tm.to(self.device).to(self._dtypes["tm"]).contiguous(),
+            tm.to(self._dtypes["tm"]).to(self.device).contiguous(),
         )
+        # Anything the copies above queued on the current stream must be done before the engine
+        # stream reads it.
+        self._stream.wait_stream(torch.cuda.current_stream(self.device))
         self._text_cache[key] = value
         while len(self._text_cache) > _TEXT_CACHE_ENTRIES:
             self._text_cache.popitem(last=False)
@@ -684,6 +709,38 @@ class OmdetTurboTrtGrounder:
                 raise ov_error("CV_VRAM_002", f"CUDA OOM in OmDet-Turbo: {exc}") from exc
             raise ov_error("CV_GROUND_002", f"OmDet-Turbo inference failed: {exc}") from exc
         return filter_and_nms_detections(detections, (w, h))
+
+
+def load_omdet_trt_or_none(
+    *,
+    engine_path: Path | str | None = None,
+    device: str = "cuda:0",
+    estimated_vram_mb: int = 600,
+    governor: VramBudgetGovernor | None = None,
+) -> OmdetTurboTrtGrounder | None:
+    """A loaded `OmdetTurboTrtGrounder`, or None after one warning line if it cannot be had.
+
+    Covers what can be known up front (`omdet_trt_unavailable_reason`) and what only shows when the
+    engine is deserialised: a corrupt engine, no execution context, CUDA out of memory, a failing
+    text tower. Callers that get None use OWLv2.
+    """
+    reason = omdet_trt_unavailable_reason(engine_path, device=device)
+    if reason is None:
+        grounder = OmdetTurboTrtGrounder(
+            engine_path=engine_path,
+            device=device,
+            estimated_vram_mb=estimated_vram_mb,
+            governor=governor,
+        )
+        try:
+            grounder.load()
+        except Exception as exc:
+            grounder.unload()
+            reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+        else:
+            return grounder
+    warn_and_fall_back(reason)
+    return None
 
 
 def warn_and_fall_back(reason: str) -> None:

@@ -1,5 +1,5 @@
 {
-  "split": "test",
+  "split": "unseen-12 (key 'test' of split_unseen.json; not the held-out test set)",
   "ci": "95% paired percentile bootstrap, 10000 resamples of clusters (tracking: videos; retrieval: target-video sets), seed 0",
   "before": {
     "artifact": "omdet_trt_tracking_unseen_r.json",

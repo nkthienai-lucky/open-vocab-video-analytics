@@ -34,6 +34,7 @@ from ov_analytics.adapters.omdet_trt import (
     split_labels,
 )
 from ov_analytics.adapters.protocols import BaseOpenVocabGrounder
+from ov_analytics.errors import ov_error
 from ov_analytics.schemas import OpenVocabDetection
 
 FRAME = np.zeros((48, 64, 3), dtype=np.uint8)
@@ -339,35 +340,141 @@ def test_missing_engine_and_missing_weights_are_reasons_in_order(
     reason = omdet_trt_unavailable_reason(tmp_path / "x.engine")
     assert reason is not None
     assert "does not exist" in reason
-    monkeypatch.setattr(omdet_trt, "engine_fingerprint_problem", lambda _p: None)
+    monkeypatch.setattr(omdet_trt, "engine_fingerprint_problem", lambda *_a, **_k: None)
     monkeypatch.setattr(omdet_trt, "omdet_unavailable_reason", lambda **_k: "weights missing")
     assert omdet_trt_unavailable_reason(tmp_path / "x.engine") == "weights missing"
     assert omdet_trt_unavailable_reason(tmp_path / "x.engine", check_weights=False) is None
 
 
-def test_the_factory_falls_back_to_owlv2_with_one_warning(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import ov_analytics.adapters as adapters
-
-    monkeypatch.setattr(adapters, "omdet_trt_unavailable_reason", lambda _p=None: "no engine")
-    grounder = create_open_vocab_grounder("omdet-turbo-trt")
-    assert type(grounder) is Owlv2Adapter
+def _one_warning_line(capsys: pytest.CaptureFixture[str]) -> str:
     captured = capsys.readouterr()
     lines = [ln for ln in (captured.out + captured.err).splitlines() if ln.strip()]
     assert len(lines) == 1
-    assert "no engine" in lines[0]
-    assert "OWLv2" in lines[0]
+    return lines[0]
 
 
-def test_the_factory_returns_the_trt_grounder_when_everything_is_there(
+def test_the_factory_falls_back_to_owlv2_with_one_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(omdet_trt, "omdet_trt_unavailable_reason", lambda *_a, **_k: "no engine")
+    grounder = create_open_vocab_grounder("omdet-turbo-trt")
+    assert type(grounder) is Owlv2Adapter
+    line = _one_warning_line(capsys)
+    assert "no engine" in line
+    assert "OWLv2" in line
+
+
+def test_the_factory_returns_a_loaded_trt_grounder_when_everything_is_there(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import ov_analytics.adapters as adapters
-
-    monkeypatch.setattr(adapters, "omdet_trt_unavailable_reason", lambda _p=None: None)
+    monkeypatch.setattr(omdet_trt, "omdet_trt_unavailable_reason", lambda *_a, **_k: None)
+    monkeypatch.setattr(OmdetTurboTrtGrounder, "load", lambda _self: None)
     assert type(create_open_vocab_grounder("omdet-turbo-trt")) is OmdetTurboTrtGrounder
     assert type(create_open_vocab_grounder()) is Owlv2Adapter
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ov_error("CV_MODEL_002", "Cannot deserialise omdet.engine"),
+        ov_error("CV_MODEL_002", "Cannot create a TensorRT execution context"),
+        RuntimeError("CUDA out of memory. Tried to allocate 300 MiB"),
+        ValueError("text tower failed"),
+    ],
+)
+def test_a_failure_while_loading_is_a_fallback_not_a_crash(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: Exception,
+) -> None:
+    """A corrupt engine, no context, out of memory: found by the factory, not on the first frame."""
+    monkeypatch.setattr(omdet_trt, "omdet_trt_unavailable_reason", lambda *_a, **_k: None)
+    unloaded: list[bool] = []
+
+    def boom(_self: Any) -> None:
+        raise failure
+
+    monkeypatch.setattr(OmdetTurboTrtGrounder, "load", boom)
+    monkeypatch.setattr(OmdetTurboTrtGrounder, "unload", lambda _self: unloaded.append(True))
+    assert type(create_open_vocab_grounder("omdet-turbo-trt")) is Owlv2Adapter
+    assert unloaded == [True]
+    line = _one_warning_line(capsys)
+    assert "OWLv2" in line
+
+
+def test_the_live_demo_helper_returns_none_with_one_warning_when_unavailable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`ops/demo_server.py` builds its detector with this helper and uses OWLv2 on None."""
+    monkeypatch.setattr(omdet_trt, "omdet_trt_unavailable_reason", lambda *_a, **_k: "no timm")
+    assert omdet_trt.load_omdet_trt_or_none(estimated_vram_mb=600, governor=None) is None
+    assert "no timm" in _one_warning_line(capsys)
+
+
+def test_the_live_demo_helper_hands_the_governor_and_estimate_to_the_grounder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gov = _Governor()
+    monkeypatch.setattr(omdet_trt, "omdet_trt_unavailable_reason", lambda *_a, **_k: None)
+    monkeypatch.setattr(OmdetTurboTrtGrounder, "load", lambda _self: None)
+    grounder = omdet_trt.load_omdet_trt_or_none(estimated_vram_mb=321, governor=gov)  # type: ignore[arg-type]
+    assert grounder is not None
+    assert grounder.estimated_vram_mb == 321
+    assert [tier for tier, _key in gov.shed] == ["hot"]
+
+
+def test_the_demo_server_selects_through_that_helper() -> None:
+    source = (Path(__file__).resolve().parents[2] / "ops" / "demo_server.py").read_text()
+    assert "load_omdet_trt_or_none(" in source
+    assert 'LIVE_DETECTOR_DEFAULT = "owlv2"' in source
+
+
+def test_a_directory_as_model_dir_means_the_default_engine_name_inside_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[Path | None] = []
+
+    def fake(**kwargs: Any) -> None:
+        seen.append(kwargs["engine_path"])
+
+    import ov_analytics.adapters as adapters
+
+    monkeypatch.setattr(adapters, "load_omdet_trt_or_none", fake)
+    create_open_vocab_grounder("omdet-turbo-trt", model_dir=tmp_path)
+    create_open_vocab_grounder("omdet-turbo-trt", model_dir=tmp_path / "x.engine")
+    assert seen == [tmp_path / omdet_trt.DEFAULT_OMDET_TRT_ENGINE.name, tmp_path / "x.engine"]
+
+
+def test_availability_never_downloads_the_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[bool] = []
+    monkeypatch.setattr(omdet_trt, "omdet_missing_dependency", lambda: None)
+    monkeypatch.setattr(omdet_trt, "engine_fingerprint_problem", lambda *_a, **_k: None)
+    monkeypatch.setattr(omdet_trt.importlib.util, "find_spec", lambda *_a, **_k: object())
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def reason(**kwargs: Any) -> str:
+        seen.append(bool(kwargs["allow_download"]))
+        return "weights not cached"
+
+    monkeypatch.setattr(omdet_trt, "omdet_unavailable_reason", reason)
+    assert omdet_trt_unavailable_reason() == "weights not cached"
+    assert seen == [False]
+
+
+def test_the_engine_hash_is_computed_once_per_file_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    engine = _fake_engine(tmp_path)
+    calls: list[Path] = []
+    real = omdet_trt.sha256_file
+    monkeypatch.setattr(omdet_trt, "sha256_file", lambda p: calls.append(p) or real(p))
+    omdet_trt._SHA_CACHE.clear()
+    for _ in range(3):
+        assert omdet_trt._engine_sha256(engine) == real(engine)
+    assert len(calls) == 1
+    engine.write_bytes(b"changed")
+    assert omdet_trt._engine_sha256(engine) == real(engine)
 
 
 def test_load_refuses_with_the_reason_instead_of_crashing_in_tensorrt(

@@ -54,14 +54,11 @@ def main() -> None:
     ).stdout.split()
     report = {
         "benchmark": "device memory of OmdetTurboTrtGrounder",
-        "provenance": common.provenance(),
+        "provenance": common.provenance(common.SPLIT_PATH.with_name("split_recall.json")),
         "engine_sha256": common._file_digest(grounder.engine_path),
         "engine_file_mib": round(grounder.engine_path.stat().st_size / 2**20, 1),
         "engine_activation_mib": activation,
         "device_wide_mib_added_per_round": rounds,
-        "device_wide_mib_added_median": {
-            key: sorted(r[key] for r in rounds)[len(rounds) // 2] for key in rounds[0]
-        },
         "other_compute_processes_at_end": max(0, len(apps) - 1),
         "valid_as_device_figure": len(apps) <= 1,
         "note": "device-wide memory in use, excluding the CUDA context of this process; every "

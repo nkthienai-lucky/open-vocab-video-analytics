@@ -160,7 +160,7 @@ def main() -> None:
 
     report = {
         "benchmark": "OmdetTurboTrtGrounder against the PyTorch OmDetTurboGrounder",
-        "provenance": common.provenance(),
+        "provenance": common.provenance(common.SPLIT_PATH.with_name("split_recall.json")),
         "engine": str(trt.engine_path.name),
         "engine_sha256": common._file_digest(trt.engine_path),
         "protocol": {
