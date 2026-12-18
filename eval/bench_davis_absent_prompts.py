@@ -90,6 +90,12 @@ def main() -> None:
     parser.add_argument("--configs", nargs="+", choices=sorted(CONFIGS), default=list(CONFIGS))
     parser.add_argument("--grounder-json", type=json.loads, default={})
     parser.add_argument(
+        "--prompts-json",
+        type=json.loads,
+        default=None,
+        help="prompts to use instead of the ten English ABSENT_PROMPTS (e.g. their translations)",
+    )
+    parser.add_argument(
         "--shard",
         default=None,
         metavar="I/N",
@@ -105,6 +111,7 @@ def main() -> None:
     shard = common.parse_shard(args.shard)
     if shard is not None:
         names = names[shard[0] :: shard[1]]
+    prompts = tuple(args.prompts_json) if args.prompts_json is not None else ABSENT_PROMPTS
     grounder = common.CachedGrounder(
         kwargs=args.grounder_json,
         device=args.device,
@@ -134,7 +141,7 @@ def main() -> None:
                             grounder=grounder,
                             encoder=_NullEncoder(),
                             index=index,
-                            vocabulary=ABSENT_PROMPTS,
+                            vocabulary=prompts,
                         )
                     finally:
                         index.close()
@@ -166,7 +173,7 @@ def main() -> None:
         "shard": args.shard,
         "provenance": common.provenance(args.split_file),
         "protocol": {
-            "vocabulary": list(ABSENT_PROMPTS),
+            "vocabulary": list(prompts),
             "lag": 0,
             "configs": {label: CONFIGS[label] for label in args.configs},
             "grounder": args.grounder_json,

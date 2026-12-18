@@ -533,9 +533,15 @@ class PipelineConfig(_StrictModel):
         with three-hit confirmation. On the DAVIS dev videos that is recall `0.291 -> 0.380`;
         precision is not distinguishable from unchanged (`+0.033`, 95% CI `-0.043` to `+0.100`)
         and so are false tracks for prompts of absent classes (`3 -> 3` over 50 videos). That was
-        measured with prompts that are LVIS names; hypernyms, unlisted names, non-English
-        prompts, attribute phrases and large vocabularies were not measured and may do worse than
-        before (STATUS.md section 2.15). To get the previous behaviour use
+        measured with prompts that are LVIS names. STATUS.md section 2.17 measured other prompts on
+        the same dev videos: with hypernyms (`a person`, `an animal`, `a vehicle`) recall rises
+        `0.029 -> 0.219` but false boxes per frame rise `0.027 -> 0.221` (+0.194, 95% CI +0.088 to
+        +0.325), and with `a motorcycle`, `a dog`, `a person` they rise `0.182 -> 0.323`; with
+        colour-attribute phrases recall is `0.018` lower (CI -0.057 to +0.012, not distinguishable)
+        and false boxes fall; with 64 labels recall rises `0.293 -> 0.371` and ID switches per 1k GT
+        rise by `1.12` (CI 0.00 to +2.48); Vietnamese prompts return nothing with either profile;
+        four-stream `30 fps` capacity is unchanged (+1 to +1.6 ms per detector call, +38 MiB). The
+        effect of each component alone was not measured. To get the previous behaviour use
         `for_open_vocab_classic`, which is also the profile for detectors that report neither
         objectness nor margins (OmDet-Turbo, the CPU edge grounder): for them recovery would only
         lower the grounding threshold and competition has nothing to read.

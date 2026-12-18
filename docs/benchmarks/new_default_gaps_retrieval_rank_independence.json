@@ -1,0 +1,61 @@
+{
+  "benchmark": "retrieval ranking independence of stored conf / recovered flag",
+  "provenance": {
+    "harness": {
+      "sha": "5849978b5d2acf267d21e416101f15a250fc844d",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "5849978b5d2acf267d21e416101f15a250fc844d",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "profile": "default",
+  "queries": "all positive queries of retrieval_queries.json (dev and test halves)",
+  "index": {
+    "frames": 1999,
+    "observations": 237,
+    "tracks": 84
+  },
+  "stored": {
+    "observations": 237,
+    "recovered_observations": 47,
+    "recovered_share": 0.1983,
+    "conf_min": 0.13296423852443695,
+    "conf_max": 0.8365545868873596
+  },
+  "ranking": {
+    "conf_constant_recovered_cleared": {
+      "queries": 62,
+      "queries_with_a_different_ranked_uid_list": 0,
+      "ids": [],
+      "scores_identical": true
+    },
+    "conf_inverted_recovered_flipped": {
+      "queries": 62,
+      "queries_with_a_different_ranked_uid_list": 0,
+      "ids": [],
+      "scores_identical": true
+    }
+  },
+  "top50_results": {
+    "total": 3100,
+    "recovered": 693,
+    "recovered_share": 0.2235,
+    "moment_hit_rate": {
+      "recovered": {
+        "hits": 18,
+        "results": 693,
+        "rate": 0.026
+      },
+      "not_recovered": {
+        "hits": 56,
+        "results": 2407,
+        "rate": 0.0233
+      }
+    },
+    "note": "a result is a moment hit if it is in a target video with IoU >= 0.3 to a target object's box; any rank within the top 50 tracks, so these are rates over returned results, not retrieval metrics"
+  }
+}
