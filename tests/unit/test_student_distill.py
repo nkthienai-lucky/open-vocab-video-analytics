@@ -189,3 +189,89 @@ def test_paired_margin_u1() -> None:
     row = paired_margin(ref, good)
     assert row["ratio_of_means"] == pytest.approx(0.75)
     assert row["categories"] == 30
+
+
+def _trainer() -> ModuleType:
+    pytest.importorskip("transformers")
+    pytest.importorskip("cv2")
+    return _load("train_distill_mod", TRAINING / "train_distill.py")
+
+
+def test_augment_keeps_rows_boxes_and_embedding_flags_aligned() -> None:
+    trainer = _trainer()
+    image = np.zeros((120, 200, 3), dtype=np.uint8)
+    boxes = np.asarray(
+        [[10, 10, 60, 60], [100, 20, 190, 110], [0, 0, 200, 120], [150, 90, 199, 119]],
+        dtype=np.float32,
+    )
+    for seed in range(40):
+        out, new_boxes, kept, valid = trainer.augment(
+            image, boxes.copy(), np.random.default_rng(seed)
+        )
+        h, w = out.shape[:2]
+        assert len(new_boxes) == len(kept) == len(valid)
+        assert set(kept.tolist()) <= {0, 1, 2, 3}
+        assert (new_boxes[:, [0, 2]] >= 0).all() and (new_boxes[:, [0, 2]] <= w).all()
+        assert (new_boxes[:, [1, 3]] >= 0).all() and (new_boxes[:, [1, 3]] <= h).all()
+
+
+def test_a_resumed_epoch_skips_exactly_the_batches_already_done() -> None:
+    trainer = _trainer()
+
+    class Epoch:
+        epoch = 3
+
+    sampler = trainer.MultiScaleBatches(100, 10, Epoch())
+    full = list(sampler)
+    sampler.start = 4
+    assert len(sampler) == 6
+    assert list(sampler) == full[4:]
+
+
+def test_embedding_loss_is_zero_for_a_perfect_student_and_only_on_the_last_layer() -> None:
+    from types import SimpleNamespace
+
+    trainer = _trainer()
+    batch, queries, classes = 2, 6, 5
+    holder = SimpleNamespace(record=True, embeds=[])
+    trainer._STATE["holder"] = holder
+    teacher = torch.nn.functional.normalize(torch.randn(batch, 3, 512), dim=-1)
+    indices = [(torch.tensor([0, 2, 4]), torch.tensor([0, 1, 2]))] * batch
+    targets = [
+        {
+            "class_labels": torch.tensor([1, 2, 3]),
+            "boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]] * 3),
+            "score_weight": torch.tensor([1.0, 0.5, 1.0]),
+            "embeds": teacher[b],
+            "has_embed": torch.tensor([1.0, 1.0, 0.0]),
+            "negative_weight": torch.ones(classes),
+        }
+        for b in range(batch)
+    ]
+    student = torch.randn(batch, queries, 512)
+    for b in range(batch):
+        student[b, [0, 2, 4]] = teacher[b] * 3.0  # same direction, any norm
+    holder.embeds.append(student)
+    owner = SimpleNamespace(
+        alpha=0.75,
+        gamma=2.0,
+        num_classes=classes,
+        _get_source_permutation_idx=lambda ind: (
+            torch.cat([torch.full_like(s, i) for i, (s, _t) in enumerate(ind)]),
+            torch.cat([s for s, _t in ind]),
+        ),
+    )
+    outputs = {
+        "logits": torch.randn(batch, queries, classes),
+        "pred_boxes": torch.full((batch, queries, 4), 0.5),
+        "auxiliary_outputs": [],
+    }
+    last = trainer._distill_loss(owner, outputs, targets, indices, 3.0)
+    assert float(last["loss_embed"]) == pytest.approx(0.0, abs=1e-5)
+    aux = trainer._distill_loss(
+        owner, {k: v for k, v in outputs.items() if k != "auxiliary_outputs"}, targets, indices, 3.0
+    )
+    assert "loss_embed" not in aux and "loss_vfl" in aux
+    holder.embeds[-1] = torch.randn(batch, queries, 512)
+    worse = trainer._distill_loss(owner, outputs, targets, indices, 3.0)
+    assert float(worse["loss_embed"]) > 0.5
