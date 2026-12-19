@@ -144,11 +144,6 @@ def main() -> None:
         "dev_table": table,
         "eligible": eligible,
     }
-    b_t = json.loads(
-        Path(common.REPO_ROOT / "eval/davis_quality/selected_cpu_edge.json").read_text()
-    )
-    frozen["B"]["p50_ms"] = b_t["B"]["p50_ms"]
-    frozen["B"]["paced_detections_per_second"] = b_t["B"]["paced_detections_per_second"]
     if selected:
         frozen["selected"] = entry(selected, rows[selected], latency, paced, table[selected]["u1"])
         frozen["selected_reason"] = (

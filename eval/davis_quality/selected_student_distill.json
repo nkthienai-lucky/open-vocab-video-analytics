@@ -1,0 +1,172 @@
+{
+ "frozen_at": "2026-12-19 15:55 UTC, after the dev comparison (student_distill_dev_comparison.json), the interleaved latency, the paced run and U1 on the selection half; before any test video, confirmation-half image or unseen-12 sequence was read by this phase's arms. B's detector test result of selection_rule_cpu_edge.json (cpu_edge_test_owlvit768_shipped.json, same fingerprint) is reused, not re-run.",
+ "rule": "eval/davis_quality/selection_rule_student_distill.json",
+ "code_revision": "494468a3abbc9eef339c5bf60bd782ec85550515",
+ "selected": null,
+ "B": {
+  "arm": "owlvit768_shipped",
+  "description": "owlvit-base-patch32 768x768 OpenVINO FP32, prompts as the pipeline passes them",
+  "model_fingerprint": "14c43d8d5fd6b523918e4b6e0a3f9f4cb6aab6759c15e65ca11bfae585139331",
+  "strict_fingerprint": "2462848f29f77324562e8ec7f3472d11cddb4fa5c28962e2c8be1baaeb8adb97",
+  "model_files_sha256": {
+   "data/models/owlvit_base_patch32_vision.xml": "4ef27d977e73431bbec651272732495a59d66b4b810d670be6fc457aceca52b7",
+   "data/models/owlvit_base_patch32_vision.bin": "23e10126adeeebb80014f89c66e56dfdbe62bc260ce6310b5f37dfb7df7dcbb0"
+  },
+  "dev_recall_star": 0.6733,
+  "t_star": 0.144,
+  "score_map": [
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.144,
+    0.18
+   ],
+   [
+    0.297,
+    0.3
+   ],
+   [
+    1.0,
+    1.0
+   ]
+  ],
+  "p50_ms": 286.8,
+  "paced_detections_per_second": 2.62
+ },
+ "dev_table": {
+  "distill_full_512": {
+   "recall_star": 0.583,
+   "delta_vs_B": -0.09033525038574841,
+   "delta_ci95": [
+    -0.2711039146761909,
+    0.0033064606037871464
+   ],
+   "p50_ms": 21.14,
+   "paced": 14.63,
+   "u1": {
+    "categories": 94,
+    "mean_ap50_arm": 0.2655,
+    "mean_ap50_ref": 0.4043,
+    "ratio_of_means": 0.6567,
+    "ratio_ci95": [
+     0.5834,
+     0.7306
+    ],
+    "margin_fraction": 0.5,
+    "mean_margin": 0.0634,
+    "margin_ci95": [
+     0.0331,
+     0.094
+    ],
+    "passes_U1": true
+   },
+   "checks": {
+    "p50": true,
+    "paced": true,
+    "recall_floor": true,
+    "accuracy_gate": false,
+    "U1": true
+   },
+   "eligible": false
+  }
+ },
+ "eligible": [],
+ "selected_reason": "no arm meets every criterion of the rule",
+ "report_only": {
+  "arm": "distill_full_512",
+  "description": "text-conditioned D-FINE-N student (distill_full) 512x512 OpenVINO FP32",
+  "model_fingerprint": "d00b4d0ac25877eed4662b4c6961455a9b402cc83bce2927c919f6d15535bed8",
+  "strict_fingerprint": "8c586f0c5d56938d4384948cade9e2702a1295b9eb8fbc783c24dedada2de5da",
+  "model_files_sha256": {
+   "data/cpu-edge/export/distill_full_512/detector.xml": "c75e66d962ffdcdf51a667c1a16675d893ba2356a278b2ecc667f17cfe101d83",
+   "data/cpu-edge/export/distill_full_512/detector.bin": "4e52c4a15fef993bf0787ebd5a0a818061a723e98958e11d90ffa137c027ae9e",
+   "data/cpu-edge/export/distill_full_512/text_encoder.xml": "fb67ccd3cdecb18c868956a902cd89706c3e3f2c6d8a9987ba4bda777f74cd99",
+   "data/cpu-edge/export/distill_full_512/text_encoder.bin": "c994ee09a2322edf1df5a82cc19bfd19e30314ebcdc0130e8553732e750d7acc"
+  },
+  "dev_recall_star": 0.583,
+  "t_star": 0.531,
+  "score_map": [
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.531,
+    0.18
+   ],
+   [
+    0.815,
+    0.3
+   ],
+   [
+    1.0,
+    1.0
+   ]
+  ],
+  "p50_ms": 21.14,
+  "paced_detections_per_second": 14.63,
+  "dev_delta_vs_B": {
+   "delta": -0.09033525038574841,
+   "ci95": [
+    -0.2711039146761909,
+    0.0033064606037871464
+   ],
+   "resamples": 10000,
+   "seed": 0
+  },
+  "u1_selection_half": {
+   "categories": 94,
+   "mean_ap50_arm": 0.2655,
+   "mean_ap50_ref": 0.4043,
+   "ratio_of_means": 0.6567,
+   "ratio_ci95": [
+    0.5834,
+    0.7306
+   ],
+   "margin_fraction": 0.5,
+   "mean_margin": 0.0634,
+   "margin_ci95": [
+    0.0331,
+    0.094
+   ],
+   "passes_U1": true
+  },
+  "status": "report-only: it fails the rule on dev, so it cannot become selected or a default whatever the test shows"
+ },
+ "test_runs": {
+  "report_only": [
+   "C1 detector level on the 28 test videos at the frozen t*",
+   "C2 U1 on the confirmation half (odd image ids)",
+   "C3 U2 on the unseen-12 sequences",
+   "control names of the trained vocabulary, selection half (report-only)"
+  ],
+  "B": [
+   "C2 U1 confirmation half",
+   "C3 U2 unseen-12 (new runs); C1 reused from the earlier phase"
+  ],
+  "bootstrap": "paired, 10000 resamples, seed 0, 95% percentile",
+  "no_retuning": true
+ },
+ "reference_not_an_arm": {
+  "note": "the 2.13 student dfine_n_text_512 was run on the held-out names for context only; it is not an arm of this phase and cannot be selected",
+  "u1_selection_half": {
+   "categories": 94,
+   "mean_ap50_arm": 0.1752,
+   "mean_ap50_ref": 0.4043,
+   "ratio_of_means": 0.4332,
+   "ratio_ci95": [
+    0.3447,
+    0.526
+   ],
+   "margin_fraction": 0.5,
+   "mean_margin": -0.027,
+   "margin_ci95": [
+    -0.0633,
+    0.01
+   ],
+   "passes_U1": false
+  }
+ }
+}
