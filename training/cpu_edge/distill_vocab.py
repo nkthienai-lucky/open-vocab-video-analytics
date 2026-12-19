@@ -151,8 +151,9 @@ def build_split(
             names.append(n)
             seen.add(normalise(n))
     held_names = [surface[i] for i in held]
-    if {normalise(n) for n in names} & {normalise(n) for n in held_names}:
-        raise ValueError(f"held-out name in training vocabulary: {({normalise(n) for n in names} & {normalise(n) for n in held_names})}")
+    clash = {normalise(n) for n in names} & {normalise(n) for n in held_names}
+    if clash:
+        raise ValueError(f"held-out name in training vocabulary: {sorted(clash)}")
     return {
         "seed": seed,
         "eligible_categories": len(eligible),
@@ -183,7 +184,9 @@ def main() -> None:
         "pseudo-label name in any training step. control_trained: trained names drawn the same "
         "way, for contrast. Written before any training or evaluation run of this phase."
     )
-    split["train_names_sha256"] = hashlib.sha256("\n".join(split["train_names"]).encode()).hexdigest()
+    split["train_names_sha256"] = hashlib.sha256(
+        "\n".join(split["train_names"]).encode()
+    ).hexdigest()
     args.out.write_text(json.dumps(split, indent=1) + "\n")
     print(
         f"{split['n_train_names']} training names, {len(split['held_out'])} held out of "

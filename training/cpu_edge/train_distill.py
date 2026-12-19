@@ -33,7 +33,7 @@ from transformers.loss.loss_for_object_detection import box_iou
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.append(str(HERE))
-from model import BASES, build_student, text_embeddings  # noqa: E402
+from model import build_student, text_embeddings  # noqa: E402
 
 SIZES = (448, 512, 576, 640)
 CROP_EMBED_MIN_KEPT = 0.7  # a box cut by the crop keeps its teacher embedding above this fraction
@@ -125,7 +125,7 @@ def load_targets(data: Path) -> dict[str, Any]:
 def augment(
     bgr: np.ndarray, boxes: np.ndarray, rng: np.random.Generator
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Crop, flip, colour, blur. Returns image, boxes, indices of kept rows, embedding-valid mask."""
+    """Crop, flip, colour, blur: image, boxes, indices of kept rows, embedding-valid mask."""
     h, w = bgr.shape[:2]
     rows = np.arange(len(boxes))
     valid = np.ones(len(boxes), dtype=bool)
@@ -287,8 +287,10 @@ def main() -> None:
     targets = load_targets(args.data)
     if str(targets["names_sha256"]) != split["train_names_sha256"]:
         raise SystemExit("targets were built for another vocabulary")
-    print(f"{len(targets['ids'])} images, {len(targets['boxes'])} targets, {len(names)} names",
-          flush=True)
+    print(
+        f"{len(targets['ids'])} images, {len(targets['boxes'])} targets, {len(names)} names",
+        flush=True,
+    )
 
     model, holder = build_student(
         args.data, num_labels=len(names), base="nano", objectness_selector=True
@@ -296,8 +298,10 @@ def main() -> None:
     init_report = None
     if args.init is not None:
         init_report = init_from_checkpoint(model, args.init)
-        print(f"init {args.init}: {init_report['loaded']} tensors, skipped {init_report['skipped']}",
-              flush=True)
+        print(
+            f"init {args.init}: {init_report['loaded']} tensors, skipped {init_report['skipped']}",
+            flush=True,
+        )
     text_path = args.data / "train_names_text.pt"
     if text_path.is_file():
         text = torch.load(text_path, map_location="cpu", weights_only=True)
@@ -313,11 +317,7 @@ def main() -> None:
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if (
-            "class_embed" in name
-            or "enc_score_head" in name
-            or "denoising_class_embed" in name
-        ):
+        if "class_embed" in name or "enc_score_head" in name or "denoising_class_embed" in name:
             head_params.append(param)
         elif ".backbone." in name:
             backbone_params.append(param)

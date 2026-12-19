@@ -30,7 +30,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.append(str(HERE))
 from distill_vocab import claimed_categories, normalise, surface_names  # noqa: E402
-from merge_labels import UNKNOWN_WEIGHT, LVIS_OVERRIDES, map_names  # noqa: E402,F401
+from merge_labels import LVIS_OVERRIDES, UNKNOWN_WEIGHT, map_names  # noqa: E402,F401
 from vocabulary import COCO, DISTILLED  # noqa: E402
 
 REF_SCORE = 0.3
@@ -87,7 +87,6 @@ def main() -> None:
     n_classes = len(names)
 
     ids = [int(x) for x in (HERE / "manifest_image_ids.txt").read_text().split()]
-    row_of = {i: r for r, i in enumerate(ids)}
     wanted = set(ids)
     ann_dir = args.data / "annotations"
 

@@ -15,7 +15,9 @@ from typing import Any
 from eval import davis_quality_common as common
 
 # A later phase freezes its own file: CPU_EDGE_FREEZE_FILE=selected_student_distill.json.
-SELECTED = common.SPLIT_PATH.with_name(os.environ.get("CPU_EDGE_FREEZE_FILE", "selected_cpu_edge.json"))
+SELECTED = common.SPLIT_PATH.with_name(
+    os.environ.get("CPU_EDGE_FREEZE_FILE", "selected_cpu_edge.json")
+)
 ROLES = ("B", "selected", "report_only")
 
 

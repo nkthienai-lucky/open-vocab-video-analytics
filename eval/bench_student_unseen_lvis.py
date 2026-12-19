@@ -22,9 +22,9 @@ from typing import Any
 import cv2
 import numpy as np
 
+from eval import bench_cpu_edge_open_vocab as openvocab
 from eval import cpu_edge_arms as arms
 from eval import davis_quality_common as common
-from eval import bench_cpu_edge_open_vocab as openvocab
 from eval.bench_cpu_edge_open_vocab import IMAGE_DIR, SCORE_FLOOR, VAL_JSON, _evaluate
 
 SPLIT = common.REPO_ROOT / "eval" / "davis_quality" / "split_unseen_names.json"
@@ -118,7 +118,9 @@ def run(args: argparse.Namespace) -> None:
     grounder.unload()
     aps = [row["ap50"] for row in per_category.values()]
     report = {
-        "benchmark": f"LVIS v1 val (COCO val2017 images) AP50, {args.names} names, {args.half} half",
+        "benchmark": (
+            f"LVIS v1 val (COCO val2017 images) AP50, {args.names} names, {args.half} half"
+        ),
         "arm": args.arm,
         "description": arm.description,
         "model_fingerprint": arm.fingerprint(),
@@ -129,8 +131,7 @@ def run(args: argparse.Namespace) -> None:
             "half": args.half,
             "scored_names": len(per_category),
             "groups": [
-                {"names": g["names"], "images": [int(i["id"]) for i in g["images"]]}
-                for g in groups
+                {"names": g["names"], "images": [int(i["id"]) for i in g["images"]]} for g in groups
             ],
             "min_boxes_in_half": MIN_BOXES_IN_HALF,
             "prompts": "'a {name}'",
@@ -182,7 +183,9 @@ def compare(args: argparse.Namespace) -> None:
         for key in ("half", "names"):
             if art["protocol"][key] != ref["protocol"][key]:
                 raise SystemExit(f"{path} differs from the reference in {key}")
-        rows[art["arm"]] = paired_margin(ref_ap, {n: r["ap50"] for n, r in art["per_category"].items()})
+        rows[art["arm"]] = paired_margin(
+            ref_ap, {n: r["ap50"] for n, r in art["per_category"].items()}
+        )
         print(art["arm"], json.dumps(rows[art["arm"]]))
     report = {
         "benchmark": "U1 of selection_rule_student_distill.json",

@@ -47,7 +47,9 @@ class Images(torch.utils.data.Dataset):  # type: ignore[type-arg]
         bgr = cv2.imread(str(self.paths[index]), cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError(f"cannot decode {self.paths[index]}")
-        rgb = cv2.cvtColor(cv2.resize(bgr, (SIZE, SIZE), interpolation=cv2.INTER_CUBIC), cv2.COLOR_BGR2RGB)
+        rgb = cv2.cvtColor(
+            cv2.resize(bgr, (SIZE, SIZE), interpolation=cv2.INTER_CUBIC), cv2.COLOR_BGR2RGB
+        )
         return torch.from_numpy(rgb).permute(2, 0, 1).contiguous()
 
 
@@ -94,9 +96,13 @@ def main() -> None:
         raise SystemExit(f"{out_path} exists")
 
     device = "cuda"
-    model = OwlViTForObjectDetection.from_pretrained(
-        TEACHER, local_files_only=True, attn_implementation="sdpa", dtype=torch.float16
-    ).to(device).eval()
+    model = (
+        OwlViTForObjectDetection.from_pretrained(
+            TEACHER, local_files_only=True, attn_implementation="sdpa", dtype=torch.float16
+        )
+        .to(device)
+        .eval()
+    )
     text = text_features(model, names, device).half()
     mean = torch.tensor(MEAN, device=device).view(1, 3, 1, 1) * 255
     std = torch.tensor(STD, device=device).view(1, 3, 1, 1) * 255
@@ -137,7 +143,9 @@ def main() -> None:
                 counts.append(int(len(keep)))
             done += b
             if (done // args.batch) % 40 == 0:
-                print(f"{done}/{len(ids)}  {done / (time.perf_counter() - t0):.0f} img/s", flush=True)
+                print(
+                    f"{done}/{len(ids)}  {done / (time.perf_counter() - t0):.0f} img/s", flush=True
+                )
     seconds = time.perf_counter() - t0
     offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
     tmp = out_path.with_name(out_path.stem + ".tmp.npz")

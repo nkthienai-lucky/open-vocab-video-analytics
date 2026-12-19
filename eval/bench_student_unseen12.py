@@ -103,9 +103,10 @@ def compare(args: argparse.Namespace) -> None:
     runs = {}
     for role, path in (("B", args.reference), (candidate_role, args.candidate)):
         art = json.loads(path.read_text(encoding="utf-8"))
-        if art["arm"] != frozen[role]["arm"] or art["model_fingerprint"] != frozen[role][
-            "model_fingerprint"
-        ]:
+        if (
+            art["arm"] != frozen[role]["arm"]
+            or art["model_fingerprint"] != frozen[role]["model_fingerprint"]
+        ):
             raise SystemExit(f"{path} is not the frozen {role} arm")
         videos = curves.videos_from_json(art["per_video"])
         threshold_bin = curves.score_bin(float(frozen[role]["t_star"]))
