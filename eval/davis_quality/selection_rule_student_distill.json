@@ -58,5 +58,16 @@
   "pipeline-level (tracking) accuracy is not re-measured in this phase",
   "single training run per arm, one seed"
  ],
- "time_budget": "about 6 h wall clock for the phase; a phase that takes more than twice its estimate stops and is reported"
+ "time_budget": "about 6 h wall clock for the phase; a phase that takes more than twice its estimate stops and is reported",
+ "amendments": [
+  {
+   "at": "2026-12-19, after the teacher dump of the training manifest (30,784 images; proposals per image and objectness statistics seen) and a 150-step throughput check of the trainer, before any training result or any evaluation run of this phase",
+   "changes": [
+    "teacher proposals as TARGETS: at most the 40 highest-objectness boxes per image with objectness >= 0.05 (was 100 with >= 0.02); all 100 dumped boxes remain sources of region embeddings for human boxes",
+    "schedule: batch 16 and 6 epochs (was 32 and 10): batch 32 at 640 px does not fit the 8 GB GPU with 1,189 names (measured: 10 GB, spills, 11.7 img/s); batch 16 measured 31.7 img/s, so 6 epochs is about 1.6 h",
+    "encoder head: logits of the gathered 300 queries only (computed lazily); same function, avoids a [batch, anchors, 1189] tensor"
+   ],
+   "no_other_change": "arms, decision rule, margins, held-out names, metrics and selection are as pre-registered"
+  }
+ ]
 }
