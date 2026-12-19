@@ -1,0 +1,38 @@
+{
+  "benchmark": "U2 of selection_rule_student_distill.json",
+  "provenance": {
+    "harness": {
+      "sha": "758708f25dec0d0eb26ac3f9f233109cc12b34e5",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "758708f25dec0d0eb26ac3f9f233109cc12b34e5",
+      "dirty": false
+    },
+    "split_sha256": "e5bbe8c765bc5272ccb911bdb231baa24375b33fa51a122ce62c2e57957fca09",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "candidate_role": "report_only",
+  "thresholds": {
+    "B": 0.144,
+    "report_only": 0.531
+  },
+  "B": {
+    "precision": 0.6672254819782062,
+    "recall": 0.501891551071879,
+    "f1": 0.5728679381072328
+  },
+  "report_only": {
+    "precision": 0.5868498527968596,
+    "recall": 0.3770491803278688,
+    "f1": 0.45911708253358924
+  },
+  "f1_delta": -0.11375085557364356,
+  "ci95": [
+    -0.1884558337909198,
+    0.02895351299446038
+  ],
+  "margin": -0.1,
+  "passes_U2": false,
+  "bootstrap": "paired over videos, 10000 resamples, seed 0, 95% percentile"
+}
