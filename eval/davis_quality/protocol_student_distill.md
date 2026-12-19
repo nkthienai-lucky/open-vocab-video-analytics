@@ -1,7 +1,7 @@
 # Protocol: ViLD-style distillation of the CPU edge student
 
 Written and committed before any teacher dump, target file, training run or evaluation run of this
-phase (branch `feat/student-distill`, from `origin/main` `78e9bf4`). The decision rule is
+phase (written on `origin/main` `78e9bf4`). The decision rule is
 [selection_rule_student_distill.json](./selection_rule_student_distill.json); the held-out name
 split is [split_unseen_names.json](./split_unseen_names.json) (seeded draw from LVIS metadata, no
 model involved). Negative results are reported as plainly as positive ones.
@@ -9,8 +9,8 @@ model involved). Negative results are reported as plainly as positive ones.
 ## Why
 
 STATUS 2.13: the `512` student was `-0.036` behind B on dev Recall* (lower bound `-0.092`) and
-scored `0.060` against `0.357` mean AP50 on LVIS names it never saw. A diagnostic
-(`origin/exp/student-diag`, `b411ccd`) found both halves broken: class-agnostic recall of unseen
+scored `0.060` against `0.357` mean AP50 on LVIS names it never saw. An earlier
+diagnostic (its code and artifact are not kept in this repository; the figures here are not backed by one) found both halves broken: class-agnostic recall of unseen
 objects `0.362` vs `0.674` for OWL-ViT (the D-FINE two-stage selector takes the best of the
 *prompts* as its objectness), and the true name ranked first among ~1200 names for `0.083` of
 matched unseen objects vs `0.673`.

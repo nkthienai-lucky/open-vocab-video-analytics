@@ -68,6 +68,14 @@
     "a first training start with the teacher proposals capped at the best 40 per image (objectness >= 0.05) was stopped after 950 steps, before any evaluation, because a measurement on the training images (eval/diag_teacher_proposal_recall.py: held-out categories' LVIS boxes covered 0.288 by such targets vs 0.442 by the 100 dumped boxes) showed that the cap would cut proposal recall, the failure under repair; the run was restarted with the pre-registered 100 per image and objectness >= 0.02"
    ],
    "no_other_change": "arms, decision rule, margins, held-out names, metrics and selection are as pre-registered"
+  },
+  {
+   "at": "2026-12-19, review of the branch before merge, after all results were frozen and read",
+   "changes": [
+    "disclosures_in_advance: commit 9da4012 (13:50, before any evaluation) added the sentence that nine of the ten absent prompts are training names (submarine is not); this entry records it; no change to arms, rule, margins, names, metrics or selection",
+    "commit 9da4012 also rewrote the text of the first amendment: the cap-40 line replaced a shorter note; the event it describes (950 steps, no evaluation, restart with 100 targets) is unchanged"
+   ],
+   "no_other_change": "decision rule, margins, held-out names, metrics and selection are as pre-registered"
   }
  ]
 }
