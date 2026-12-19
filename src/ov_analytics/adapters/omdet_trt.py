@@ -6,9 +6,8 @@ on the same engine. They come from the model's own text tower, which runs once p
 (on the CPU, in PyTorch) and is cached. A prompt set larger than `MAX_LABELS` is split into several
 engine calls; their boxes go through one shared NMS afterwards.
 
-The ONNX export and the engine build were first worked out on the branch `exp/owlv2-speed`
-(`eval/exp_speed/omdet_export.py`, `trt_tool.py`: wrapper module, dynamic label axes, optimisation
-profile); this module is that tooling, hardened, plus the runtime grounder.
+The ONNX export (`export_omdet_dynamic_onnx`: wrapper module, dynamic label axes) and the runtime
+grounder are in this module; the engine is built by `eval/build_omdet_trt_engine.py`.
 
 Prompts are given to the text tower as the model card does: bare class names, no leading article
 (`omdet_class_names`). With `a person` this model fires on classes that are not in the image
