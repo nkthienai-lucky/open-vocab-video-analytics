@@ -850,11 +850,13 @@ class TextConditionedCpuGrounder(_OpenVinoDetrGrounder):
 
     `model_dir` is what `training/cpu_edge/export_student.py` writes: a detector IR that takes the
     image and the prompt embeddings as inputs, a text-encoder IR, its tokenizer and `profile.json`.
-    Prompts enter at run time as text and the text encoder runs once per new prompt set, but the
-    detector is only reliable for the names it was trained on (`training/cpu_edge/vocabulary.py`,
-    213 names): on LVIS names it never saw it scored AP50 0.06 against 0.36 for OWL-ViT
-    (STATUS.md §2.13). Treat it as a detector for a trained vocabulary, not as open-vocabulary.
-    No torch is used at run time.
+    Prompts enter at run time as text and the text encoder runs once per new prompt set. How far
+    the detector generalises to names outside its training vocabulary depends on the artifact:
+    the §2.13 student (`training/cpu_edge/vocabulary.py`, 213 names) scored AP50 0.06 against 0.36
+    for OWL-ViT on LVIS names it never saw, so treat it as a detector for a trained vocabulary;
+    the distilled student of §2.18 (`train_distill.py`) is measured on held-out names there. Read
+    the section of the artifact you load before calling it open-vocabulary. No torch is used at
+    run time.
     """
 
     def __init__(
