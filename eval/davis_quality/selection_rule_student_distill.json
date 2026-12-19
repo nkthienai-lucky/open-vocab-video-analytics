@@ -53,7 +53,7 @@
  },
  "disclosures_in_advance": [
   "the 28 test videos and the 12 unseen sequences were seen in earlier phases (other detectors, other prompts); DAVIS dev/test frames were never used as training images (the manifest drops near-duplicates of DAVIS frames)",
-  "the 15 DAVIS prompts and 10 absent prompts are all training names, so DAVIS numbers are in-vocabulary; only U1/U2 and the held-out LVIS names speak about new words",
+  "the 15 DAVIS prompts and nine of the ten absent prompts are training names (the tenth, submarine, is not: LVIS only has 'submarine sandwich'), so DAVIS numbers are in-vocabulary; only U1/U2 and the held-out LVIS names speak about new words",
   "the LVIS held-out evaluation has no separate test set other than its confirmation half, which comes from the same 4809 images and the same annotators",
   "pipeline-level (tracking) accuracy is not re-measured in this phase",
   "single training run per arm, one seed"
@@ -63,9 +63,9 @@
   {
    "at": "2026-12-19, after the teacher dump of the training manifest (30,784 images; proposals per image and objectness statistics seen) and a 150-step throughput check of the trainer, before any training result or any evaluation run of this phase",
    "changes": [
-    "teacher proposals as TARGETS: at most the 40 highest-objectness boxes per image with objectness >= 0.05 (was 100 with >= 0.02); all 100 dumped boxes remain sources of region embeddings for human boxes",
     "schedule: batch 16 and 6 epochs (was 32 and 10): batch 32 at 640 px does not fit the 8 GB GPU with 1,189 names (measured: 10 GB, spills, 11.7 img/s); batch 16 measured 31.7 img/s, so 6 epochs is about 1.6 h",
-    "encoder head: logits of the gathered 300 queries only (computed lazily); same function, avoids a [batch, anchors, 1189] tensor"
+    "encoder head: logits of the gathered 300 queries only (computed lazily); same function, avoids a [batch, anchors, 1189] tensor",
+    "a first training start with the teacher proposals capped at the best 40 per image (objectness >= 0.05) was stopped after 950 steps, before any evaluation, because a measurement on the training images (eval/diag_teacher_proposal_recall.py: held-out categories' LVIS boxes covered 0.288 by such targets vs 0.442 by the 100 dumped boxes) showed that the cap would cut proposal recall, the failure under repair; the run was restarted with the pre-registered 100 per image and objectness >= 0.02"
    ],
    "no_other_change": "arms, decision rule, margins, held-out names, metrics and selection are as pre-registered"
   }

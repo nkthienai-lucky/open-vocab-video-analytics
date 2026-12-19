@@ -7,13 +7,15 @@ model files and, for a pipeline run, the same detection lags.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Sequence
 from typing import Any
 
 from eval import davis_quality_common as common
 
-SELECTED = common.SPLIT_PATH.with_name("selected_cpu_edge.json")
+# A later phase freezes its own file: CPU_EDGE_FREEZE_FILE=selected_student_distill.json.
+SELECTED = common.SPLIT_PATH.with_name(os.environ.get("CPU_EDGE_FREEZE_FILE", "selected_cpu_edge.json"))
 ROLES = ("B", "selected", "report_only")
 
 
