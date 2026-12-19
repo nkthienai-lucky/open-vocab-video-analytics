@@ -134,10 +134,8 @@ def test_no_held_out_category_is_mapped_to_a_training_name() -> None:
     assert 1 not in mapping  # person: COCO's human boxes cover it
 
 
-torch = pytest.importorskip("torch")
-
-
 def test_selector_head_maximum_is_the_objectness_whatever_the_prompts() -> None:
+    torch = pytest.importorskip("torch")
     model_mod = _load("student_model", TRAINING / "model.py")
     holder = model_mod.TextHolder()
     linear = torch.nn.Linear(8, 4)
@@ -165,6 +163,7 @@ def test_selector_head_maximum_is_the_objectness_whatever_the_prompts() -> None:
 
 
 def test_selector_head_picks_the_same_queries_for_different_prompt_sets() -> None:
+    torch = pytest.importorskip("torch")
     model_mod = _load("student_model2", TRAINING / "model.py")
     holder = model_mod.TextHolder()
     head = model_mod.TextHead(torch.randn(4, 8), torch.zeros(4), holder)
@@ -229,6 +228,7 @@ def test_a_resumed_epoch_skips_exactly_the_batches_already_done() -> None:
 
 
 def test_embedding_loss_is_zero_for_a_perfect_student_and_only_on_the_last_layer() -> None:
+    torch = pytest.importorskip("torch")
     from types import SimpleNamespace
 
     trainer = _trainer()
