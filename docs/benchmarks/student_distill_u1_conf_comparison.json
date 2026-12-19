@@ -1,0 +1,38 @@
+{
+  "benchmark": "U1 of selection_rule_student_distill.json",
+  "provenance": {
+    "harness": {
+      "sha": "758708f25dec0d0eb26ac3f9f233109cc12b34e5",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "758708f25dec0d0eb26ac3f9f233109cc12b34e5",
+      "dirty": false
+    },
+    "split_sha256": "931dd0eb4d8f2c0b9536716711a5e9e85dada9f75f4baf5790bb1fe5f8810afb",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "reference": "owlvit768_shipped",
+  "half": "conf",
+  "names": "held_out",
+  "bootstrap": "paired over categories, 10000 resamples, seed 0, 95% percentile",
+  "arms": {
+    "distill_full_512": {
+      "categories": 91,
+      "mean_ap50_arm": 0.245,
+      "mean_ap50_ref": 0.3581,
+      "ratio_of_means": 0.684,
+      "ratio_ci95": [
+        0.6065,
+        0.7632
+      ],
+      "margin_fraction": 0.5,
+      "mean_margin": 0.0659,
+      "margin_ci95": [
+        0.038,
+        0.095
+      ],
+      "passes_U1": true
+    }
+  }
+}

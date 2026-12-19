@@ -1,0 +1,81 @@
+{
+ "written": "2026-12-19, before any teacher dump, target file, training run or evaluation run of this phase; only the held-out name split (eval/davis_quality/split_unseen_names.json, drawn with a seeded RNG from LVIS category metadata and val box counts, no model involved) existed",
+ "question": "Does ViLD-style distillation from the OWL-ViT v1 base/32 image embeddings (the runtime text space), with a prompt-independent proposal selector and a ~1190-name vocabulary, give a CPU text-conditioned student that (a) passes the frozen DAVIS gate of selection_rule_cpu_edge.json and (b) generalises to LVIS names held out of every training step?",
+ "inherits": "everything not stated here from eval/davis_quality/selection_rule_cpu_edge.json: hardware, 50 dev / 28 test split (split_recall.json), 15-prompt vocabulary, 10 absent prompts, P0 = 0.3967, A0 = 0.106, Recall* definition, paired percentile bootstrap over videos (10000 resamples, seed 0, 95%), speed protocol (interleaved ground() p50, paced 30 fps detections/s), comparison baseline B.",
+ "baseline_B": "owlvit768_shipped (OWL-ViT v1 base/32, 768, OpenVINO FP32, prompts as the pipeline passes them): dev Recall* 0.6733 at t* 0.144, p50 335.46 ms, paced 2.37/s, as frozen in selected_cpu_edge.json. Its per-video dev and test detector results already exist (docs/benchmarks/cpu_edge_dev_owlvit768_shipped.json, cpu_edge_test_owlvit768_shipped.json) and are reused, not re-run; its LVIS and unseen-12 runs are new and are run once.",
+ "teacher_and_text_space": "Teacher = google/owlvit-base-patch32 (Apache-2.0) at 768x768 on GPU, the model of B, so region embeddings live in the text space of the runtime text encoder (the student keeps the OWL-ViT base/32 text encoder and the prompt template 'a photo of a {}'). OmDet-Turbo has no image embedding in that space and OWLv2 uses another text encoder; neither is used as a region-embedding teacher. OmDet pseudo-labels of the earlier phase are not used again.",
+ "method": {
+  "embedding_distillation": "every training target (human boxes and teacher proposals) carries the teacher's L2-normalised class embedding of the teacher patch whose predicted box has the highest IoU with it (IoU >= 0.5, else no embedding loss for that target); loss 1 - cos(student region embedding, teacher embedding) on queries matched to the target by the D-FINE Hungarian matcher, weight 2.0",
+  "proposals": "teacher proposals = the 100 highest-objectness teacher boxes per image after class-agnostic NMS at IoU 0.7 with objectness >= 0.02, where teacher objectness = max over the TRAINING names only (never the held-out names) of the OWL logit probability. Teacher boxes whose best name is a COCO class are dropped as targets (COCO human boxes are authoritative); they are kept as embedding sources. Teacher boxes within IoU 0.7 of a human box are dropped as targets.",
+  "class_agnostic_selector": "the encoder query selector of D-FINE no longer takes the max over the user's prompts; it takes a learned class-agnostic objectness logit, trained by the encoder auxiliary loss on all targets, so the same 300 queries are proposed whatever the prompts are",
+  "supervision": "COCO train2017 human boxes for the 80 COCO names; LVIS v1 train human boxes (with the federated negative/not-exhaustive handling of merge_labels.py) for every LVIS category that is a training name; teacher pseudo-boxes with their best training name as the class for everything else, positive target quality weighted by min(1, p / 0.3) (p = teacher probability of that name); no supervision of any kind for the held-out names",
+  "init_and_schedule": "warm start from data/cpu-edge/runs/dfine_n_text/final.pt (phase 2.13 student; its 213 names are all training names here and none is held out), AdamW as train.py, multi-scale 448-640, batch 32, 10 epochs over the 30,784-image manifest, cosine to 2%, EMA; the final EMA weights are the arm, no checkpoint selection. An amendment to the epoch count, if the measured throughput requires it, is committed in the protocol file before the long run starts.",
+  "export": "512x512 OpenVINO FP32 through training/cpu_edge/export_student.py, same runtime (TextConditionedCpuGrounder, create_open_vocab_grounder('cpu-edge', model_dir=...)); INT8 is not built (no VNNI on this CPU: no gain in 2.13)."
+ },
+ "arms": {
+  "distill_full": "all of the above",
+  "distill_noemb": "optional ablation: identical but without the embedding loss (weight 0); built only if time allows, reported in any case, can be selected under the same rule",
+  "additions": "no further arms after the freeze file is committed; every arm run on dev is reported"
+ },
+ "held_out_names": {
+  "file": "eval/davis_quality/split_unseen_names.json",
+  "definition": "100 LVIS v1 categories drawn with numpy default_rng(20261219) from the 227 categories that are not claimed (name or synonym) by a COCO name, a name of the 2.13 vocabulary, a DAVIS prompt, an absent prompt or a stuff name and have >= 15 boxes in the LVIS v1 val images of COCO val2017; plus 60 control names of the trained vocabulary drawn the same way",
+  "guarantee": "no box, no text embedding, no pseudo-label name, no prompt of a held-out name enters any training step; the teacher's objectness is the max over training names only. Not guaranteed: semantic neighbours (e.g. gull, pigeon, duck are birds, a trained class) and visual objects of these categories appear in training images as unlabelled or as other names. This is the standard ViLD-style 'novel class' notion, not 'never seen the pixels'.",
+  "images": "LVIS v1 val images of COCO val2017 (4809), none is a training image. Even image ids are the SELECTION half (used for arm selection), odd ids the CONFIRMATION half (read once, after the freeze, for B and the selected arm)."
+ },
+ "unseen_vocabulary_criterion_U1": {
+  "metric": "class-aware federated AP50 per held-out category (LVIS marks: a category is scored on an image only if present or verified absent; not-exhaustive categories give no false positives), exactly as eval/bench_cpu_edge_open_vocab.py, prompts 'a {name}', score floor 0.02, filter_and_nms_detections defaults",
+  "scored_names": "held-out names with >= 5 boxes in the images of the half; prompt groups of 20 names (seeded permutation), per group up to 300 images of the half with >= 1 box of the group (seeded sample), so each prompt set has 20 names, as in 2.13",
+  "pass": "paired percentile bootstrap over categories (10000, seed 0): the 95% lower bound of mean_c(AP50_arm,c - 0.5 * AP50_B,c) is > 0",
+  "why_0.5": "the 2.13 student retained 0.17 of OWL-ViT's mean AP50 on unseen names (0.060 / 0.357). Half of B's AP50 on names it never saw, at about 1/14 of B's latency and about 1/40 of its parameters, is the least that would still make 'open-vocabulary' a fair description; below it the student mostly cannot do what the prompt promises. The margin is set from that argument and not from any distribution of results of this phase.",
+  "also_reported": "ratio of means with its bootstrap interval, mean AP50 of both, the 60 control names, per-category table"
+ },
+ "unseen_davis_criterion_U2": {
+  "scope": "the 12 sequences of split_unseen.json (bear, boat, bus, elephant, koala, planes-water, rhino, sheep, soccerball, tractor-sand, train, varanus-cage) with the vocabulary declared in selection_rule_ingest.json (bear, boat, bus, elephant, koala, airplane, rhino, sheep, ball, tractor, train, lizard, person, car, dog). They were run by the earlier ingest phase with another detector, so they are not virgin; they are read once for B and once for the selected (or report-only) arm after the freeze.",
+  "metric": "detector level, each arm at its own frozen dev t* (no retuning), pooled TP/FP/GT over the 12 videos, F1 = 2PR/(P+R), class-agnostic IoU 0.5 matching",
+  "pass": "paired percentile bootstrap over videos (10000, seed 0): the 95% lower bound of F1(arm) - F1(B) is >= -0.10",
+  "why_0.10": "twice the -0.050 margin of the primary gate, because 12 videos and an F1 that combines two noisy rates give a paired interval roughly twice as wide as the 50-video recall interval; the margin is set before any value is seen"
+ },
+ "eligible_if_all": [
+  "interleaved ground() p50 <= 100 ms",
+  "median paced detections/s >= 10.0",
+  "Recall* >= 0.30",
+  "Recall* - Recall*(B): paired interval lower bound >= -0.050 on the 50 dev videos",
+  "U1 on the SELECTION half of the held-out LVIS names",
+  "code and weights of the shipped model are Apache-2.0, MIT or BSD; no AGPL or GPL dependency"
+ ],
+ "selection": "among eligible arms the highest dev Recall*; arms within 0.010 of it are a tie, broken by the lower interleaved p50. No eligible arm: nothing is selected; the freeze names a report-only arm, the one with the highest dev Recall* among arms with p50 <= 100 ms, and it cannot become selected whatever the test shows. Nothing selected here changes a default: a selected arm only becomes an opt-in artifact path (create_open_vocab_grounder('cpu-edge', model_dir=...)).",
+ "test_and_confirmation": {
+  "freeze": "eval/davis_quality/selected_student_distill.json, committed before any test video, confirmation-half image or unseen-12 video is read by this phase's arms; same fields as selected_cpu_edge.json",
+  "runs_once_each": "for the selected (or report-only) arm and B where B has no result yet: C1 28 test videos at the frozen t* (detector level, paired recall delta; B reuses cpu_edge_test_owlvit768_shipped.json); C2 U1 on the CONFIRMATION half; C3 U2 on the unseen-12",
+  "confirmed_if_all": "C1: lower bound of Recall(arm) - Recall(B) at the frozen thresholds >= -0.050; C2: U1 holds on the confirmation half; C3: U2 holds. 'Confirmed' is only claimed for a selected arm.",
+  "claims": "an accuracy improvement over B is claimed only for a metric whose paired interval excludes 0; otherwise 'not distinguishable'"
+ },
+ "disclosures_in_advance": [
+  "the 28 test videos and the 12 unseen sequences were seen in earlier phases (other detectors, other prompts); DAVIS dev/test frames were never used as training images (the manifest drops near-duplicates of DAVIS frames)",
+  "the 15 DAVIS prompts and nine of the ten absent prompts are training names (the tenth, submarine, is not: LVIS only has 'submarine sandwich'), so DAVIS numbers are in-vocabulary; only U1/U2 and the held-out LVIS names speak about new words",
+  "the LVIS held-out evaluation has no separate test set other than its confirmation half, which comes from the same 4809 images and the same annotators",
+  "pipeline-level (tracking) accuracy is not re-measured in this phase",
+  "single training run per arm, one seed"
+ ],
+ "time_budget": "about 6 h wall clock for the phase; a phase that takes more than twice its estimate stops and is reported",
+ "amendments": [
+  {
+   "at": "2026-12-19, after the teacher dump of the training manifest (30,784 images; proposals per image and objectness statistics seen) and a 150-step throughput check of the trainer, before any training result or any evaluation run of this phase",
+   "changes": [
+    "schedule: batch 16 and 6 epochs (was 32 and 10): batch 32 at 640 px does not fit the 8 GB GPU with 1,189 names (measured: 10 GB, spills, 11.7 img/s); batch 16 measured 31.7 img/s, so 6 epochs is about 1.6 h",
+    "encoder head: logits of the gathered 300 queries only (computed lazily); same function, avoids a [batch, anchors, 1189] tensor",
+    "a first training start with the teacher proposals capped at the best 40 per image (objectness >= 0.05) was stopped after 950 steps, before any evaluation, because a measurement on the training images (eval/diag_teacher_proposal_recall.py: held-out categories' LVIS boxes covered 0.288 by such targets vs 0.442 by the 100 dumped boxes) showed that the cap would cut proposal recall, the failure under repair; the run was restarted with the pre-registered 100 per image and objectness >= 0.02"
+   ],
+   "no_other_change": "arms, decision rule, margins, held-out names, metrics and selection are as pre-registered"
+  },
+  {
+   "at": "2026-12-19, review of the branch before merge, after all results were frozen and read",
+   "changes": [
+    "disclosures_in_advance: commit 9da4012 (13:50, before any evaluation) added the sentence that nine of the ten absent prompts are training names (submarine is not); this entry records it; no change to arms, rule, margins, names, metrics or selection",
+    "commit 9da4012 also rewrote the text of the first amendment: the cap-40 line replaced a shorter note; the event it describes (950 steps, no evaluation, restart with 100 targets) is unchanged"
+   ],
+   "no_other_change": "decision rule, margins, held-out names, metrics and selection are as pre-registered"
+  }
+ ]
+}

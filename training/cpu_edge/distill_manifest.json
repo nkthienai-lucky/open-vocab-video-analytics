@@ -1,0 +1,68 @@
+{
+ "description": "Supervision of the ViLD-style distillation run distill_full (STATUS 2.18). Images are those of manifest_image_ids.txt (manifest.json). Weights and dumps are not in git.",
+ "teacher": {
+  "model": "google/owlvit-base-patch32",
+  "input": "768x768 bicubic squash, CLIP mean/std, fp16",
+  "template": "a photo of a {}",
+  "objectness": "max over TRAINING names only of the OWL logit probability",
+  "nms_iou": 0.7,
+  "min_objectness": 0.02,
+  "max_boxes_per_image": 100,
+  "dump_seconds": 214,
+  "dump_images_per_second": 143.6,
+  "dump_boxes": 2643685
+ },
+ "vocabulary": {
+  "file": "eval/davis_quality/split_unseen_names.json",
+  "n_names": 1189,
+  "names_sha256": "4a971dd82ff69a3f51dca46f994d90acd3d01db7080c85c7bfa0413b4c8b4ecd",
+  "held_out": 100
+ },
+ "targets": {
+  "images": 30784,
+  "targets": 2419809,
+  "classes": 1189,
+  "coco_human": 222688,
+  "lvis_human": 150844,
+  "lvis_human_dropped_same_box_as_coco": 14202,
+  "teacher_kept": 2046277,
+  "teacher_dropped_coco_name": 428848,
+  "teacher_dropped_below_score": 0,
+  "teacher_dropped_lvis_settles_class": 102248,
+  "teacher_dropped_same_box_as_human": 66312,
+  "teacher_dropped_over_cap": 0,
+  "human_with_embedding": 238409
+ },
+ "target_rules": {
+  "teacher_ref_score": 0.3,
+  "min_target_score": 0.02,
+  "max_teacher_targets": 100,
+  "same_object_iou": 0.7,
+  "embed_iou": 0.5
+ },
+ "training": {
+  "name": "distill_full",
+  "epochs": 6,
+  "batch": 16,
+  "workers": 14,
+  "lr": 0.00025,
+  "seed": 0,
+  "embed_weight": 2.0,
+  "init": "data/cpu-edge/runs/dfine_n_text/final.pt",
+  "ckpt_steps": 500,
+  "max_steps": 0
+ },
+ "init_report": 668,
+ "init_checkpoint_sha256": "48b104d7e7439b59b8133bc9c2b05772fc4e7881d1a5b721171bb522097d5de2",
+ "final_checkpoint_sha256": "6590265065af44cc7963e6fd6015018ce32b0518a20725ceda83cd226e9662d6",
+ "steps": 11520,
+ "epochs": 6,
+ "final_logged": {
+  "loss": 18.211,
+  "loss_vfl": 0.2626,
+  "loss_embed": 0.5255,
+  "loss_bbox": 0.4504,
+  "loss_giou": 0.7533
+ },
+ "images_per_second": 30.5
+}

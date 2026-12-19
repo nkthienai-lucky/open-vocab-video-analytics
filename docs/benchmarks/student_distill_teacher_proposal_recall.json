@@ -1,0 +1,12 @@
+{
+ "held_out": {
+  "gt_boxes": 54614,
+  "recall_top100_dumped": 0.4417,
+  "recall_training_targets": 0.2877
+ },
+ "trained": {
+  "gt_boxes": 275905,
+  "recall_top100_dumped": 0.5272,
+  "recall_training_targets": 0.4166
+ }
+}

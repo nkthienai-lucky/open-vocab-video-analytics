@@ -1,0 +1,203 @@
+{
+  "benchmark": "CPU edge paced stream through HotPathPipeline",
+  "provenance": {
+    "harness": {
+      "sha": "494468a3abbc9eef339c5bf60bd782ec85550515",
+      "dirty": false
+    },
+    "ov_analytics": {
+      "sha": "494468a3abbc9eef339c5bf60bd782ec85550515",
+      "dirty": false
+    },
+    "split_sha256": "60f979f722c632e9f3f2ab06392748aac7edc2df8657dc41d8cee3fbcb151d5e",
+    "queries_sha256": "2d113a7f18366a3fb586ad1564e8b9ca45ed60c68b0f6de8f96e655bf78fae57"
+  },
+  "environment": {
+    "cpu": "Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz",
+    "logical_cpus": 16,
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "load_average_before": 0.93,
+    "CUDA_VISIBLE_DEVICES": ""
+  },
+  "protocol": {
+    "frames": "dev videos in name order, concatenated, 1800 frames, preloaded",
+    "offered_fps": 30.0,
+    "pipeline": "PipelineConfig.for_cpu_edge, rust tracker",
+    "motion_gate": "disabled (capacity)",
+    "embedding": "async, SigLIP 2 vision on OpenVINO CPU FP32",
+    "prompts": [
+      "a person",
+      "a car",
+      "a bicycle",
+      "a motorcycle",
+      "a dog",
+      "a horse",
+      "a cow",
+      "a camel",
+      "a goat",
+      "a pig",
+      "a fish",
+      "a bird",
+      "a box",
+      "a backpack",
+      "a gun"
+    ],
+    "detections_per_second": "detector results applied to the tracker / wall seconds",
+    "repeats": 3,
+    "summary": "median over repeats"
+  },
+  "arms": {
+    "owlvit768_shipped": {
+      "description": "owlvit-base-patch32 768x768 OpenVINO FP32, prompts as the pipeline passes them",
+      "model_fingerprint": "14c43d8d5fd6b523918e4b6e0a3f9f4cb6aab6759c15e65ca11bfae585139331",
+      "inference_threads": 8,
+      "score_map": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.144,
+          0.18
+        ],
+        [
+          0.297,
+          0.3
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "stream_fps_processed": 30.0,
+      "detections_per_second": 2.62,
+      "detection_age_frames_p50": 12.0,
+      "detection_age_frames_p95": 20.0,
+      "frame_compute_ms_p50": 5.94,
+      "frame_compute_ms_p95": 16.1,
+      "repeats": [
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 135,
+          "detections_per_second": 2.25,
+          "detection_age_frames_p50": 13.0,
+          "detection_age_frames_p95": 20.299999999999997,
+          "frame_compute_ms_p50": 5.86,
+          "frame_compute_ms_p95": 15.6,
+          "frame_lateness_ms_p95": 0.18,
+          "embeddings_indexed": 120,
+          "embed_jobs_dropped": 0,
+          "embed_queue_drained": true
+        },
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 157,
+          "detections_per_second": 2.62,
+          "detection_age_frames_p50": 12.0,
+          "detection_age_frames_p95": 20.0,
+          "frame_compute_ms_p50": 6.13,
+          "frame_compute_ms_p95": 16.1,
+          "frame_lateness_ms_p95": 0.15,
+          "embeddings_indexed": 130,
+          "embed_jobs_dropped": 0,
+          "embed_queue_drained": true
+        },
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 158,
+          "detections_per_second": 2.63,
+          "detection_age_frames_p50": 12.0,
+          "detection_age_frames_p95": 19.150000000000006,
+          "frame_compute_ms_p50": 5.94,
+          "frame_compute_ms_p95": 16.9,
+          "frame_lateness_ms_p95": 0.15,
+          "embeddings_indexed": 124,
+          "embed_jobs_dropped": 0,
+          "embed_queue_drained": true
+        }
+      ]
+    },
+    "distill_full_512": {
+      "description": "text-conditioned D-FINE-N student (distill_full) 512x512 OpenVINO FP32",
+      "model_fingerprint": "d00b4d0ac25877eed4662b4c6961455a9b402cc83bce2927c919f6d15535bed8",
+      "inference_threads": 8,
+      "score_map": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.531,
+          0.18
+        ],
+        [
+          0.815,
+          0.3
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "stream_fps_processed": 30.0,
+      "detections_per_second": 14.63,
+      "detection_age_frames_p50": 1.0,
+      "detection_age_frames_p95": 3.0,
+      "frame_compute_ms_p50": 6.85,
+      "frame_compute_ms_p95": 23.78,
+      "repeats": [
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 878,
+          "detections_per_second": 14.63,
+          "detection_age_frames_p50": 1.0,
+          "detection_age_frames_p95": 3.0,
+          "frame_compute_ms_p50": 6.84,
+          "frame_compute_ms_p95": 23.78,
+          "frame_lateness_ms_p95": 0.29,
+          "embeddings_indexed": 146,
+          "embed_jobs_dropped": 36,
+          "embed_queue_drained": true
+        },
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 879,
+          "detections_per_second": 14.65,
+          "detection_age_frames_p50": 1.0,
+          "detection_age_frames_p95": 3.099999999999909,
+          "frame_compute_ms_p50": 6.98,
+          "frame_compute_ms_p95": 24.17,
+          "frame_lateness_ms_p95": 0.27,
+          "embeddings_indexed": 151,
+          "embed_jobs_dropped": 39,
+          "embed_queue_drained": true
+        },
+        {
+          "frames": 1800,
+          "wall_seconds": 60.0,
+          "stream_fps_processed": 30.0,
+          "detector_results_applied": 874,
+          "detections_per_second": 14.57,
+          "detection_age_frames_p50": 1.0,
+          "detection_age_frames_p95": 3.0,
+          "frame_compute_ms_p50": 6.85,
+          "frame_compute_ms_p95": 23.22,
+          "frame_lateness_ms_p95": 0.28,
+          "embeddings_indexed": 144,
+          "embed_jobs_dropped": 38,
+          "embed_queue_drained": true
+        }
+      ]
+    }
+  }
+}

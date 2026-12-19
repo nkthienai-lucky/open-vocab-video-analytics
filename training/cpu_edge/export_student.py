@@ -70,10 +70,14 @@ def main() -> None:
 
     checkpoint_path = args.data / "runs" / args.name / "final.pt"
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    if list(checkpoint["names"]) != TRAIN_NAMES:
+    selector = bool(checkpoint.get("objectness_selector", False))
+    names = list(checkpoint["names"])
+    if not selector and names != TRAIN_NAMES:
         raise SystemExit("checkpoint was trained on another vocabulary")
     base = str(checkpoint["args"].get("base", "nano"))
-    model, holder = build_student(args.data, num_labels=len(TRAIN_NAMES), base=base)
+    model, holder = build_student(
+        args.data, num_labels=len(names), base=base, objectness_selector=selector
+    )
     model.load_state_dict(checkpoint["model"])
     model.eval()
     wrapper = ExportWrapper(model, holder).eval()
@@ -90,7 +94,7 @@ def main() -> None:
         resized = cv2.resize(bgr, (size, size), interpolation=cv2.INTER_LINEAR)
         pixels = cv2.dnn.blobFromImage(resized, scalefactor=1.0 / 255.0, swapRB=True)
         x = torch.from_numpy(pixels)
-        text = text_embeddings(TRAIN_NAMES[:15])
+        text = text_embeddings(names[:15])
         onnx_path = out_dir / "detector.onnx"
         with torch.no_grad():
             torch.onnx.export(
@@ -106,7 +110,7 @@ def main() -> None:
         to_ir(onnx_path, out_dir / "detector.xml")
 
         encoded = tokenizer(
-            [TEXT_TEMPLATE.format(n) for n in TRAIN_NAMES[:15]],
+            [TEXT_TEMPLATE.format(n) for n in names[:15]],
             padding="max_length",
             max_length=MAX_LENGTH,
             truncation=True,
@@ -131,13 +135,13 @@ def main() -> None:
         to_ir(onnx_path, out_dir / "text_encoder.xml")
         tokenizer.save_pretrained(str(out_dir / "tokenizer"))
         # Prompt embeddings for INT8 calibration, which runs without torch.
-        np.save(out_dir / "train_text.npy", text_embeddings(TRAIN_NAMES).numpy())
+        np.save(out_dir / "train_text.npy", text_embeddings(names).numpy())
 
         f32 = {"INFERENCE_PRECISION_HINT": "f32"}
         detector = core.compile_model(str(out_dir / "detector.xml"), "CPU", f32)
         parity = {}
         for count in (15, 7):
-            probe = text_embeddings(TRAIN_NAMES[20 : 20 + count])
+            probe = text_embeddings(names[20 : 20 + count])
             with torch.no_grad():
                 ref_scores, ref_boxes = wrapper(x, probe)
             result = detector({"pixel_values": pixels, "text_embeds": probe.numpy()})
@@ -167,6 +171,8 @@ def main() -> None:
                 "train_args": {k: v for k, v in checkpoint["args"].items() if k != "data"},
                 "checkpoint_sha256": sha256_file(checkpoint_path),
             },
+            "objectness_selector": selector,
+            "n_training_names": len(names),
             "parity_vs_pytorch_on_one_training_image": parity,
         }
         (out_dir / "profile.json").write_text(json.dumps(profile, indent=2) + "\n")
